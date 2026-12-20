@@ -1425,7 +1425,7 @@ export const WhaleWatcherList: React.FC<WhaleWatcherListProps> = ({
                                       <span className="font-semibold text-slate-100">
                                         {pos.symbol}
                                       </span>
-                                      <span className="text-[11px] text-slate-400 truncate max-w-[140px]">
+                                      <span className="text-[11px] text-slate-400 truncate max-w-[200px]">
                                         {pos.name}
                                       </span>
                                       <span className="text-slate-600" aria-hidden="true">·</span>
@@ -1738,7 +1738,7 @@ export const WhaleWatcherList: React.FC<WhaleWatcherListProps> = ({
                         : ''
                     }`}
                   >
-                    <div className="space-y-1 min-w-0">
+                    <div className="space-y-1 min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-2 min-w-0">
                         {isBuy ? (
                           <ArrowUpRight className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
@@ -1810,7 +1810,7 @@ export const WhaleWatcherList: React.FC<WhaleWatcherListProps> = ({
                         return (
                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] tabular-nums">
                             {cleanName && (
-                              <span className="font-sans font-medium text-slate-200">
+                              <span className="font-sans font-medium text-slate-200 max-w-[260px] truncate inline-block align-bottom">
                                 {cleanName}{' '}
                                 {act.coinSymbol && cleanName.toLowerCase() !== act.coinSymbol.toLowerCase() && (
                                   <span className="font-mono text-slate-400">({act.coinSymbol})</span>

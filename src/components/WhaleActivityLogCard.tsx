@@ -465,13 +465,13 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                       </div>
                     </td>
 
-                    <td className="px-4 py-2.5">
-                      <div className="flex items-center gap-2">
+                    <td className="px-4 py-2.5 min-w-[190px]">
+                      <div className="flex items-center gap-1.5 flex-nowrap">
                         <span className="font-mono font-semibold text-slate-100 whitespace-nowrap">
                           {tx.coinSymbol || txChain.nativeSymbol}
                         </span>
                         <span
-                          className={`rounded border px-1 py-0.5 font-mono text-[9px] font-semibold shrink-0 ${txChain.badgeClass}`}
+                          className={`rounded border px-1 py-0.5 font-mono text-[9px] font-semibold whitespace-nowrap shrink-0 ${txChain.badgeClass}`}
                         >
                           {txChain.shortLabel}
                         </span>
@@ -479,14 +479,14 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                           <button
                             type="button"
                             onClick={() => onInspectMint(tx.coinMint as string)}
-                            className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 hover:border-cyan-500/50 shrink-0"
+                            className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 hover:border-cyan-500/50 whitespace-nowrap shrink-0"
                           >
                             Scan
                           </button>
                         )}
                       </div>
                       {getDisplayCoinName(tx) && (
-                        <div className="text-[11px] font-medium text-slate-300 truncate max-w-[180px]">
+                        <div className="text-[11px] font-medium text-slate-300 truncate max-w-[220px] mt-0.5">
                           {getDisplayCoinName(tx)}
                         </div>
                       )}

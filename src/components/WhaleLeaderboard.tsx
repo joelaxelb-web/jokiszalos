@@ -279,26 +279,34 @@ export const WhaleLeaderboard: React.FC<WhaleLeaderboardProps> = ({
               return (
               <div
                 key={`${asset.chainId || 'sol'}-${asset.mint}`}
-                className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-slate-800/90 bg-[#0F1623] px-3.5 py-2.5 text-xs min-w-0"
+                className="flex flex-col justify-between gap-2.5 rounded-lg border border-slate-800/90 bg-[#0F1623] px-3.5 py-3 text-xs min-w-0"
               >
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span translate="no" className="notranslate font-semibold text-slate-100">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span translate="no" className="notranslate font-semibold text-sm text-slate-100 whitespace-nowrap shrink-0">
                       {asset.symbol}
                     </span>
                     <span
                       translate="no"
-                      className={`notranslate rounded border px-1 py-0.5 font-mono text-[9px] font-semibold ${assetChainMeta.badgeClass}`}
+                      className={`notranslate rounded border px-1 py-0.5 font-mono text-[9px] font-semibold whitespace-nowrap shrink-0 ${assetChainMeta.badgeClass}`}
                     >
                       {assetChainMeta.shortLabel}
                     </span>
-                    <span className="text-slate-600" aria-hidden="true">·</span>
-                    <span className="font-mono text-emerald-400 tabular-nums">
+                    {asset.name && asset.name.trim().toLowerCase() !== asset.symbol.trim().toLowerCase() && (
+                      <span translate="no" className="notranslate text-[11px] text-slate-400 truncate min-w-0">
+                        {asset.name}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
+                    <span className="text-emerald-400 whitespace-nowrap">
                       {asset.accumulatingWhaleCount} whale
                     </span>
                     <span className="text-slate-600" aria-hidden="true">·</span>
-                    <span className="font-mono text-slate-400 tabular-nums">
-                      WR {asset.avgWinRatePct}%
+                    <span className="whitespace-nowrap">WR {asset.avgWinRatePct}%</span>
+                    <span className="text-slate-600" aria-hidden="true">·</span>
+                    <span className="text-emerald-300 whitespace-nowrap">
+                      Net +{formatCompactUsd(asset.totalNetBuyUsd)}
                     </span>
                   </div>
                   <p className="font-mono text-[11px] text-slate-400 tabular-nums truncate">
@@ -306,11 +314,11 @@ export const WhaleLeaderboard: React.FC<WhaleLeaderboardProps> = ({
                     <span className={asset.priceChange1h >= 0 ? 'text-emerald-400' : 'text-red-400'}>
                       {formatSignedPct(asset.priceChange1h)} 1h
                     </span>
-                    ) · Net +{formatCompactUsd(asset.totalNetBuyUsd)}
+                    )
                   </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1 shrink-0">
+                <div className="flex items-center gap-1.5 pt-1 border-t border-slate-800/70">
                   <button
                     type="button"
                     onClick={() =>
@@ -325,16 +333,16 @@ export const WhaleLeaderboard: React.FC<WhaleLeaderboardProps> = ({
                       })
                     }
                     title={`Open ${asset.symbol} chart`}
-                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300 transition-colors"
+                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300 transition-colors whitespace-nowrap"
                   >
-                    <BarChart2 className="h-3 w-3" />
+                    <BarChart2 className="h-3 w-3 shrink-0" />
                     <span>Chart</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => onAddWatchlist(asset.mint)}
                     title={`Add ${asset.symbol} to Watchlist`}
-                    className="rounded border border-slate-700 bg-slate-800/70 px-2 py-1 text-[11px] font-medium text-slate-300 hover:text-white transition-colors"
+                    className="rounded border border-slate-700 bg-slate-800/70 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap"
                   >
                     + Watch
                   </button>
@@ -528,7 +536,7 @@ export const WhaleLeaderboard: React.FC<WhaleLeaderboardProps> = ({
                                   chainId: asset.chainId ?? entry.chainId,
                                 })
                               }
-                              className="inline-flex items-center gap-0.5 text-emerald-300 hover:text-emerald-200 hover:underline tabular-nums"
+                              className="inline-flex items-center gap-0.5 text-emerald-300 hover:text-emerald-200 hover:underline tabular-nums whitespace-nowrap"
                             >
                               <span translate="no" className="notranslate">
                                 {asset.symbol} (+{formatCompactUsd(asset.netBuyUsd)})

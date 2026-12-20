@@ -852,11 +852,11 @@ export const MomentumSniperView: React.FC<MomentumSniperViewProps> = ({
           {activeCandidate ? (
             <div className="min-w-0 overflow-hidden rounded-xl border border-slate-800 bg-[#0F1623] p-5 space-y-5">
               {/* Header */}
-              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-800 pb-4">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-col gap-3 border-b border-slate-800 pb-4">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <Crosshair className="h-4 w-4 shrink-0 text-emerald-400" />
-                    <h3 className="font-display text-base font-bold text-slate-50 truncate">
+                    <h3 className="font-display text-base font-bold text-slate-50 leading-snug break-words">
                       <span translate="no" className="notranslate">{activeCandidate.symbol}</span> · {activeCandidate.snipePhase}
                     </h3>
                     {(() => {
@@ -864,19 +864,19 @@ export const MomentumSniperView: React.FC<MomentumSniperViewProps> = ({
                       return (
                         <span
                           translate="no"
-                          className={`notranslate rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${cm.badgeClass}`}
+                          className={`notranslate rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 ${cm.badgeClass}`}
                         >
                           {cm.shortLabel} · {cm.label}
                         </span>
                       );
                     })()}
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
                     <span translate="no" className="notranslate">{shortenAddress(activeCandidate.mint, 6)}</span>
                     <button
                       type="button"
                       onClick={() => handleCopyMint(activeCandidate.mint)}
-                      className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-100"
+                      className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-100 whitespace-nowrap"
                     >
                       {copiedMint ? (
                         <Check className="h-3 w-3 text-emerald-400" />

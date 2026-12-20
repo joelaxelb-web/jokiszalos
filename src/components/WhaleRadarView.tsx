@@ -1012,46 +1012,51 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
                       isSelected ? 'bg-slate-800/70' : 'hover:bg-slate-800/40'
                     }`}
                   >
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1">
                         {item.logoUri ? (
                           <img
                             src={item.logoUri}
                             alt={item.symbol}
                             referrerPolicy="no-referrer"
-                            className="h-7 w-7 shrink-0 rounded-full bg-slate-800 object-cover"
+                            className="mt-0.5 h-8 w-8 shrink-0 rounded-full bg-slate-800 object-cover"
                           />
                         ) : (
-                          <div translate="no" className="notranslate flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-slate-800 font-mono text-[10px] font-semibold text-slate-300">
+                          <div translate="no" className="notranslate mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-800 font-mono text-[10px] font-semibold text-slate-300">
                             {item.symbol.slice(0, 2)}
                           </div>
                         )}
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span translate="no" className="notranslate font-semibold text-sm text-slate-100 truncate">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span translate="no" className="notranslate font-semibold text-sm text-slate-100 whitespace-nowrap shrink-0">
                               {item.symbol}
                             </span>
                             <span
                               translate="no"
-                              className={`notranslate rounded border px-1 py-0.5 font-mono text-[9px] font-semibold ${itemChainMeta.badgeClass}`}
+                              className={`notranslate rounded border px-1 py-0.5 font-mono text-[9px] font-semibold whitespace-nowrap shrink-0 ${itemChainMeta.badgeClass}`}
                             >
                               {itemChainMeta.shortLabel}
                             </span>
-                            <span className="text-[11px] text-emerald-400 font-medium truncate">
-                              {item.belumBaggerLabel}
-                            </span>
+                            {item.name && item.name.trim().toLowerCase() !== item.symbol.trim().toLowerCase() && (
+                              <span translate="no" className="notranslate text-xs text-slate-400 truncate min-w-0">
+                                {item.name}
+                              </span>
+                            )}
                           </div>
-                          <p translate="no" className="notranslate font-mono text-[11px] text-slate-400 tabular-nums">
+                          <p className="text-[11px] text-emerald-400 font-medium truncate">
+                            {item.belumBaggerLabel}
+                          </p>
+                          <p translate="no" className="notranslate font-mono text-[11px] text-slate-400 tabular-nums whitespace-nowrap">
                             Cap {formatCompactUsd(item.marketCap)} · Liq {formatCompactUsd(item.liquidityUsd)}
                           </p>
                         </div>
                       </div>
 
-                      <div translate="no" className="notranslate text-right font-mono tabular-nums shrink-0">
-                        <p className="text-xs font-semibold text-slate-100">
+                      <div translate="no" className="notranslate text-right font-mono tabular-nums shrink-0 space-y-0.5">
+                        <p className="text-xs font-semibold text-slate-100 whitespace-nowrap">
                           2x Score: {item.upside2xScore}/100
                         </p>
-                        <p className="text-[11px] text-emerald-400">
+                        <p className="text-[11px] text-emerald-400 whitespace-nowrap">
                           2x Target: {formatPrice(item.target2xPriceUsd)}
                         </p>
                       </div>
@@ -1123,38 +1128,79 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
             <>
               {/* Top Action Header + Live Interactive Specific Chart */}
               <div className="min-w-0 overflow-hidden rounded-xl border border-slate-800 bg-[#0F1623] p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h3 translate="no" className="notranslate font-display text-lg font-bold text-slate-50">
-                        {activeCandidate.symbol} · {activeCandidate.name}
-                      </h3>
-                      <span
+                <div className="flex flex-col gap-3.5 border-b border-slate-800/80 pb-3.5">
+                  <div className="flex items-start gap-3 min-w-0">
+                    {activeCandidate.logoUri ? (
+                      <img
+                        src={activeCandidate.logoUri}
+                        alt={activeCandidate.symbol}
+                        referrerPolicy="no-referrer"
+                        className="mt-0.5 h-10 w-10 shrink-0 rounded-full bg-slate-800 object-cover ring-1 ring-slate-700/80"
+                      />
+                    ) : (
+                      <div
                         translate="no"
-                        className={`notranslate rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                          getPumpFunChainMeta(activeCandidate.chainId, activeCandidate.mint).badgeClass
-                        }`}
+                        className="notranslate mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-slate-800 font-mono text-xs font-bold text-slate-200 ring-1 ring-slate-700/80"
                       >
-                        {getPumpFunChainMeta(activeCandidate.chainId, activeCandidate.mint).label}
-                      </span>
+                        {activeCandidate.symbol.slice(0, 2)}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <h3
+                          translate="no"
+                          className="notranslate font-display text-lg font-bold leading-snug text-slate-50 break-words"
+                        >
+                          {activeCandidate.symbol}
+                          {activeCandidate.name &&
+                          activeCandidate.name.trim().toLowerCase() !==
+                            activeCandidate.symbol.trim().toLowerCase() ? (
+                            <span className="font-semibold text-slate-300">
+                              {' '}· {activeCandidate.name}
+                            </span>
+                          ) : null}
+                        </h3>
+                        <span
+                          translate="no"
+                          className={`notranslate rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 ${
+                            getPumpFunChainMeta(activeCandidate.chainId, activeCandidate.mint)
+                              .badgeClass
+                          }`}
+                        >
+                          {getPumpFunChainMeta(activeCandidate.chainId, activeCandidate.mint).label}
+                        </span>
+                      </div>
+                      <div
+                        translate="no"
+                        className="notranslate flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs text-slate-400 tabular-nums"
+                      >
+                        <span className="whitespace-nowrap">
+                          Price{' '}
+                          <span className="text-slate-200 font-medium">
+                            {formatPrice(activeCandidate.priceUsd)}
+                          </span>
+                        </span>
+                        <span className="text-slate-600" aria-hidden="true">→</span>
+                        <span className="whitespace-nowrap">
+                          2x Target{' '}
+                          <span className="text-emerald-400 font-semibold">
+                            {formatPrice(activeCandidate.target2xPriceUsd)}
+                          </span>
+                        </span>
+                        <span className="text-slate-600" aria-hidden="true">·</span>
+                        <span className="whitespace-nowrap">DEX {activeCandidate.dexId}</span>
+                      </div>
                     </div>
-                    <p translate="no" className="notranslate font-mono text-xs text-slate-400 tabular-nums">
-                      Price {formatPrice(activeCandidate.priceUsd)} &rarr; 2x Target{' '}
-                      <span className="text-emerald-400 font-semibold">
-                        {formatPrice(activeCandidate.target2xPriceUsd)}
-                      </span>{' '}
-                      · DEX {activeCandidate.dexId}
-                    </p>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={() => onOpenFullChart(activeCandidate)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white transition-colors"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white transition-colors whitespace-nowrap shrink-0"
                     >
-                      <BarChart2 className="h-3.5 w-3.5" />
-                      Expand Chart
+                      <BarChart2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>Expand Chart</span>
                     </button>
                     <button
                       type="button"
@@ -1175,7 +1221,7 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
                           })
                         }
                         title={`Stop showing ${activeCandidate.symbol} in entry suggestions`}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-amber-500/45 hover:text-amber-200 transition-colors whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-amber-500/45 hover:text-amber-200 transition-colors whitespace-nowrap shrink-0"
                       >
                         <EyeOff className="h-3.5 w-3.5 shrink-0" />
                         <span>Hide Coin</span>
@@ -1185,12 +1231,12 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
                       type="button"
                       disabled={analyzingAi}
                       onClick={handleAnalyzeWhale2x}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 transition-colors"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 sm:ml-auto"
                     >
                       {analyzingAi ? (
-                        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                        <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />
                       ) : (
-                        <Sparkles className="h-3.5 w-3.5" />
+                        <Sparkles className="h-3.5 w-3.5 shrink-0" />
                       )}
                       <span>{analyzingAi ? 'Analyzing...' : 'Analyze Whale & 2x Upside'}</span>
                     </button>

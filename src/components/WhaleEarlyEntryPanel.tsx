@@ -771,32 +771,36 @@ export const WhaleEarlyEntryPanel: React.FC<WhaleEarlyEntryPanelProps> = ({
                 >
                   {/* Top Row: Token Identity + Upside Score */}
                   <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
                       {coin.logoUri ? (
                         <img
                           src={coin.logoUri}
                           alt={coin.symbol}
                           referrerPolicy="no-referrer"
-                          className="h-9 w-9 shrink-0 rounded-full bg-slate-800 object-cover"
+                          className="mt-0.5 h-9 w-9 shrink-0 rounded-full bg-slate-800 object-cover"
                         />
                       ) : (
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-800 font-mono text-xs font-bold text-slate-200">
+                        <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-800 font-mono text-xs font-bold text-slate-200">
                           {coin.symbol.slice(0, 2)}
                         </div>
                       )}
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="font-display text-base font-bold text-slate-50 truncate">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <h3 className="font-display text-base font-bold text-slate-50 whitespace-nowrap shrink-0">
                             {coin.symbol}
                           </h3>
                           <span
-                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${chainMeta.badgeClass}`}
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap shrink-0 ${chainMeta.badgeClass}`}
                           >
                             {chainMeta.shortLabel}
                           </span>
-                          <span className="text-xs text-slate-400 truncate">{coin.name}</span>
+                          {coin.name && coin.name.trim().toLowerCase() !== coin.symbol.trim().toLowerCase() && (
+                            <span className="text-xs text-slate-400 truncate min-w-0">
+                              {coin.name}
+                            </span>
+                          )}
                         </div>
-                        <p className="font-mono text-xs text-slate-400 tabular-nums">
+                        <p className="font-mono text-[11px] text-slate-400 tabular-nums truncate">
                           Age {coin.pairAgeLabel} · {coin.dexId} · MCap{' '}
                           {formatCompactUsd(coin.marketCap)} · Liq{' '}
                           {formatCompactUsd(coin.liquidityUsd)}
@@ -804,11 +808,11 @@ export const WhaleEarlyEntryPanel: React.FC<WhaleEarlyEntryPanelProps> = ({
                       </div>
                     </div>
 
-                    <div className="text-right font-mono tabular-nums shrink-0">
-                      <p className="text-xs font-semibold text-emerald-400">
+                    <div className="text-right font-mono tabular-nums shrink-0 space-y-0.5">
+                      <p className="text-xs font-semibold text-emerald-400 whitespace-nowrap">
                         Upside {coin.potentialUpsideScore}/100
                       </p>
-                      <p className="text-xs text-slate-300">
+                      <p className="text-xs text-slate-300 whitespace-nowrap">
                         Safety {coin.rugSafetyScore}/100
                       </p>
                     </div>

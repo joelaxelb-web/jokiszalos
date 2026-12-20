@@ -594,7 +594,7 @@ export const WhalePnlLeaderboard: React.FC<WhalePnlLeaderboardProps> = ({
                                 })
                               }
                               title={`Open ${asset.symbol} chart (${formatPrice(asset.priceUsd)})`}
-                              className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#090D16] px-2 py-1 text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300 transition-colors tabular-nums"
+                              className="inline-flex items-center gap-1 rounded border border-slate-800 bg-[#090D16] px-2 py-1 text-slate-200 hover:border-emerald-500/50 hover:text-emerald-300 transition-colors tabular-nums whitespace-nowrap"
                             >
                               <BarChart2 className="h-3 w-3 text-slate-400" />
                               <span>{asset.symbol}</span>
