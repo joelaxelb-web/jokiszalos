@@ -137,6 +137,11 @@ function annotateActivitiesEarlyStatus(
       deduped.set(key, {
         ...existing,
         ...item,
+        coinName: item.coinName ?? existing.coinName,
+        totalSupply: item.totalSupply ?? existing.totalSupply,
+        supplySharePct: item.supplySharePct ?? existing.supplySharePct,
+        remainingTokenAmount: item.remainingTokenAmount ?? existing.remainingTokenAmount,
+        remainingSupplyPct: item.remainingSupplyPct ?? existing.remainingSupplyPct,
         coinBuyCount: item.coinBuyCount ?? existing.coinBuyCount,
         isEarlyBuy: item.isEarlyBuy ?? existing.isEarlyBuy,
         entryStage: item.entryStage ?? existing.entryStage,
@@ -1777,14 +1782,81 @@ export const WhaleWatcherList: React.FC<WhaleWatcherListProps> = ({
                           {shortenAddress(act.walletAddress, 4)}
                         </span>
                       </div>
+                      {(() => {
+                        const fmtPct = (v?: number) => {
+                          if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return null;
+                          if (v === 0) return '0%';
+                          if (v < 0.0001) return '<0.0001%';
+                          if (v < 0.01) return `${v.toFixed(4)}%`;
+                          if (v < 1) return `${v.toFixed(3)}%`;
+                          return `${v.toFixed(2)}%`;
+                        };
+                        const fmtExact = (v?: number) => {
+                          if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) return null;
+                          if (v === 0) return '0';
+                          return v.toLocaleString('en-US', {
+                            maximumFractionDigits: v >= 1000 ? 2 : v >= 1 ? 4 : 6,
+                          });
+                        };
+                        const cleanName =
+                          act.coinName && act.coinName !== 'SPL Token' && !act.coinName.includes('...')
+                            ? act.coinName
+                            : null;
+                        const pctBoughtOrSold = fmtPct(act.supplySharePct);
+                        const remBal = act.remainingTokenAmount ?? act.postTradeTokenAmount;
+                        const remPct = fmtPct(act.remainingSupplyPct);
+                        const remExact = fmtExact(remBal);
+                        const txExact = fmtExact(act.tokenAmount);
+                        return (
+                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] tabular-nums">
+                            {cleanName && (
+                              <span className="font-sans font-medium text-slate-200">
+                                {cleanName}{' '}
+                                {act.coinSymbol && cleanName.toLowerCase() !== act.coinSymbol.toLowerCase() && (
+                                  <span className="font-mono text-slate-400">({act.coinSymbol})</span>
+                                )}
+                              </span>
+                            )}
+                            {pctBoughtOrSold && (
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  isBuy
+                                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                                    : isSell
+                                    ? 'border-red-500/40 bg-red-500/10 text-red-300'
+                                    : 'border-slate-700 bg-slate-800/60 text-slate-300'
+                                }`}
+                              >
+                                {isBuy ? 'Bought' : isSell ? 'Sold' : 'Moved'} {pctBoughtOrSold} supply
+                              </span>
+                            )}
+                            {txExact && act.tokenAmount && act.tokenAmount > 0 && (
+                              <span className="text-[10px] text-slate-300">
+                                {isBuy ? '+' : isSell ? '-' : ''}{txExact} {act.coinSymbol || ''}
+                              </span>
+                            )}
+                            {isSell && remExact !== null && (
+                              <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                                Remaining:{' '}
+                                {remPct
+                                  ? `${remPct} supply`
+                                  : typeof act.soldPortionPct === 'number'
+                                  ? `${Math.max(0, 100 - act.soldPortionPct).toFixed(1)}% pos`
+                                  : 'Held'}{' '}
+                                ({remExact} {act.coinSymbol || ''})
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                       {entryInfo.isEarly && (
                         <p className="text-[11px] text-emerald-300/90">
-                          Early whale accumulation window — buy #{entryInfo.buyCount ?? 1} of 3 max early entries on {act.coinSymbol || 'this token'}.
+                          Early whale accumulation window — buy #{entryInfo.buyCount ?? 1} of 3 max early entries on {act.coinName || act.coinSymbol || 'this token'}.
                         </p>
                       )}
                       {entryInfo.isPastEarly && (
                         <p className="text-[11px] text-amber-300/80">
-                          Whale has already bought {act.coinSymbol || 'this token'} {entryInfo.buyCount ?? '4+'} times (&gt;3 buys) — early entry window has passed.
+                          Whale has already bought {act.coinName || act.coinSymbol || 'this token'} {entryInfo.buyCount ?? '4+'} times (&gt;3 buys) — early entry window has passed.
                         </p>
                       )}
                       {isSell && (

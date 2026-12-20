@@ -8988,6 +8988,26 @@ async function dispatchStaticApiFallback(
         : null;
       if (cached) return jsonResponse(cached);
 
+      const computeStaticSupplyPct = (
+        amount?: number | null,
+        totalSupply?: number | null
+      ): number | undefined => {
+        if (
+          typeof amount !== 'number' ||
+          !Number.isFinite(amount) ||
+          amount < 0 ||
+          typeof totalSupply !== 'number' ||
+          !Number.isFinite(totalSupply) ||
+          totalSupply <= 0
+        ) {
+          return undefined;
+        }
+        const pct = (amount / totalSupply) * 100;
+        if (!Number.isFinite(pct) || pct < 0) return undefined;
+        const clamped = Math.min(100, pct);
+        return Number(clamped.toFixed(clamped < 0.01 ? 6 : clamped < 1 ? 4 : 3));
+      };
+
       const activeWallets = list.filter((w) => w.active).slice(0, 6);
       const activityLists = await runWithConcurrency(activeWallets, 2, async (fw) => {
         if (isValidEvmAddr(fw.walletAddress)) {
@@ -9003,28 +9023,101 @@ async function dispatchStaticApiFallback(
           };
           const apiBase = bsHosts[ch] || bsHosts.base;
           try {
-            const trRes = await baseFetch(`${apiBase}/addresses/${encodeURIComponent(fw.walletAddress)}/token-transfers`, undefined, 4500);
+            const [trRes, tokRes] = await Promise.all([
+              baseFetch(
+                `${apiBase}/addresses/${encodeURIComponent(fw.walletAddress)}/token-transfers`,
+                undefined,
+                4500
+              ),
+              baseFetch(
+                `${apiBase}/addresses/${encodeURIComponent(fw.walletAddress)}/tokens?type=ERC-20`,
+                undefined,
+                4500
+              ).catch(() => null),
+            ]);
             if (!trRes.ok) return [] as FollowedWhaleLiveActivityItem[];
+
+            const heldByAddr = new Map<
+              string,
+              { balance: number; totalSupply?: number; name?: string; symbol?: string }
+            >();
+            if (tokRes && tokRes.ok) {
+              const tokJson = (await tokRes.json().catch(() => null)) as {
+                items?: Array<{
+                  value?: string;
+                  token?: {
+                    address?: string;
+                    address_hash?: string;
+                    name?: string;
+                    symbol?: string;
+                    decimals?: string;
+                    total_supply?: string;
+                  };
+                }>;
+              } | null;
+              for (const row of tokJson?.items ?? []) {
+                const addr = (row.token?.address_hash || row.token?.address || '').toLowerCase();
+                if (!addr) continue;
+                const dec = Number(row.token?.decimals ?? 18);
+                const div = Math.pow(10, Number.isFinite(dec) ? dec : 18);
+                const bal = Number(row.value ?? 0) / div;
+                const rawSup = Number(row.token?.total_supply ?? 0);
+                const sup = Number.isFinite(rawSup) && rawSup > 0 ? rawSup / div : undefined;
+                heldByAddr.set(addr, {
+                  balance: Number.isFinite(bal) && bal >= 0 ? bal : 0,
+                  totalSupply: sup,
+                  name: row.token?.name?.trim() || undefined,
+                  symbol: row.token?.symbol?.trim() || undefined,
+                });
+              }
+            }
+
             const tj = (await trRes.json()) as {
               items?: Array<{
                 tx_hash?: string;
                 timestamp?: string;
                 from?: { hash?: string };
                 to?: { hash?: string };
-                token?: { address?: string; address_hash?: string; symbol?: string; decimals?: string; exchange_rate?: string };
+                token?: {
+                  address?: string;
+                  address_hash?: string;
+                  name?: string;
+                  symbol?: string;
+                  decimals?: string;
+                  total_supply?: string;
+                  exchange_rate?: string;
+                };
                 total?: { value?: string; decimals?: string };
               }>;
             };
             const selfL = fw.walletAddress.toLowerCase();
             return (tj.items ?? []).slice(0, 16).map<FollowedWhaleLiveActivityItem>((tr, idx) => {
               const mint = tr.token?.address_hash || tr.token?.address || '';
-              const sym = tr.token?.symbol || 'ERC20';
+              const held = mint ? heldByAddr.get(mint.toLowerCase()) : undefined;
+              const sym = tr.token?.symbol?.trim() || held?.symbol || 'ERC20';
+              const coinName = tr.token?.name?.trim() || held?.name || sym;
               const isIn = (tr.to?.hash ?? '').toLowerCase() === selfL;
               const dec = Number(tr.total?.decimals ?? tr.token?.decimals ?? 18);
-              const amt = Number(tr.total?.value ?? 0) / Math.pow(10, Number.isFinite(dec) ? dec : 18);
+              const div = Math.pow(10, Number.isFinite(dec) ? dec : 18);
+              const amt = Number(tr.total?.value ?? 0) / div;
+              const rawSup = Number(tr.token?.total_supply ?? 0);
+              const parsedSup = Number.isFinite(rawSup) && rawSup > 0 ? rawSup / div : undefined;
+              const totalSupply = parsedSup ?? held?.totalSupply;
               const px = Number(tr.token?.exchange_rate ?? 0) || 0;
               const sig = tr.tx_hash || `${fw.walletAddress}-${idx}`;
               const side: 'buy' | 'sell' = isIn ? 'buy' : 'sell';
+              const remainingTokenAmount =
+                tokRes && tokRes.ok ? (held?.balance ?? 0) : undefined;
+              const supplySharePct = computeStaticSupplyPct(amt, totalSupply);
+              const remainingSupplyPct = computeStaticSupplyPct(remainingTokenAmount, totalSupply);
+              const preTradeTokenAmount =
+                remainingTokenAmount !== undefined
+                  ? Math.max(0, side === 'sell' ? remainingTokenAmount + amt : remainingTokenAmount - amt)
+                  : undefined;
+              const soldPortionPct =
+                side === 'sell' && preTradeTokenAmount !== undefined && preTradeTokenAmount > 0
+                  ? Number(Math.min(100, (amt / preTradeTokenAmount) * 100).toFixed(2))
+                  : undefined;
               return {
                 id: `${fw.id}-${sig}`,
                 walletId: fw.id,
@@ -9036,8 +9129,17 @@ async function dispatchStaticApiFallback(
                 actionLabel: `${side === 'buy' ? 'BUY' : 'SELL'} ${sym}`,
                 tradeSide: side,
                 coinSymbol: sym,
+                coinName,
                 coinMint: mint,
                 tokenAmount: amt,
+                totalSupply,
+                supplySharePct,
+                remainingTokenAmount,
+                remainingSupplyPct,
+                preTradeTokenAmount,
+                postTradeTokenAmount: remainingTokenAmount,
+                soldPortionPct,
+                isSignificantDump: side === 'sell' && typeof soldPortionPct === 'number' && soldPortionPct >= 20,
                 estimatedUsd: Number((amt * px).toFixed(2)),
                 solDelta: 0,
                 feeSol: 0,
@@ -9055,7 +9157,7 @@ async function dispatchStaticApiFallback(
             Array<{ signature: string; slot?: number; err?: unknown; blockTime?: number }>
           >('getSignaturesForAddress', [fw.walletAddress, { limit: 12 }]);
           const valid = (sigsRes.result ?? []).filter((s) => !s.err).slice(0, 10);
-          return await runWithConcurrency(valid, 3, async (s): Promise<FollowedWhaleLiveActivityItem> => {
+          const rawItems = await runWithConcurrency(valid, 3, async (s): Promise<FollowedWhaleLiveActivityItem> => {
             try {
               const txRes = await callSolanaPublicRpc<{
                 meta?: {
@@ -9089,23 +9191,36 @@ async function dispatchStaticApiFallback(
               }
               let primaryMint = WSOL_MINT_ADDR;
               let primaryDelta = solDelta;
+              let preBal: number | undefined;
+              let postBal: number | undefined;
               for (const m of new Set([...preM.keys(), ...postM.keys()])) {
-                const d = (postM.get(m) ?? 0) - (preM.get(m) ?? 0);
+                const pr = preM.get(m) ?? 0;
+                const po = postM.get(m) ?? 0;
+                const d = po - pr;
                 if (Math.abs(d) > 0.0001) {
                   primaryMint = m;
                   primaryDelta = d;
+                  preBal = pr;
+                  postBal = po;
                   break;
                 }
               }
-              const sym = primaryMint === WSOL_MINT_ADDR ? 'SOL' : `${primaryMint.slice(0, 4)}..${primaryMint.slice(-4)}`;
-              const side: 'buy' | 'sell' | 'transfer' =
-                primaryMint !== WSOL_MINT_ADDR
-                  ? primaryDelta > 0 && solDelta < -0.0005
-                    ? 'buy'
-                    : primaryDelta < 0 && solDelta > 0.0005
-                    ? 'sell'
-                    : 'transfer'
-                  : 'transfer';
+              const isNonSolToken = primaryMint !== WSOL_MINT_ADDR;
+              const absDelta = Math.abs(primaryDelta);
+              const sym = isNonSolToken ? `${primaryMint.slice(0, 4)}..${primaryMint.slice(-4)}` : 'SOL';
+              const side: 'buy' | 'sell' | 'transfer' = isNonSolToken
+                ? primaryDelta > 0 && solDelta < -0.0005
+                  ? 'buy'
+                  : primaryDelta < 0 && solDelta > 0.0005
+                  ? 'sell'
+                  : 'transfer'
+                : 'transfer';
+              const remainingTokenAmount =
+                isNonSolToken && typeof postBal === 'number' ? Math.max(0, postBal) : undefined;
+              const soldPortionPct =
+                side === 'sell' && typeof preBal === 'number' && preBal > 0
+                  ? Number(Math.min(100, (absDelta / preBal) * 100).toFixed(2))
+                  : undefined;
               return {
                 id: `${fw.id}-${s.signature}`,
                 walletId: fw.id,
@@ -9117,8 +9232,14 @@ async function dispatchStaticApiFallback(
                 actionLabel: side === 'buy' ? `BUY ${sym}` : side === 'sell' ? `SELL ${sym}` : `TX ${sym}`,
                 tradeSide: side,
                 coinSymbol: sym,
+                coinName: isNonSolToken ? undefined : 'Solana',
                 coinMint: primaryMint,
-                tokenAmount: Math.abs(primaryDelta),
+                tokenAmount: absDelta,
+                preTradeTokenAmount: isNonSolToken ? preBal : undefined,
+                postTradeTokenAmount: remainingTokenAmount,
+                remainingTokenAmount,
+                soldPortionPct,
+                isSignificantDump: side === 'sell' && typeof soldPortionPct === 'number' && soldPortionPct >= 20,
                 solDelta: Number(solDelta.toFixed(6)),
                 feeSol: (tx?.meta?.fee ?? 5000) / 1_000_000_000,
                 status: 'Success',
@@ -9142,6 +9263,111 @@ async function dispatchStaticApiFallback(
               };
             }
           });
+
+          // Enrich unique SPL mints with real coin name, symbol, price & exact totalSupply
+          const WSOL_MINT_ADDR = 'So11111111111111111111111111111111111111112';
+          const uniqueMints = Array.from(
+            new Set(
+              rawItems
+                .map((it) => it.coinMint)
+                .filter((m): m is string => Boolean(m && m !== WSOL_MINT_ADDR && isValidSolAddr(m)))
+            )
+          );
+          if (uniqueMints.length > 0) {
+            const metaByMint = new Map<
+              string,
+              { symbol?: string; name?: string; priceUsd?: number; totalSupply?: number }
+            >();
+            await Promise.all([
+              (async () => {
+                try {
+                  const dsRes = await baseFetch(
+                    `https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(uniqueMints.slice(0, 30).join(','))}`,
+                    undefined,
+                    4500
+                  );
+                  if (!dsRes.ok) return;
+                  const dsJson = (await dsRes.json()) as {
+                    pairs?: Array<{
+                      chainId?: string;
+                      baseToken?: { address?: string; name?: string; symbol?: string };
+                      priceUsd?: string;
+                      fdv?: number;
+                      liquidity?: { usd?: number };
+                    }>;
+                  };
+                  const bestLiq = new Map<string, number>();
+                  for (const p of dsJson.pairs ?? []) {
+                    if (p.chainId && p.chainId !== 'solana') continue;
+                    const addr = p.baseToken?.address;
+                    if (!addr) continue;
+                    const liq = Number(p.liquidity?.usd ?? 0);
+                    if (liq < (bestLiq.get(addr) ?? -1)) continue;
+                    bestLiq.set(addr, liq);
+                    const priceUsd = Number(p.priceUsd ?? 0);
+                    const fdv = Number(p.fdv ?? 0);
+                    const existing = metaByMint.get(addr) ?? {};
+                    metaByMint.set(addr, {
+                      ...existing,
+                      symbol: p.baseToken?.symbol?.trim() || existing.symbol,
+                      name: p.baseToken?.name?.trim() || existing.name,
+                      priceUsd: Number.isFinite(priceUsd) && priceUsd > 0 ? priceUsd : existing.priceUsd,
+                      totalSupply:
+                        existing.totalSupply ??
+                        (Number.isFinite(fdv) && fdv > 0 && Number.isFinite(priceUsd) && priceUsd > 0
+                          ? fdv / priceUsd
+                          : undefined),
+                    });
+                  }
+                } catch {
+                  // Ignore DexScreener timeout in fallback mode
+                }
+              })(),
+              runWithConcurrency(uniqueMints.slice(0, 10), 3, async (mint) => {
+                try {
+                  const supRes = await callSolanaPublicRpc<{ value?: { uiAmount?: number | null } }>(
+                    'getTokenSupply',
+                    [mint]
+                  );
+                  const uiSup = supRes.result?.value?.uiAmount;
+                  if (typeof uiSup === 'number' && Number.isFinite(uiSup) && uiSup > 0) {
+                    const existing = metaByMint.get(mint) ?? {};
+                    metaByMint.set(mint, { ...existing, totalSupply: uiSup });
+                  }
+                } catch {
+                  // Ignore RPC timeout for individual mint supply lookup
+                }
+              }),
+            ]);
+
+            for (const item of rawItems) {
+              if (!item.coinMint || item.coinMint === WSOL_MINT_ADDR) continue;
+              const meta = metaByMint.get(item.coinMint);
+              if (!meta) continue;
+              if (meta.symbol) {
+                item.coinSymbol = meta.symbol;
+                item.actionLabel =
+                  item.tradeSide === 'buy'
+                    ? `BUY ${meta.symbol}`
+                    : item.tradeSide === 'sell'
+                    ? `SELL ${meta.symbol}`
+                    : `TX ${meta.symbol}`;
+              }
+              if (meta.name) {
+                item.coinName = meta.name;
+              }
+              if (meta.totalSupply) {
+                item.totalSupply = meta.totalSupply;
+                item.supplySharePct = computeStaticSupplyPct(item.tokenAmount, meta.totalSupply);
+                item.remainingSupplyPct = computeStaticSupplyPct(item.remainingTokenAmount, meta.totalSupply);
+              }
+              if (meta.priceUsd && typeof item.tokenAmount === 'number') {
+                item.estimatedUsd = Number((item.tokenAmount * meta.priceUsd).toFixed(2));
+              }
+            }
+          }
+
+          return rawItems;
         } catch {
           return [] as FollowedWhaleLiveActivityItem[];
         }

@@ -78,6 +78,35 @@ function getBuyEntryInfo(item: FollowedWhaleLiveActivityItem): {
   return { buyCount: null, isEarly: false, isPastEarly: false };
 }
 
+function formatSupplyPct(pct?: number): string {
+  if (typeof pct !== 'number' || !Number.isFinite(pct) || pct < 0) return '--';
+  if (pct === 0) return '0%';
+  if (pct < 0.0001) return '<0.0001%';
+  if (pct < 0.01) return `${pct.toFixed(4)}%`;
+  if (pct < 1) return `${pct.toFixed(3)}%`;
+  return `${pct.toFixed(2)}%`;
+}
+
+function formatExactTokenAmount(amount?: number): string {
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0) return '--';
+  if (amount === 0) return '0';
+  if (amount >= 1000) {
+    return amount.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  }
+  if (amount >= 1) {
+    return amount.toLocaleString('en-US', { maximumFractionDigits: 4 });
+  }
+  return amount.toLocaleString('en-US', { maximumFractionDigits: 6 });
+}
+
+function getDisplayCoinName(tx: FollowedWhaleLiveActivityItem): string | null {
+  const name = tx.coinName?.trim();
+  if (!name || name === 'SPL Token') return null;
+  if (tx.coinSymbol && name.toLowerCase() === tx.coinSymbol.trim().toLowerCase()) return null;
+  if (name.includes('...') || name.endsWith('..')) return null;
+  return name;
+}
+
 export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.memo(({
   followedWhales,
   onOpenWhaleRadar,
@@ -155,6 +184,11 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
       map.set(key, {
         ...existing,
         ...item,
+        coinName: item.coinName ?? existing?.coinName,
+        totalSupply: item.totalSupply ?? existing?.totalSupply,
+        supplySharePct: item.supplySharePct ?? existing?.supplySharePct,
+        remainingTokenAmount: item.remainingTokenAmount ?? existing?.remainingTokenAmount,
+        remainingSupplyPct: item.remainingSupplyPct ?? existing?.remainingSupplyPct,
         coinBuyCount: item.coinBuyCount ?? existing?.coinBuyCount,
         isEarlyBuy: item.isEarlyBuy ?? existing?.isEarlyBuy,
         entryStage: item.entryStage ?? existing?.entryStage,
@@ -352,6 +386,7 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                 <th className="px-4 py-2.5">Entry Stage</th>
                 <th className="px-4 py-2.5">Whale</th>
                 <th className="px-4 py-2.5">Token / Coin</th>
+                <th className="px-4 py-2.5 text-right">Supply % &amp; Holdings</th>
                 <th className="px-4 py-2.5 text-right">Est. Value</th>
                 <th className="px-4 py-2.5 text-right">Native Delta</th>
                 <th className="px-4 py-2.5 text-right">Time</th>
@@ -430,13 +465,13 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                       </div>
                     </td>
 
-                    <td className="px-4 py-2.5 whitespace-nowrap">
+                    <td className="px-4 py-2.5">
                       <div className="flex items-center gap-2">
-                        <span className="font-mono font-semibold text-slate-100">
+                        <span className="font-mono font-semibold text-slate-100 whitespace-nowrap">
                           {tx.coinSymbol || txChain.nativeSymbol}
                         </span>
                         <span
-                          className={`rounded border px-1 py-0.5 font-mono text-[9px] font-semibold ${txChain.badgeClass}`}
+                          className={`rounded border px-1 py-0.5 font-mono text-[9px] font-semibold shrink-0 ${txChain.badgeClass}`}
                         >
                           {txChain.shortLabel}
                         </span>
@@ -444,15 +479,79 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                           <button
                             type="button"
                             onClick={() => onInspectMint(tx.coinMint as string)}
-                            className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 hover:border-cyan-500/50"
+                            className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 hover:border-cyan-500/50 shrink-0"
                           >
                             Scan
                           </button>
                         )}
                       </div>
+                      {getDisplayCoinName(tx) && (
+                        <div className="text-[11px] font-medium text-slate-300 truncate max-w-[180px]">
+                          {getDisplayCoinName(tx)}
+                        </div>
+                      )}
                       {tx.coinMint && (
                         <div className="font-mono text-[10px] text-slate-500">
                           {shortenAddress(tx.coinMint)}
+                        </div>
+                      )}
+                    </td>
+
+                    <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      {isBuy ? (
+                        <div className="space-y-0.5">
+                          <div className="font-semibold text-emerald-300">
+                            {typeof tx.supplySharePct === 'number'
+                              ? `+${formatSupplyPct(tx.supplySharePct)} supply`
+                              : tx.tokenAmount && tx.tokenAmount > 0
+                              ? `+${formatExactTokenAmount(tx.tokenAmount)} ${tx.coinSymbol || ''}`
+                              : '--'}
+                          </div>
+                          {tx.tokenAmount && tx.tokenAmount > 0 && (
+                            <div className="text-[10px] text-slate-400">
+                              {formatExactTokenAmount(tx.tokenAmount)} {tx.coinSymbol || ''}
+                            </div>
+                          )}
+                        </div>
+                      ) : isSell ? (
+                        <div className="space-y-0.5">
+                          <div className="font-semibold text-red-300">
+                            {typeof tx.supplySharePct === 'number'
+                              ? `-${formatSupplyPct(tx.supplySharePct)} supply`
+                              : tx.tokenAmount && tx.tokenAmount > 0
+                              ? `-${formatExactTokenAmount(tx.tokenAmount)} ${tx.coinSymbol || ''}`
+                              : '--'}
+                          </div>
+                          {typeof (tx.remainingTokenAmount ?? tx.postTradeTokenAmount) === 'number' && (
+                            <div className="text-[10px] text-amber-200/90">
+                              Sisa:{' '}
+                              <span className="font-semibold">
+                                {typeof tx.remainingSupplyPct === 'number'
+                                  ? `${formatSupplyPct(tx.remainingSupplyPct)} supply`
+                                  : typeof tx.soldPortionPct === 'number'
+                                  ? `${Math.max(0, 100 - tx.soldPortionPct).toFixed(1)}% pos`
+                                  : 'Held'}
+                              </span>{' '}
+                              ·{' '}
+                              <span className="text-slate-200">
+                                {formatExactTokenAmount(tx.remainingTokenAmount ?? tx.postTradeTokenAmount)}{' '}
+                                {tx.coinSymbol || ''}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="space-y-0.5 text-slate-400">
+                          <div>
+                            {typeof tx.supplySharePct === 'number'
+                              ? `${formatSupplyPct(tx.supplySharePct)} supply`
+                              : '--'}
+                          </div>
+                          {tx.tokenAmount && tx.tokenAmount > 0 && (
+                            <div className="text-[10px] text-slate-500">
+                              {formatExactTokenAmount(tx.tokenAmount)} {tx.coinSymbol || ''}
+                            </div>
+                          )}
                         </div>
                       )}
                     </td>
@@ -461,9 +560,7 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                       {tx.estimatedUsd && tx.estimatedUsd > 0
                         ? formatCompactUsd(tx.estimatedUsd)
                         : tx.tokenAmount
-                        ? `${tx.tokenAmount.toLocaleString('en-US', {
-                            maximumFractionDigits: 2,
-                          })} ${tx.coinSymbol || ''}`
+                        ? `${formatExactTokenAmount(tx.tokenAmount)} ${tx.coinSymbol || ''}`
                         : '--'}
                     </td>
 

@@ -367,8 +367,13 @@ export interface FollowedWhaleTxPreview {
   actionLabel: string;
   tradeSide?: 'buy' | 'sell' | 'transfer';
   coinSymbol?: string;
+  coinName?: string;
   coinMint?: string;
   tokenAmount?: number;
+  totalSupply?: number;
+  supplySharePct?: number;
+  remainingTokenAmount?: number;
+  remainingSupplyPct?: number;
   preTradeTokenAmount?: number;
   postTradeTokenAmount?: number;
   soldPortionPct?: number;

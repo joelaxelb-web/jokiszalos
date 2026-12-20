@@ -907,6 +907,9 @@ interface JupiterTokenV2Profile {
   id: string;
   symbol?: string;
   name?: string;
+  decimals?: number;
+  totalSupply?: number;
+  circSupply?: number;
   liquidity?: number;
   mcap?: number;
   organicScore?: number;
@@ -14764,8 +14767,13 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     actionLabel: string;
     tradeSide: 'buy' | 'sell' | 'transfer';
     coinSymbol: string;
+    coinName?: string;
     coinMint: string;
     tokenAmount: number;
+    totalSupply?: number;
+    supplySharePct?: number;
+    remainingTokenAmount?: number;
+    remainingSupplyPct?: number;
     preTradeTokenAmount?: number;
     postTradeTokenAmount?: number;
     soldPortionPct?: number;
@@ -15069,8 +15077,25 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         actionLabel: typeof act.actionLabel === 'string' ? act.actionLabel.slice(0, 96) : 'Token Swap',
         tradeSide: side,
         coinSymbol: typeof act.coinSymbol === 'string' ? act.coinSymbol.slice(0, 24) : 'TOKEN',
+        coinName: typeof act.coinName === 'string' && act.coinName.trim() ? act.coinName.trim().slice(0, 64) : undefined,
         coinMint: typeof act.coinMint === 'string' ? act.coinMint.trim().slice(0, 64) : '',
         tokenAmount: typeof act.tokenAmount === 'number' && Number.isFinite(act.tokenAmount) ? act.tokenAmount : 0,
+        totalSupply:
+          typeof act.totalSupply === 'number' && Number.isFinite(act.totalSupply) && act.totalSupply > 0
+            ? act.totalSupply
+            : undefined,
+        supplySharePct:
+          typeof act.supplySharePct === 'number' && Number.isFinite(act.supplySharePct) && act.supplySharePct >= 0
+            ? act.supplySharePct
+            : undefined,
+        remainingTokenAmount:
+          typeof act.remainingTokenAmount === 'number' && Number.isFinite(act.remainingTokenAmount) && act.remainingTokenAmount >= 0
+            ? act.remainingTokenAmount
+            : undefined,
+        remainingSupplyPct:
+          typeof act.remainingSupplyPct === 'number' && Number.isFinite(act.remainingSupplyPct) && act.remainingSupplyPct >= 0
+            ? act.remainingSupplyPct
+            : undefined,
         preTradeTokenAmount:
           typeof act.preTradeTokenAmount === 'number' && Number.isFinite(act.preTradeTokenAmount)
             ? act.preTradeTokenAmount
@@ -17745,42 +17770,126 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
   // 14c. Search Any Custom Whale Wallet On-Chain + Follow All Its Buy/Sell Coin Activity 24/7
   const tokenMetaCache = new Map<
     string,
-    { symbol: string; name: string; priceUsd: number; timestamp: number }
+    { symbol: string; name: string; priceUsd: number; totalSupply?: number; timestamp: number }
   >();
+  const solanaSupplyCache = new Map<string, { supply: number; timestamp: number }>();
+
+  function isFallbackMintSymbol(sym?: string | null): boolean {
+    if (!sym) return true;
+    const trimmed = sym.trim();
+    if (!trimmed || trimmed === 'TOKEN' || trimmed === 'ERC20') return true;
+    return trimmed.includes('...') || trimmed.endsWith('..');
+  }
+
+  function computeSupplyPct(amount?: number | null, totalSupply?: number | null): number | undefined {
+    if (
+      typeof amount !== 'number' ||
+      !Number.isFinite(amount) ||
+      amount < 0 ||
+      typeof totalSupply !== 'number' ||
+      !Number.isFinite(totalSupply) ||
+      totalSupply <= 0
+    ) {
+      return undefined;
+    }
+    const pct = Math.min(100, (amount / totalSupply) * 100);
+    if (pct === 0) return 0;
+    return Number(pct.toFixed(pct < 0.01 ? 6 : pct < 1 ? 4 : 3));
+  }
+
+  async function fetchSolanaTokenSupply(mint: string): Promise<number | undefined> {
+    if (!mint || mint === SOL_MINT || !isValidSolanaPublicKey(mint)) return undefined;
+    const cached = solanaSupplyCache.get(mint);
+    if (cached && Date.now() - cached.timestamp < 10 * 60_000) {
+      return cached.supply > 0 ? cached.supply : undefined;
+    }
+    try {
+      const { result } = await callSolanaRpc<{
+        value?: { amount?: string; decimals?: number; uiAmount?: number | null; uiAmountString?: string };
+      }>('getTokenSupply', [mint]);
+      let uiSupply = typeof result?.value?.uiAmount === 'number' ? result.value.uiAmount : 0;
+      if ((!Number.isFinite(uiSupply) || uiSupply <= 0) && result?.value?.uiAmountString) {
+        uiSupply = Number(result.value.uiAmountString) || 0;
+      }
+      if ((!Number.isFinite(uiSupply) || uiSupply <= 0) && result?.value?.amount) {
+        const dec = Number(result.value.decimals ?? 0);
+        const raw = Number(result.value.amount);
+        if (Number.isFinite(raw) && raw > 0 && Number.isFinite(dec) && dec >= 0) {
+          uiSupply = raw / Math.pow(10, dec);
+        }
+      }
+      if (Number.isFinite(uiSupply) && uiSupply > 0) {
+        solanaSupplyCache.set(mint, { supply: uiSupply, timestamp: Date.now() });
+        return uiSupply;
+      }
+    } catch {
+      // Non-fatal: fallback to Jupiter / DexScreener FDV estimate
+    }
+    return undefined;
+  }
 
   async function resolveTokenMetadataMap(mints: string[]) {
-    const unique = Array.from(new Set(mints.filter(Boolean))).slice(0, 10);
+    const unique = Array.from(new Set(mints.filter(Boolean))).slice(0, 20);
     const missing = unique.filter((m) => {
       const c = tokenMetaCache.get(m);
-      return !c || Date.now() - c.timestamp > 5 * 60_000;
+      return !c || Date.now() - c.timestamp > 5 * 60_000 || (m !== SOL_MINT && !c.totalSupply);
     });
     if (missing.length > 0) {
-      try {
-        const pairs = await fetchDexPairsByMints(missing);
-        const best = selectBestPairPerMint(pairs);
-        for (const m of missing) {
-          const p = best.get(m);
-          if (p) {
-            tokenMetaCache.set(m, {
-              symbol: p.baseToken?.symbol || `${m.slice(0, 4)}...${m.slice(-4)}`,
-              name: p.baseToken?.name || 'SPL Token',
-              priceUsd: Number(p.priceUsd ?? 0) || 0,
-              timestamp: Date.now(),
-            });
-          } else {
-            tokenMetaCache.set(m, {
-              symbol: `${m.slice(0, 4)}...${m.slice(-4)}`,
-              name: 'SPL Token',
-              priceUsd: 0,
-              timestamp: Date.now(),
-            });
-          }
-        }
-      } catch {
-        // Fallback to cached/short mint
+      const solMissing = missing.filter((m) => m !== SOL_MINT && isValidSolanaPublicKey(m));
+      const [pairsRes, jupProfilesRes, supplyEntries] = await Promise.all([
+        fetchDexPairsByMints(missing).catch(() => [] as DexPairRaw[]),
+        solMissing.length > 0
+          ? fetchJupiterTokenProfiles(solMissing).catch(() => new Map<string, JupiterTokenV2Profile>())
+          : Promise.resolve(new Map<string, JupiterTokenV2Profile>()),
+        solMissing.length > 0
+          ? Promise.all(
+              solMissing.slice(0, 8).map(async (m) => [m, await fetchSolanaTokenSupply(m)] as const)
+            )
+          : Promise.resolve([] as ReadonlyArray<readonly [string, number | undefined]>),
+      ]);
+
+      const best = selectBestPairPerMint(pairsRes);
+      const supplyMap = new Map<string, number | undefined>(supplyEntries);
+
+      for (const m of missing) {
+        const p = best.get(m);
+        const jp = jupProfilesRes.get(m);
+        const prev = tokenMetaCache.get(m);
+        const priceUsd = Number(p?.priceUsd ?? prev?.priceUsd ?? 0) || 0;
+        const dexSymbol = p?.baseToken?.symbol?.trim();
+        const dexName = p?.baseToken?.name?.trim();
+        const jupSymbol = jp?.symbol?.trim();
+        const jupName = jp?.name?.trim();
+        const symbol =
+          m === SOL_MINT
+            ? 'SOL'
+            : dexSymbol || jupSymbol || (!isFallbackMintSymbol(prev?.symbol) ? prev!.symbol : `${m.slice(0, 4)}...${m.slice(-4)}`);
+        const name =
+          m === SOL_MINT
+            ? 'Solana'
+            : dexName || jupName || (prev?.name && prev.name !== 'SPL Token' ? prev.name : symbol);
+
+        const rpcSupply = supplyMap.get(m);
+        const jupSupply =
+          typeof jp?.totalSupply === 'number' && Number.isFinite(jp.totalSupply) && jp.totalSupply > 0
+            ? jp.totalSupply
+            : typeof jp?.circSupply === 'number' && Number.isFinite(jp.circSupply) && jp.circSupply > 0
+            ? jp.circSupply
+            : undefined;
+        const fdvVal = Number(p?.fdv ?? p?.marketCap ?? 0) || 0;
+        const dexSupplyEst = fdvVal > 0 && priceUsd > 0 ? fdvVal / priceUsd : undefined;
+        const totalSupply = rpcSupply ?? jupSupply ?? prev?.totalSupply ?? dexSupplyEst;
+
+        tokenMetaCache.set(m, {
+          symbol,
+          name,
+          priceUsd,
+          totalSupply: totalSupply && Number.isFinite(totalSupply) && totalSupply > 0 ? totalSupply : undefined,
+          timestamp: Date.now(),
+        });
       }
     }
-    const result = new Map<string, { symbol: string; name: string; priceUsd: number }>();
+    const result = new Map<string, { symbol: string; name: string; priceUsd: number; totalSupply?: number }>();
     for (const m of unique) {
       const c = tokenMetaCache.get(m);
       result.set(
@@ -17801,8 +17910,13 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     actionLabel: string;
     tradeSide: 'buy' | 'sell' | 'transfer';
     coinSymbol: string;
+    coinName: string;
     coinMint: string;
     tokenAmount: number;
+    totalSupply?: number;
+    supplySharePct?: number;
+    remainingTokenAmount?: number;
+    remainingSupplyPct?: number;
     preTradeTokenAmount?: number;
     postTradeTokenAmount?: number;
     soldPortionPct?: number;
@@ -17838,8 +17952,13 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     let actionLabel = 'On-Chain Transaction';
     let tradeSide: 'buy' | 'sell' | 'transfer' = 'transfer';
     let coinSymbol = 'SOL';
+    let coinName = 'Solana';
     let coinMint = SOL_MINT;
     let tokenAmount = 0;
+    let totalSupply: number | undefined;
+    let supplySharePct: number | undefined;
+    let remainingTokenAmount: number | undefined;
+    let remainingSupplyPct: number | undefined;
     let preTradeTokenAmount: number | undefined;
     let postTradeTokenAmount: number | undefined;
     let soldPortionPct: number | undefined;
@@ -17939,6 +18058,8 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             return {
               ...d,
               symbol: meta?.symbol ?? `${d.mint.slice(0, 4)}...${d.mint.slice(-4)}`,
+              name: meta?.name ?? 'SPL Token',
+              totalSupply: meta?.totalSupply,
               usdVal,
               isStable,
             };
@@ -17951,11 +18072,16 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           const primary = scoredDiffs[0];
           coinMint = primary.mint;
           coinSymbol = primary.symbol;
+          coinName = primary.name;
           tokenAmount = Math.abs(primary.delta);
+          totalSupply = primary.totalSupply;
           const preBal = preTokMap.get(primary.mint) ?? 0;
           const postBal = postTokMap.get(primary.mint) ?? 0;
           preTradeTokenAmount = preBal;
           postTradeTokenAmount = postBal;
+          remainingTokenAmount = Math.max(0, postBal);
+          supplySharePct = computeSupplyPct(tokenAmount, totalSupply);
+          remainingSupplyPct = computeSupplyPct(remainingTokenAmount, totalSupply);
           estimatedUsd = Number(
             (primary.usdVal > 0 ? primary.usdVal : Math.abs(solDelta) * solPriceUsd).toFixed(2)
           );
@@ -17990,10 +18116,12 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         } else if (isDexSwap) {
           tradeSide = solDelta >= 0 ? 'buy' : 'sell';
           coinSymbol = 'SOL';
+          coinName = 'Solana';
           coinMint = SOL_MINT;
           tokenAmount = Math.abs(solDelta);
           preTradeTokenAmount = preNativeSol;
           postTradeTokenAmount = Math.max(0, preNativeSol + solDelta);
+          remainingTokenAmount = postTradeTokenAmount;
           if (tradeSide === 'sell' && preNativeSol > 0) {
             soldPortionPct = Number(Math.min(100, (tokenAmount / preNativeSol) * 100).toFixed(1));
             if (soldPortionPct > 25) {
@@ -18010,6 +18138,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         } else if (logs.includes('transfer')) {
           tradeSide = 'transfer';
           coinSymbol = 'SOL';
+          coinName = 'Solana';
           coinMint = SOL_MINT;
           tokenAmount = Math.abs(solDelta);
           estimatedUsd = Number((Math.abs(solDelta) * solPriceUsd).toFixed(2));
@@ -18026,8 +18155,13 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       actionLabel,
       tradeSide,
       coinSymbol,
+      coinName,
       coinMint,
       tokenAmount,
+      totalSupply,
+      supplySharePct,
+      remainingTokenAmount,
+      remainingSupplyPct,
       preTradeTokenAmount,
       postTradeTokenAmount,
       soldPortionPct,
@@ -18138,8 +18272,13 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           actionLabel: cached.actionLabel,
           tradeSide: cached.tradeSide,
           coinSymbol: cached.coinSymbol,
+          coinName: cached.coinName,
           coinMint: cached.coinMint,
           tokenAmount: cached.tokenAmount,
+          totalSupply: cached.totalSupply,
+          supplySharePct: cached.supplySharePct,
+          remainingTokenAmount: cached.remainingTokenAmount,
+          remainingSupplyPct: cached.remainingSupplyPct,
           preTradeTokenAmount: cached.preTradeTokenAmount,
           postTradeTokenAmount: cached.postTradeTokenAmount,
           soldPortionPct: cached.soldPortionPct,
@@ -18170,8 +18309,13 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             actionLabel: d.actionLabel,
             tradeSide: d.tradeSide,
             coinSymbol: d.coinSymbol,
+            coinName: d.coinName,
             coinMint: d.coinMint,
             tokenAmount: d.tokenAmount,
+            totalSupply: d.totalSupply,
+            supplySharePct: d.supplySharePct,
+            remainingTokenAmount: d.remainingTokenAmount,
+            remainingSupplyPct: d.remainingSupplyPct,
             preTradeTokenAmount: d.preTradeTokenAmount,
             postTradeTokenAmount: d.postTradeTokenAmount,
             soldPortionPct: d.soldPortionPct,
@@ -18209,14 +18353,53 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
 
     if (apiBase) {
       try {
-        const [tokRes, txRes] = await Promise.all([
+        const [tokRes, txRes, heldTokRes] = await Promise.all([
           fetch(`${apiBase}/addresses/${encodeURIComponent(walletAddress)}/token-transfers`, {
             signal: AbortSignal.timeout(5500),
           }).catch(() => null),
           fetch(`${apiBase}/addresses/${encodeURIComponent(walletAddress)}/transactions`, {
             signal: AbortSignal.timeout(5500),
           }).catch(() => null),
+          fetch(`${apiBase}/addresses/${encodeURIComponent(walletAddress)}/tokens?type=ERC-20`, {
+            signal: AbortSignal.timeout(5000),
+          }).catch(() => null),
         ]);
+
+        const evmHeldByAddr = new Map<
+          string,
+          { balance: number; totalSupply?: number; name?: string; symbol?: string }
+        >();
+        if (heldTokRes && heldTokRes.ok) {
+          const hj = (await heldTokRes.json().catch(() => ({}))) as {
+            items?: Array<{
+              value?: string;
+              token?: {
+                address?: string;
+                address_hash?: string;
+                name?: string;
+                symbol?: string;
+                decimals?: string;
+                total_supply?: string;
+              };
+            }>;
+          };
+          for (const h of hj.items ?? []) {
+            const addr = (h.token?.address_hash || h.token?.address || '').toLowerCase();
+            if (!addr) continue;
+            const dec = Number(h.token?.decimals ?? 18);
+            const divisor = Number.isFinite(dec) && dec >= 0 && dec <= 36 ? Math.pow(10, dec) : 1e18;
+            const rawBal = Number(h.value ?? 0);
+            const bal = Number.isFinite(rawBal) && rawBal >= 0 ? rawBal / divisor : 0;
+            const rawSup = Number(h.token?.total_supply ?? 0);
+            const sup = Number.isFinite(rawSup) && rawSup > 0 ? rawSup / divisor : undefined;
+            evmHeldByAddr.set(addr, {
+              balance: bal,
+              totalSupply: sup,
+              name: h.token?.name?.trim(),
+              symbol: h.token?.symbol?.trim(),
+            });
+          }
+        }
 
         const txMetaByHash = new Map<
           string,
@@ -18261,8 +18444,10 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
               token?: {
                 address?: string;
                 address_hash?: string;
+                name?: string;
                 symbol?: string;
                 decimals?: string;
+                total_supply?: string;
                 exchange_rate?: string;
                 type?: string;
               };
@@ -18275,7 +18460,18 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             {
               txHash: string;
               timestamp: string;
-              tokenDeltas: Map<string, { mint: string; symbol: string; delta: number; priceUsd: number; usdVal: number }>;
+              tokenDeltas: Map<
+                string,
+                {
+                  mint: string;
+                  symbol: string;
+                  name: string;
+                  totalSupply?: number;
+                  delta: number;
+                  priceUsd: number;
+                  usdVal: number;
+                }
+              >;
             }
           >();
 
@@ -18289,12 +18485,17 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             if (fromL !== lowerSelf && toL !== lowerSelf) continue;
 
             const dec = Number(tr.total?.decimals ?? tr.token?.decimals ?? 18);
+            const divisor = Number.isFinite(dec) && dec >= 0 && dec <= 36 ? Math.pow(10, dec) : 0;
             const rawVal = Number(tr.total?.value ?? 0);
-            const amt = Number.isFinite(dec) && dec >= 0 && dec <= 36 ? rawVal / Math.pow(10, dec) : 0;
+            const amt = divisor > 0 ? rawVal / divisor : 0;
             if (!Number.isFinite(amt) || amt <= 0) continue;
+
+            const rawSup = Number(tr.token?.total_supply ?? 0);
+            const sup = divisor > 0 && Number.isFinite(rawSup) && rawSup > 0 ? rawSup / divisor : undefined;
 
             const signedAmt = toL === lowerSelf ? amt : -amt;
             const sym = tr.token?.symbol?.trim() || `${mint.slice(0, 6)}..`;
+            const nm = tr.token?.name?.trim() || sym;
             const px = Number(tr.token?.exchange_rate ?? 0) || 0;
             const txKey = tr.tx_hash.toLowerCase();
             const grp = byTx.get(txKey) ?? {
@@ -18309,6 +18510,8 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             grp.tokenDeltas.set(mKey, {
               mint,
               symbol: sym,
+              name: nm || prev?.name || sym,
+              totalSupply: sup ?? prev?.totalSupply ?? evmHeldByAddr.get(mKey)?.totalSupply,
               delta: nextDelta,
               priceUsd: effPrice,
               usdVal: Math.abs(nextDelta) * effPrice,
@@ -18316,26 +18519,37 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             byTx.set(txKey, grp);
           }
 
-          // Price unpriced ERC-20s via DexScreener in one batch
-          const unpricedMints: string[] = [];
+          // Price unpriced ERC-20s & fill missing name/supply via DexScreener in one batch
+          const enrichMints: string[] = [];
           for (const grp of byTx.values()) {
             for (const td of grp.tokenDeltas.values()) {
-              if (td.priceUsd <= 0) unpricedMints.push(td.mint);
+              if (td.priceUsd <= 0 || !td.totalSupply || !td.name || td.name === td.symbol) {
+                enrichMints.push(td.mint);
+              }
             }
           }
-          if (unpricedMints.length > 0) {
-            const pairs = await fetchDexPairsByChainMints(ch, unpricedMints.slice(0, 24)).catch(
+          if (enrichMints.length > 0) {
+            const pairs = await fetchDexPairsByChainMints(ch, Array.from(new Set(enrichMints)).slice(0, 24)).catch(
               () => [] as DexPairRaw[]
             );
             const bestMap = selectBestPairPerMint(pairs);
             for (const grp of byTx.values()) {
               for (const td of grp.tokenDeltas.values()) {
-                if (td.priceUsd <= 0) {
-                  const p = bestMap.get(td.mint.toLowerCase()) ?? bestMap.get(td.mint);
-                  if (p?.priceUsd) {
-                    td.priceUsd = Number(p.priceUsd) || 0;
-                    td.usdVal = Math.abs(td.delta) * td.priceUsd;
-                  }
+                const p = bestMap.get(td.mint.toLowerCase()) ?? bestMap.get(td.mint);
+                if (!p) continue;
+                if (td.priceUsd <= 0 && p.priceUsd) {
+                  td.priceUsd = Number(p.priceUsd) || 0;
+                  td.usdVal = Math.abs(td.delta) * td.priceUsd;
+                }
+                if (p.baseToken?.name && (!td.name || td.name === td.symbol || isFallbackMintSymbol(td.name))) {
+                  td.name = p.baseToken.name.trim();
+                }
+                if (p.baseToken?.symbol && isFallbackMintSymbol(td.symbol)) {
+                  td.symbol = p.baseToken.symbol.trim();
+                }
+                if (!td.totalSupply && td.priceUsd > 0) {
+                  const fdvVal = Number(p.fdv ?? p.marketCap ?? 0) || 0;
+                  if (fdvVal > 0) td.totalSupply = fdvVal / td.priceUsd;
                 }
               }
             }
@@ -18380,6 +18594,21 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
               actionLabel = `SELL ${primary.symbol}`;
             }
 
+            const heldInfo = evmHeldByAddr.get(primary.mint.toLowerCase());
+            const totalSupply = primary.totalSupply ?? heldInfo?.totalSupply;
+            const remainingTokenAmount = heldTokRes?.ok ? (heldInfo?.balance ?? 0) : undefined;
+            const absAmount = Math.abs(primary.delta);
+            const supplySharePct = computeSupplyPct(absAmount, totalSupply);
+            const remainingSupplyPct = computeSupplyPct(remainingTokenAmount, totalSupply);
+            const preEst =
+              tradeSide === 'sell' && typeof remainingTokenAmount === 'number'
+                ? remainingTokenAmount + absAmount
+                : undefined;
+            const soldPortionPct =
+              tradeSide === 'sell' && typeof preEst === 'number' && preEst > 0
+                ? Number(Math.min(100, (absAmount / preEst) * 100).toFixed(1))
+                : undefined;
+
             parsed.push({
               signature: grp.txHash,
               chainId: ch,
@@ -18387,8 +18616,17 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
               actionLabel,
               tradeSide,
               coinSymbol: primary.symbol,
+              coinName: primary.name || heldInfo?.name || primary.symbol,
               coinMint: primary.mint,
-              tokenAmount: Math.abs(primary.delta),
+              tokenAmount: absAmount,
+              totalSupply,
+              supplySharePct,
+              remainingTokenAmount,
+              remainingSupplyPct,
+              preTradeTokenAmount: preEst,
+              postTradeTokenAmount: remainingTokenAmount,
+              soldPortionPct,
+              isSignificantDump: Boolean(tradeSide === 'sell' && typeof soldPortionPct === 'number' && soldPortionPct > 25),
               estimatedUsd: estUsd,
               solDelta: Number(nativeDelta.toFixed(5)),
               feeSol: 0,
@@ -18484,7 +18722,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             })
           );
 
-          const byTx = new Map<string, { txHash: string; timestamp: string; deltas: Array<{ mint: string; symbol: string; delta: number; usdVal: number }> }>();
+          const byTx = new Map<string, { txHash: string; timestamp: string; deltas: Array<{ mint: string; symbol: string; name: string; totalSupply?: number; delta: number; usdVal: number }> }>();
           for (const lg of allLogs) {
             if (!lg.transactionHash || !lg.address) continue;
             const rawHex = lg.data && lg.data !== '0x' ? lg.data : '0x0';
@@ -18498,7 +18736,10 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             const pair = bestMap.get(lg.address.toLowerCase()) ?? bestMap.get(lg.address);
             const approxUi = Number(rawBig) / 1e18;
             const px = Number(pair?.priceUsd ?? 0) || 0;
+            const fdvVal = Number(pair?.fdv ?? pair?.marketCap ?? 0) || 0;
+            const totalSupply = fdvVal > 0 && px > 0 ? fdvVal / px : undefined;
             const sym = pair?.baseToken?.symbol || `${lg.address.slice(0, 6)}..`;
+            const nm = pair?.baseToken?.name || sym;
             const grp = byTx.get(lg.transactionHash) ?? {
               txHash: lg.transactionHash,
               timestamp: (lg.blockNumber && blockTimes.get(lg.blockNumber)) || new Date().toISOString(),
@@ -18507,6 +18748,8 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             grp.deltas.push({
               mint: lg.address,
               symbol: sym,
+              name: nm,
+              totalSupply,
               delta: lg.dir * approxUi,
               usdVal: approxUi * px,
             });
@@ -18525,6 +18768,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             const isSwapLike = deltas.length > 1 || Boolean(bestMap.get(primary.mint.toLowerCase()));
             const tradeSide: 'buy' | 'sell' | 'transfer' =
               primary.delta > 0 ? (isSwapLike ? 'buy' : 'transfer') : isSwapLike ? 'sell' : 'transfer';
+            const absAmount = Math.abs(primary.delta);
             parsed.push({
               signature: grp.txHash,
               chainId: ch,
@@ -18539,8 +18783,11 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
                   : `SEND ${primary.symbol}`,
               tradeSide,
               coinSymbol: primary.symbol,
+              coinName: primary.name,
               coinMint: primary.mint,
-              tokenAmount: Math.abs(primary.delta),
+              tokenAmount: absAmount,
+              totalSupply: primary.totalSupply,
+              supplySharePct: computeSupplyPct(absAmount, primary.totalSupply),
               estimatedUsd: Number(primary.usdVal.toFixed(2)),
               solDelta: 0,
               feeSol: 0,
@@ -18961,6 +19208,79 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       )
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
       .slice(0, 45);
+
+    // Retroactively enrich any cached Solana/EVM activities missing coinName, totalSupply, supplySharePct, or remaining holdings
+    const solMintsNeedingMeta = Array.from(
+      new Set(
+        activities
+          .filter(
+            (a) =>
+              a.coinMint &&
+              a.coinMint !== SOL_MINT &&
+              isValidSolanaPublicKey(a.coinMint) &&
+              (!a.coinName || isFallbackMintSymbol(a.coinSymbol) || !a.totalSupply)
+          )
+          .map((a) => a.coinMint)
+      )
+    ).slice(0, 16);
+
+    if (solMintsNeedingMeta.length > 0) {
+      const metaMap = await resolveTokenMetadataMap(solMintsNeedingMeta).catch(() => null);
+      if (metaMap) {
+        for (const a of activities) {
+          const meta = metaMap.get(a.coinMint);
+          if (!meta) continue;
+          if ((!a.coinName || a.coinName === 'SPL Token') && meta.name && meta.name !== 'SPL Token') {
+            a.coinName = meta.name;
+          }
+          if (isFallbackMintSymbol(a.coinSymbol) && meta.symbol && !isFallbackMintSymbol(meta.symbol)) {
+            a.coinSymbol = meta.symbol;
+            if (a.actionLabel.includes('...')) {
+              a.actionLabel =
+                a.tradeSide === 'buy'
+                  ? `BUY ${meta.symbol}`
+                  : a.tradeSide === 'sell'
+                  ? a.isSignificantDump && typeof a.soldPortionPct === 'number'
+                    ? `SELL ALERT ${meta.symbol} (-${a.soldPortionPct.toFixed(0)}%)`
+                    : `SELL ${meta.symbol}`
+                  : a.actionLabel;
+            }
+          }
+          if (!a.totalSupply && meta.totalSupply) {
+            a.totalSupply = meta.totalSupply;
+          }
+          if (a.supplySharePct === undefined && a.totalSupply && a.tokenAmount > 0) {
+            a.supplySharePct = computeSupplyPct(a.tokenAmount, a.totalSupply);
+          }
+          if (a.remainingTokenAmount === undefined && typeof a.postTradeTokenAmount === 'number') {
+            a.remainingTokenAmount = Math.max(0, a.postTradeTokenAmount);
+          }
+          if (
+            a.remainingSupplyPct === undefined &&
+            a.totalSupply &&
+            typeof a.remainingTokenAmount === 'number'
+          ) {
+            a.remainingSupplyPct = computeSupplyPct(a.remainingTokenAmount, a.totalSupply);
+          }
+        }
+      }
+    } else {
+      for (const a of activities) {
+        if (a.remainingTokenAmount === undefined && typeof a.postTradeTokenAmount === 'number') {
+          a.remainingTokenAmount = Math.max(0, a.postTradeTokenAmount);
+        }
+        if (a.supplySharePct === undefined && a.totalSupply && a.tokenAmount > 0) {
+          a.supplySharePct = computeSupplyPct(a.tokenAmount, a.totalSupply);
+        }
+        if (
+          a.remainingSupplyPct === undefined &&
+          a.totalSupply &&
+          typeof a.remainingTokenAmount === 'number'
+        ) {
+          a.remainingSupplyPct = computeSupplyPct(a.remainingTokenAmount, a.totalSupply);
+        }
+      }
+    }
 
     return res.json({
       walletKey,
