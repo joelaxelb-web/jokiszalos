@@ -151,7 +151,7 @@ const EVM_CHAIN_CONFIG: Record<
     chainLabel: 'Optimism',
   },
   elysium: {
-    rpcUrls: ['https://elysium-rpc.publicnode.com'],
+    rpcUrls: ['https://rpc.elysiumchain.tech', 'https://elysium-rpc.publicnode.com'],
     nativeSymbol: 'LAVA',
     priceMint: '0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2',
     chainLabel: 'Elysium',
@@ -1393,13 +1393,45 @@ async function fetchGeckoOhlcv(
   return runPromise;
 }
 
+const staticEvmBlockTsCache = new Map<string, number>();
+
+function computeStaticWhaleThresholds(liquidityUsd: number): {
+  whaleThresholdUsd: number;
+  megaWhaleThresholdUsd: number;
+} {
+  const whaleThresholdUsd =
+    liquidityUsd > 0 && liquidityUsd < 100_000
+      ? Math.max(250, Math.round(liquidityUsd * 0.01))
+      : liquidityUsd >= 100_000
+      ? Math.max(500, Math.min(2_500, Math.round(liquidityUsd * 0.01)))
+      : 500;
+  const megaWhaleThresholdUsd = Math.max(1_500, Math.round(whaleThresholdUsd * 3));
+  return { whaleThresholdUsd, megaWhaleThresholdUsd };
+}
+
 async function resolveStaticDexPairMeta(
   pairAddress: string,
   chainId = 'solana'
-): Promise<{ baseMint: string; priceUsd: number; dexId: string } | null> {
+): Promise<{
+  baseMint: string;
+  priceUsd: number;
+  dexId: string;
+  liquidityUsd: number;
+  volume24h: number;
+  marketCap: number;
+  fdv: number;
+} | null> {
   const cleanChain = normalizeChainId(chainId);
   const cacheKey = `static-dex-pair-meta:${cleanChain}:${pairAddress}`;
-  const cached = getCached<{ baseMint: string; priceUsd: number; dexId: string }>(cacheKey, 60_000);
+  const cached = getCached<{
+    baseMint: string;
+    priceUsd: number;
+    dexId: string;
+    liquidityUsd: number;
+    volume24h: number;
+    marketCap: number;
+    fdv: number;
+  }>(cacheKey, 60_000);
   if (cached) return cached;
 
   try {
@@ -1412,15 +1444,39 @@ async function resolveStaticDexPairMeta(
     );
     if (!resp.ok) return null;
     const json = (await resp.json()) as {
-      pair?: { baseToken?: { address?: string }; priceUsd?: string; dexId?: string };
-      pairs?: Array<{ baseToken?: { address?: string }; priceUsd?: string; dexId?: string }>;
+      pair?: {
+        baseToken?: { address?: string };
+        priceUsd?: string;
+        dexId?: string;
+        liquidity?: { usd?: number };
+        volume?: { h24?: number };
+        marketCap?: number;
+        fdv?: number;
+      };
+      pairs?: Array<{
+        baseToken?: { address?: string };
+        priceUsd?: string;
+        dexId?: string;
+        liquidity?: { usd?: number };
+        volume?: { h24?: number };
+        marketCap?: number;
+        fdv?: number;
+      }>;
     };
     const p = json.pair ?? json.pairs?.[0];
     const baseMint = p?.baseToken?.address?.trim() || '';
     const priceUsd = Number(p?.priceUsd ?? 0) || 0;
     const dexId = p?.dexId || '';
     if (!baseMint || priceUsd <= 0) return null;
-    return setCached(cacheKey, { baseMint, priceUsd, dexId });
+    return setCached(cacheKey, {
+      baseMint,
+      priceUsd,
+      dexId,
+      liquidityUsd: Number(p?.liquidity?.usd ?? 0) || 0,
+      volume24h: Number(p?.volume?.h24 ?? 0) || 0,
+      marketCap: Number(p?.marketCap ?? 0) || 0,
+      fdv: Number(p?.fdv ?? 0) || 0,
+    });
   } catch {
     return null;
   }
@@ -1604,27 +1660,44 @@ async function fetchStaticSolanaRpcPoolTradesFallback(
 async function fetchStaticEvmRpcPoolTradesFallback(
   pairAddress: string,
   chainId: string,
-  metaHint?: { baseMint?: string; priceUsd?: number }
+  metaHint?: { baseMint?: string; priceUsd?: number; liquidityUsd?: number }
 ): Promise<{ trades: PoolRecentTrade[]; spotPriceUsd: number }> {
   const cleanChain = normalizeChainId(chainId);
   const cfg = EVM_CHAIN_CONFIG[cleanChain];
   if (!cfg || cfg.rpcUrls.length === 0) return { trades: [], spotPriceUsd: 0 };
 
-  const rpcKey = `static-evm-rpc-trades:${cleanChain}:${pairAddress}`;
-  const cached = getCached<{ trades: PoolRecentTrade[]; spotPriceUsd: number }>(rpcKey, 15_000);
+  const rpcKey = `static-evm-rpc-trades:${cleanChain}:${pairAddress.toLowerCase()}`;
+  const cached = getCached<{ trades: PoolRecentTrade[]; spotPriceUsd: number }>(rpcKey, 12_000);
   if (cached) return cached;
 
+  const fullMeta = await resolveStaticDexPairMeta(pairAddress, cleanChain);
   const resolvedMeta =
-    metaHint?.baseMint && metaHint?.priceUsd && metaHint.priceUsd > 0
-      ? { baseMint: metaHint.baseMint, priceUsd: metaHint.priceUsd }
-      : await resolveStaticDexPairMeta(pairAddress, cleanChain);
+    fullMeta ??
+    (metaHint?.baseMint && metaHint?.priceUsd && metaHint.priceUsd > 0
+      ? {
+          baseMint: metaHint.baseMint,
+          priceUsd: metaHint.priceUsd,
+          liquidityUsd: metaHint.liquidityUsd ?? 0,
+        }
+      : null);
 
-  if (!resolvedMeta || !isValidEvmAddr(resolvedMeta.baseMint) || !isValidEvmAddr(pairAddress) || resolvedMeta.priceUsd <= 0) {
+  if (
+    !resolvedMeta ||
+    !isValidEvmAddr(resolvedMeta.baseMint) ||
+    !isValidEvmAddr(pairAddress) ||
+    resolvedMeta.priceUsd <= 0
+  ) {
     return { trades: [], spotPriceUsd: 0 };
   }
 
+  const { whaleThresholdUsd, megaWhaleThresholdUsd } = computeStaticWhaleThresholds(
+    resolvedMeta.liquidityUsd ?? 0
+  );
   const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
-  const paddedPair = `0x000000000000000000000000${pairAddress.slice(2).toLowerCase()}`;
+  const pairLower = pairAddress.toLowerCase();
+  const zeroAddr = '0x0000000000000000000000000000000000000000';
+  const deadAddr = '0x000000000000000000000000000000000000dead';
+  const paddedPair = `0x000000000000000000000000${pairLower.slice(2)}`;
 
   for (const rpcUrl of cfg.rpcUrls) {
     try {
@@ -1641,7 +1714,7 @@ async function fetchStaticEvmRpcPoolTradesFallback(
       const blkJson = (await blkResp.json()) as { result?: string };
       const latestBlock = blkJson.result ? Number.parseInt(blkJson.result, 16) : 0;
       if (!Number.isFinite(latestBlock) || latestBlock <= 0) continue;
-      const fromHex = `0x${Math.max(1, latestBlock - 600).toString(16)}`;
+      const fromHex = `0x${Math.max(1, latestBlock - 900).toString(16)}`;
 
       const [decResp, outLogsResp, inLogsResp] = await Promise.all([
         baseFetch(
@@ -1709,7 +1782,13 @@ async function fetchStaticEvmRpcPoolTradesFallback(
         if (Number.isInteger(parsedDec) && parsedDec >= 0 && parsedDec <= 36) decimals = parsedDec;
       }
 
-      type EvmLogItem = { transactionHash?: string; topics?: string[]; data?: string; blockNumber?: string };
+      type EvmLogItem = {
+        transactionHash?: string;
+        topics?: string[];
+        data?: string;
+        blockNumber?: string;
+        logIndex?: string;
+      };
       const outLogs = outLogsResp.ok
         ? (((await outLogsResp.json()) as { result?: EvmLogItem[] }).result ?? [])
         : [];
@@ -1717,10 +1796,65 @@ async function fetchStaticEvmRpcPoolTradesFallback(
         ? (((await inLogsResp.json()) as { result?: EvmLogItem[] }).result ?? [])
         : [];
 
+      const combined: Array<{ lg: EvmLogItem; kind: 'buy' | 'sell'; blk: number; logIdx: number }> = [];
+      for (const lg of outLogs) {
+        combined.push({
+          lg,
+          kind: 'buy',
+          blk: lg.blockNumber ? Number.parseInt(lg.blockNumber, 16) : 0,
+          logIdx: lg.logIndex ? Number.parseInt(lg.logIndex, 16) : 0,
+        });
+      }
+      for (const lg of inLogs) {
+        combined.push({
+          lg,
+          kind: 'sell',
+          blk: lg.blockNumber ? Number.parseInt(lg.blockNumber, 16) : 0,
+          logIdx: lg.logIndex ? Number.parseInt(lg.logIndex, 16) : 0,
+        });
+      }
+      combined.sort((a, b) => (b.blk !== a.blk ? b.blk - a.blk : b.logIdx - a.logIdx));
+      const recentCombined = combined.slice(0, 120);
+
+      const uniqueBlkHex = Array.from(
+        new Set(recentCombined.map((x) => x.lg.blockNumber).filter((b): b is string => Boolean(b)))
+      ).slice(0, 16);
+      await Promise.all(
+        uniqueBlkHex.map(async (bHex) => {
+          const bKey = `${cleanChain}:${bHex.toLowerCase()}`;
+          if (staticEvmBlockTsCache.has(bKey)) return;
+          try {
+            const bResp = await baseFetch(
+              rpcUrl,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: 5,
+                  method: 'eth_getBlockByNumber',
+                  params: [bHex, false],
+                }),
+              },
+              3500
+            );
+            if (!bResp.ok) return;
+            const bJson = (await bResp.json()) as { result?: { timestamp?: string } };
+            if (bJson.result?.timestamp) {
+              const ms = Number.parseInt(bJson.result.timestamp, 16) * 1000;
+              if (Number.isFinite(ms) && ms > 1_600_000_000_000) {
+                staticEvmBlockTsCache.set(bKey, ms);
+              }
+            }
+          } catch {
+            // Non-blocking block timestamp lookup
+          }
+        })
+      );
+
       const trades: PoolRecentTrade[] = [];
       const scale = Math.pow(10, Math.min(decimals, 18));
       const divExtra = decimals > 18 ? Math.pow(10, decimals - 18) : 1;
-
       const parseAmt = (hexData?: string): number => {
         if (!hexData || hexData === '0x') return 0;
         const val = BigInt(hexData);
@@ -1728,49 +1862,37 @@ async function fetchStaticEvmRpcPoolTradesFallback(
         return Number.isFinite(approx) ? approx : 0;
       };
 
-      for (let i = 0; i < outLogs.length && trades.length < 24; i++) {
-        const lg = outLogs[i];
-        const toTopic = lg.topics?.[2];
-        if (!toTopic || !lg.transactionHash) continue;
-        const trader = `0x${toTopic.slice(-40)}`;
-        if (trader.toLowerCase() === pairAddress.toLowerCase()) continue;
+      for (let i = 0; i < recentCombined.length; i++) {
+        const { lg, kind, blk } = recentCombined[i];
+        const addrTopic = lg.topics?.[kind === 'buy' ? 2 : 1];
+        if (!addrTopic || !lg.transactionHash) continue;
+        const trader = `0x${addrTopic.slice(-40).toLowerCase()}`;
+        if (trader === pairLower || trader === zeroAddr || trader === deadAddr) continue;
         const amt = parseAmt(lg.data);
         const usd = amt * resolvedMeta.priceUsd;
         if (!Number.isFinite(usd) || usd < 1) continue;
+        const bKey = lg.blockNumber ? `${cleanChain}:${lg.blockNumber.toLowerCase()}` : '';
+        const tsMs =
+          (bKey && staticEvmBlockTsCache.get(bKey)) ||
+          Date.now() - Math.max(0, latestBlock - blk) * 3_000;
+        const liq = resolvedMeta.liquidityUsd ?? 0;
         trades.push({
-          id: `evm-out-${lg.transactionHash}-${i}`,
+          id: `evm-${kind}-${lg.transactionHash}-${lg.logIndex || i}`,
           txHash: lg.transactionHash,
           walletAddress: trader,
-          kind: 'buy',
+          kind,
           usdValue: Number(usd.toFixed(2)),
           tokenAmount: amt,
           priceUsd: resolvedMeta.priceUsd,
-          timestamp: new Date().toISOString(),
-          isWhale: usd >= 1500,
-          whaleTier: usd >= 10_000 ? 'Mega Whale' : usd >= 1500 ? 'Whale' : undefined,
-        });
-      }
-
-      for (let i = 0; i < inLogs.length && trades.length < 40; i++) {
-        const lg = inLogs[i];
-        const fromTopic = lg.topics?.[1];
-        if (!fromTopic || !lg.transactionHash) continue;
-        const trader = `0x${fromTopic.slice(-40)}`;
-        if (trader.toLowerCase() === pairAddress.toLowerCase()) continue;
-        const amt = parseAmt(lg.data);
-        const usd = amt * resolvedMeta.priceUsd;
-        if (!Number.isFinite(usd) || usd < 1) continue;
-        trades.push({
-          id: `evm-in-${lg.transactionHash}-${i}`,
-          txHash: lg.transactionHash,
-          walletAddress: trader,
-          kind: 'sell',
-          usdValue: Number(usd.toFixed(2)),
-          tokenAmount: amt,
-          priceUsd: resolvedMeta.priceUsd,
-          timestamp: new Date().toISOString(),
-          isWhale: usd >= 1500,
-          whaleTier: usd >= 10_000 ? 'Mega Whale' : usd >= 1500 ? 'Whale' : undefined,
+          timestamp: new Date(tsMs).toISOString(),
+          isWhale: usd >= whaleThresholdUsd,
+          whaleTier:
+            usd >= megaWhaleThresholdUsd
+              ? 'Mega Whale'
+              : usd >= whaleThresholdUsd
+              ? 'Whale'
+              : undefined,
+          liquiditySharePct: liq > 0 ? Number(((usd / liq) * 100).toFixed(2)) : undefined,
         });
       }
 
@@ -1788,10 +1910,15 @@ async function fetchStaticEvmRpcPoolTradesFallback(
 async function fetchGeckoTrades(
   pairAddress: string,
   chainId = 'solana',
-  metaHint?: { baseMint?: string; priceUsd?: number; dexId?: string }
-): Promise<{ trades: PoolRecentTrade[]; spotPriceUsd: number }> {
+  metaHint?: { baseMint?: string; priceUsd?: number; dexId?: string; liquidityUsd?: number }
+): Promise<{ trades: PoolRecentTrade[]; spotPriceUsd: number; whaleThresholdUsd?: number; liquidityUsd?: number }> {
   const cacheKey = `gecko-trades:${chainId}:${pairAddress}`;
-  const cached = getCached<{ trades: PoolRecentTrade[]; spotPriceUsd: number }>(cacheKey, 15_000);
+  const cached = getCached<{
+    trades: PoolRecentTrade[];
+    spotPriceUsd: number;
+    whaleThresholdUsd?: number;
+    liquidityUsd?: number;
+  }>(cacheKey, 15_000);
   if (cached && cached.trades.length > 0) return cached;
 
   const inflight = inflightTradeRequests.get(cacheKey);
@@ -1802,6 +1929,8 @@ async function fetchGeckoTrades(
   const resolveDirectOnChainFallback = async (): Promise<{
     trades: PoolRecentTrade[];
     spotPriceUsd: number;
+    whaleThresholdUsd?: number;
+    liquidityUsd?: number;
   }> => {
     const cleanChain = normalizeChainId(chainId);
     if (cleanChain === 'solana') {
@@ -1823,30 +1952,36 @@ async function fetchGeckoTrades(
     return resolveDirectOnChainFallback();
   }
 
-  const runPromise = (async (): Promise<{ trades: PoolRecentTrade[]; spotPriceUsd: number }> => {
+  const runPromise = (async (): Promise<{
+    trades: PoolRecentTrade[];
+    spotPriceUsd: number;
+    whaleThresholdUsd?: number;
+    liquidityUsd?: number;
+  }> => {
     const cleanChain = normalizeChainId(chainId);
     const net = CHAIN_TO_GECKO_NET[cleanChain] ?? cleanChain;
     const url = `https://api.geckoterminal.com/api/v2/networks/${encodeURIComponent(
       net
     )}/pools/${encodeURIComponent(pairAddress)}/trades`;
-    let resp: Response;
-    try {
-      resp = await baseFetch(url, { headers: { Accept: 'application/json' } }, 7000);
-    } catch {
+    const [respResult, pairMeta] = await Promise.all([
+      baseFetch(url, { headers: { Accept: 'application/json' } }, 7000).catch(() => null),
+      resolveStaticDexPairMeta(pairAddress, cleanChain).catch(() => null),
+    ]);
+    if (!respResult) {
       geckoTradesCooldownUntilMs = Date.now() + 15_000;
       const fb = await resolveDirectOnChainFallback();
       return fb.trades.length > 0 ? setCached(cacheKey, fb) : fb;
     }
-    if (resp.status === 429) {
+    if (respResult.status === 429) {
       geckoTradesCooldownUntilMs = Date.now() + 15_000;
       const fb = await resolveDirectOnChainFallback();
       return fb.trades.length > 0 ? setCached(cacheKey, fb) : fb;
     }
-    if (!resp.ok) {
+    if (!respResult.ok) {
       const fb = await resolveDirectOnChainFallback();
       return fb.trades.length > 0 ? setCached(cacheKey, fb) : fb;
     }
-    const json = (await resp.json()) as {
+    const json = (await respResult.json()) as {
       data?: Array<{
         id?: string;
         attributes?: {
@@ -1867,7 +2002,10 @@ async function fetchGeckoTrades(
       const fb = await resolveDirectOnChainFallback();
       return fb.trades.length > 0 ? setCached(cacheKey, fb) : fb;
     }
-    let spotPriceUsd = 0;
+    const liquidityUsd = pairMeta?.liquidityUsd ?? metaHint?.liquidityUsd ?? 0;
+    const { whaleThresholdUsd, megaWhaleThresholdUsd } =
+      computeStaticWhaleThresholds(liquidityUsd);
+    let spotPriceUsd = pairMeta?.priceUsd ?? 0;
     const trades: PoolRecentTrade[] = rows.map((row, idx) => {
       const a = row.attributes ?? {};
       const kind = a.kind === 'sell' ? 'sell' : 'buy';
@@ -1880,20 +2018,29 @@ async function fetchGeckoTrades(
         ) || 0;
       if (spotPriceUsd === 0 && px > 0) spotPriceUsd = px;
       const tokenAmt = Number(kind === 'buy' ? a.to_token_amount : a.from_token_amount) || 0;
+      const rawWallet = a.tx_from_address || 'unknown';
+      const walletAddress = rawWallet.startsWith('0x') ? rawWallet.toLowerCase() : rawWallet;
       return {
         id: row.id || `${a.tx_hash || 'tx'}-${idx}`,
         txHash: a.tx_hash || '',
-        walletAddress: a.tx_from_address || 'unknown',
+        walletAddress,
         kind,
         usdValue,
         tokenAmount: tokenAmt,
         priceUsd: px,
         timestamp: a.block_timestamp || new Date().toISOString(),
-        isWhale: usdValue >= 1500,
-        whaleTier: usdValue >= 10_000 ? 'Mega Whale' : usdValue >= 1500 ? 'Whale' : undefined,
+        isWhale: usdValue >= whaleThresholdUsd,
+        whaleTier:
+          usdValue >= megaWhaleThresholdUsd
+            ? 'Mega Whale'
+            : usdValue >= whaleThresholdUsd
+            ? 'Whale'
+            : undefined,
+        liquiditySharePct:
+          liquidityUsd > 0 ? Number(((usdValue / liquidityUsd) * 100).toFixed(2)) : undefined,
       };
     });
-    const payload = { trades, spotPriceUsd };
+    const payload = { trades, spotPriceUsd, whaleThresholdUsd, liquidityUsd };
     setCached(staleKey, payload);
     return setCached(cacheKey, payload);
   })().finally(() => {
@@ -2049,7 +2196,10 @@ function summarizeWhalesFromTrades(
 
   for (const t of trades) {
     if (!t.walletAddress || t.walletAddress === 'unknown') continue;
-    const known = lookupStaticEntity(t.walletAddress);
+    const normWallet = t.walletAddress.startsWith('0x')
+      ? t.walletAddress.toLowerCase()
+      : t.walletAddress;
+    const known = lookupStaticEntity(normWallet);
     let txCategory: WhaleTxClassification = t.kind === 'buy' ? 'real_buy' : 'real_sell';
     let categoryLabel = t.kind === 'buy' ? 'Spot Buy (DEX)' : 'Spot Sell (DEX)';
     let isNoise = false;
@@ -2089,11 +2239,11 @@ function summarizeWhalesFromTrades(
 
     const explorerUrl = buildChainExplorerTxUrl(t.txHash, chainId, tokenContext?.url);
 
-    let agg = byWallet.get(t.walletAddress);
+    let agg = byWallet.get(normWallet);
     if (!agg) {
       agg = {
         summary: {
-          walletAddress: t.walletAddress,
+          walletAddress: normWallet,
           buyCount: 0,
           sellCount: 0,
           totalBuyUsd: 0,
@@ -2108,7 +2258,7 @@ function summarizeWhalesFromTrades(
         noiseCount: 0,
         realCount: 0,
       };
-      byWallet.set(t.walletAddress, agg);
+      byWallet.set(normWallet, agg);
     }
 
     if (isNoise) {
@@ -2273,9 +2423,12 @@ function summarizeWhalesFromTrades(
       if (Boolean(a.isNoiseEntity) !== Boolean(b.isNoiseEntity)) {
         return a.isNoiseEntity ? 1 : -1;
       }
-      return Math.abs(b.netBuyUsd) - Math.abs(a.netBuyUsd);
+      const aImpact = Math.max(Math.abs(a.netBuyUsd), (a.totalBuyUsd + a.totalSellUsd) * 0.85);
+      const bImpact = Math.max(Math.abs(b.netBuyUsd), (b.totalBuyUsd + b.totalSellUsd) * 0.85);
+      if (bImpact !== aImpact) return bImpact - aImpact;
+      return b.totalBuyUsd + b.totalSellUsd - (a.totalBuyUsd + a.totalSellUsd);
     })
-    .slice(0, 20);
+    .slice(0, 24);
 }
 
 function computeStaticNetFlowTimeframes(
@@ -6811,10 +6964,11 @@ async function dispatchStaticApiFallback(
   if (path.startsWith('/api/solana/trades/')) {
     const pairAddress = decodeURIComponent(path.replace('/api/solana/trades/', ''));
     const chain = urlObj.searchParams.get('chain') || 'solana';
-    const { trades, spotPriceUsd } = await fetchGeckoTrades(pairAddress, chain);
+    const { trades, spotPriceUsd, whaleThresholdUsd, liquidityUsd } = await fetchGeckoTrades(pairAddress, chain);
     return jsonResponse({
       trades,
-      whaleThresholdUsd: 1500,
+      liquidityUsd: liquidityUsd ?? 0,
+      whaleThresholdUsd: whaleThresholdUsd ?? 500,
       spotPriceUsd,
       updatedAt: new Date().toISOString(),
     });
@@ -6823,8 +6977,29 @@ async function dispatchStaticApiFallback(
   if (path.startsWith('/api/solana/whales/pool/')) {
     const pairAddress = decodeURIComponent(path.replace('/api/solana/whales/pool/', ''));
     const chain = urlObj.searchParams.get('chain') || 'solana';
-    const { trades } = await fetchGeckoTrades(pairAddress, chain);
-    return jsonResponse({ whales: summarizeWhalesFromTrades(trades), updatedAt: new Date().toISOString() });
+    const [tradeRes, pairMeta] = await Promise.all([
+      fetchGeckoTrades(pairAddress, chain),
+      resolveStaticDexPairMeta(pairAddress, chain).catch(() => null),
+    ]);
+    const whaleThresholdUsd =
+      tradeRes.whaleThresholdUsd ??
+      computeStaticWhaleThresholds(pairMeta?.liquidityUsd ?? 0).whaleThresholdUsd;
+    const whales = summarizeWhalesFromTrades(tradeRes.trades, {
+      chainId: chain,
+      volume24h: pairMeta?.volume24h,
+      marketCap: pairMeta?.marketCap,
+      fdv: pairMeta?.fdv,
+      priceUsd: pairMeta?.priceUsd ?? tradeRes.spotPriceUsd,
+    });
+    return jsonResponse({
+      whales,
+      liquidityUsd: pairMeta?.liquidityUsd ?? tradeRes.liquidityUsd ?? 0,
+      whaleThresholdUsd,
+      whaleSellerCount: whales.filter(
+        (w) => !w.isNoiseEntity && (w.totalSellUsd >= whaleThresholdUsd || (w.sellCount > 0 && w.netBuyUsd < 0))
+      ).length,
+      updatedAt: new Date().toISOString(),
+    });
   }
 
   if (path === '/api/solana/direct-route') {

@@ -398,6 +398,7 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
   const [whales, setWhales] = useState<WhaleTradeSummary[]>([]);
   const [whalesLoading, setWhalesLoading] = useState(false);
   const [whalesError, setWhalesError] = useState<string | null>(null);
+  const [whaleSideFilter, setWhaleSideFilter] = useState<'all' | 'sell' | 'buy' | 'routine'>('all');
   const [localFollowedWhales, setLocalFollowedWhales] = useState<string[]>(readFollowedWhales);
   const [followBusyMap, setFollowBusyMap] = useState<Record<string, boolean>>({});
   const effectiveFollowedWhales = followedWhaleAddresses ?? localFollowedWhales;
@@ -627,9 +628,15 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
           const err = (await res.json().catch(() => ({}))) as { error?: string };
           throw new Error(err.error || 'Failed to load whale wallet flows.');
         }
-        const data = (await res.json()) as { whales: WhaleTradeSummary[] };
+        const data = (await res.json()) as {
+          whales: WhaleTradeSummary[];
+          whaleThresholdUsd?: number;
+        };
         if (seq !== whalesSeqRef.current || activeTokenKeyRef.current !== reqKey) return;
         setWhales(data.whales ?? []);
+        if (typeof data.whaleThresholdUsd === 'number' && data.whaleThresholdUsd > 0) {
+          setWhaleThresholdUsd(data.whaleThresholdUsd);
+        }
         setWhalesError(null);
       } catch (err) {
         if (showSpin && seq === whalesSeqRef.current && activeTokenKeyRef.current === reqKey) {
@@ -1065,8 +1072,8 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
           currentPrice: effectiveCurrentPrice,
           timeframe,
           candles: candles.slice(-24),
-          whales,
-          recentTrades: recentTrades.slice(0, 25),
+          whales: detectedWhales,
+          recentTrades: recentTrades.slice(0, 60),
         }),
       });
       if (!res.ok) {
@@ -1097,7 +1104,7 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
           `Chart structure for ${symbol} (${timeframe}) monitored from live OHLCV feed.`,
         whaleFlowRead:
           raw.whaleFlowRead ||
-          `${whaleBuyers.length} whale buyer wallet(s) detected in the ${symbol} pool.`,
+          `${detectedWhales.length} whale wallet(s) detected (${whaleSellCount} selling / ${whaleBuyOnlyCount} buying) in the ${symbol} pool.`,
         followStrategy:
           raw.followStrategy ||
           'Scale in gradually on candle confirmation with strict stop-loss discipline.',
@@ -1119,9 +1126,197 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
     }
   };
 
-  if (!open) return null;
+  // Unified real-time on-chain whale aggregation: merges backend pool whales + Live Tape recentTrades
+  // so every large buy AND large sell (like 0x32...ece8) stays 100% synchronized with zero desync.
+  const detectedWhales = useMemo(() => {
+    const normAddr = (addr: string) => {
+      const clean = addr.trim();
+      return clean.startsWith('0x') ? clean.toLowerCase() : clean;
+    };
 
-  const whaleBuyers = whales.filter((w) => w.totalBuyUsd > 0);
+    const byWallet = new Map<
+      string,
+      {
+        summary: WhaleTradeSummary;
+        seenHashes: Set<string>;
+      }
+    >();
+
+    for (const w of whales) {
+      if (!w.walletAddress || w.walletAddress === 'unknown') continue;
+      const key = normAddr(w.walletAddress);
+      const seenHashes = new Set<string>();
+      for (const tr of w.recentTrades ?? []) {
+        if (tr.txHash) seenHashes.add(tr.txHash.toLowerCase());
+      }
+      byWallet.set(key, {
+        summary: {
+          ...w,
+          walletAddress: key,
+          recentTrades: [...(w.recentTrades ?? [])],
+        },
+        seenHashes,
+      });
+    }
+
+    // Track per-wallet trade totals directly from the live on-chain tape as well
+    const liveTotals = new Map<
+      string,
+      {
+        buyCount: number;
+        sellCount: number;
+        totalBuyUsd: number;
+        totalSellUsd: number;
+        hasWhaleTx: boolean;
+        hasWhaleSellTx: boolean;
+        hasWhaleBuyTx: boolean;
+        lastTradeAt: string;
+        trades: PoolRecentTrade[];
+      }
+    >();
+
+    for (const tr of recentTrades) {
+      if (!tr.walletAddress || tr.walletAddress === 'unknown') continue;
+      const key = normAddr(tr.walletAddress);
+      const isLarge = Boolean(tr.isWhale) || tr.usdValue >= whaleThresholdUsd;
+      let lt = liveTotals.get(key);
+      if (!lt) {
+        lt = {
+          buyCount: 0,
+          sellCount: 0,
+          totalBuyUsd: 0,
+          totalSellUsd: 0,
+          hasWhaleTx: false,
+          hasWhaleSellTx: false,
+          hasWhaleBuyTx: false,
+          lastTradeAt: tr.timestamp,
+          trades: [],
+        };
+        liveTotals.set(key, lt);
+      }
+      if (tr.kind === 'buy') {
+        lt.buyCount += 1;
+        lt.totalBuyUsd += tr.usdValue;
+        if (isLarge) lt.hasWhaleBuyTx = true;
+      } else {
+        lt.sellCount += 1;
+        lt.totalSellUsd += tr.usdValue;
+        if (isLarge) lt.hasWhaleSellTx = true;
+      }
+      if (isLarge) lt.hasWhaleTx = true;
+      if (Date.parse(tr.timestamp) > Date.parse(lt.lastTradeAt)) {
+        lt.lastTradeAt = tr.timestamp;
+      }
+      lt.trades.push(tr);
+    }
+
+    // Fold every live whale wallet (and live trades of already-tracked whales) into byWallet
+    for (const [key, lt] of liveTotals.entries()) {
+      const existing = byWallet.get(key);
+      const grossLive = lt.totalBuyUsd + lt.totalSellUsd;
+      if (!existing && !lt.hasWhaleTx && grossLive < Math.max(whaleThresholdUsd, 500)) {
+        continue;
+      }
+      if (!existing) {
+        const net = lt.totalBuyUsd - lt.totalSellUsd;
+        byWallet.set(key, {
+          summary: {
+            walletAddress: key,
+            buyCount: lt.buyCount,
+            sellCount: lt.sellCount,
+            totalBuyUsd: lt.totalBuyUsd,
+            totalSellUsd: lt.totalSellUsd,
+            netBuyUsd: net,
+            avgBuyUsd: lt.buyCount > 0 ? lt.totalBuyUsd / lt.buyCount : 0,
+            isRoutineAccumulator: lt.buyCount >= 2 && net > 0,
+            lastTradeAt: lt.lastTradeAt,
+            recentTrades: lt.trades.slice(0, 8).map((t) => ({
+              txHash: t.txHash,
+              kind: t.kind,
+              usdValue: t.usdValue,
+              timestamp: t.timestamp,
+            })),
+          },
+          seenHashes: new Set(lt.trades.map((t) => t.txHash.toLowerCase()).filter(Boolean)),
+        });
+      } else {
+        const cur = existing.summary;
+        // Prefer the higher complete observed count/volume so a wider Live Tape or wider RPC window never hides sells/buys
+        if (lt.totalSellUsd > cur.totalSellUsd || lt.sellCount > cur.sellCount) {
+          cur.sellCount = Math.max(cur.sellCount, lt.sellCount);
+          cur.totalSellUsd = Math.max(cur.totalSellUsd, lt.totalSellUsd);
+        }
+        if (lt.totalBuyUsd > cur.totalBuyUsd || lt.buyCount > cur.buyCount) {
+          cur.buyCount = Math.max(cur.buyCount, lt.buyCount);
+          cur.totalBuyUsd = Math.max(cur.totalBuyUsd, lt.totalBuyUsd);
+        }
+        cur.netBuyUsd = cur.totalBuyUsd - cur.totalSellUsd;
+        cur.avgBuyUsd = cur.buyCount > 0 ? cur.totalBuyUsd / cur.buyCount : 0;
+        cur.isRoutineAccumulator =
+          !cur.isNoiseEntity && cur.buyCount >= 2 && cur.netBuyUsd > 0;
+        if (Date.parse(lt.lastTradeAt) > Date.parse(cur.lastTradeAt)) {
+          cur.lastTradeAt = lt.lastTradeAt;
+        }
+        for (const t of lt.trades) {
+          const hk = t.txHash?.toLowerCase();
+          if (hk && !existing.seenHashes.has(hk) && cur.recentTrades.length < 10) {
+            existing.seenHashes.add(hk);
+            cur.recentTrades.unshift({
+              txHash: t.txHash,
+              kind: t.kind,
+              usdValue: t.usdValue,
+              timestamp: t.timestamp,
+            });
+          }
+        }
+      }
+    }
+
+    return Array.from(byWallet.values())
+      .map(({ summary }) => summary)
+      .filter((w) => w.totalBuyUsd + w.totalSellUsd > 0)
+      .sort((a, b) => {
+        if (Boolean(a.isNoiseEntity) !== Boolean(b.isNoiseEntity)) {
+          return a.isNoiseEntity ? 1 : -1;
+        }
+        const aImpact = Math.max(Math.abs(a.netBuyUsd), (a.totalBuyUsd + a.totalSellUsd) * 0.85);
+        const bImpact = Math.max(Math.abs(b.netBuyUsd), (b.totalBuyUsd + b.totalSellUsd) * 0.85);
+        if (bImpact !== aImpact) return bImpact - aImpact;
+        return b.totalBuyUsd + b.totalSellUsd - (a.totalBuyUsd + a.totalSellUsd);
+      });
+  }, [whales, recentTrades, whaleThresholdUsd]);
+
+  const whaleSellerWallets = useMemo(
+    () =>
+      detectedWhales.filter(
+        (w) =>
+          !w.isNoiseEntity &&
+          (w.totalSellUsd >= whaleThresholdUsd || (w.sellCount > 0 && w.netBuyUsd < 0))
+      ),
+    [detectedWhales, whaleThresholdUsd]
+  );
+
+  const whaleSellCount = whaleSellerWallets.length;
+  const whaleBuyOnlyCount = useMemo(
+    () =>
+      detectedWhales.filter(
+        (w) => !w.isNoiseEntity && w.totalBuyUsd > 0 && w.netBuyUsd >= 0
+      ).length,
+    [detectedWhales]
+  );
+
+  const filteredDetectedWhales = useMemo(() => {
+    if (whaleSideFilter === 'sell') return whaleSellerWallets;
+    if (whaleSideFilter === 'buy') {
+      return detectedWhales.filter((w) => !w.isNoiseEntity && w.totalBuyUsd > 0 && w.netBuyUsd >= 0);
+    }
+    if (whaleSideFilter === 'routine') {
+      return detectedWhales.filter((w) => w.isRoutineAccumulator);
+    }
+    return detectedWhales;
+  }, [detectedWhales, whaleSellerWallets, whaleSideFilter]);
+
+  if (!open) return null;
 
   // Unified header scan tags & exact Entry / SL / TP prices (synced with SmartEntryAssistant & Market Scanner)
   const headerScanSummary = (() => {
@@ -2212,13 +2407,18 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
                 <button
                   type="button"
                   onClick={() => setSubTab('follow_whale')}
-                  className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                     subTab === 'follow_whale'
                       ? 'bg-slate-800 text-slate-50'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  Follow Whale &amp; Price Setup ({whaleBuyers.length})
+                  <span>Follow Whale &amp; Price Setup ({detectedWhales.length})</span>
+                  {whaleSellCount > 0 && (
+                    <span className="rounded border border-red-500/50 bg-red-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-red-300">
+                      {whaleSellCount} Sell
+                    </span>
+                  )}
                 </button>
                 <button
                   type="button"
@@ -2365,9 +2565,23 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
                         Sells: <strong>{sellTrades.length}x</strong> ({formatCompactUsd(sellVolUsd)})
                       </span>
                     </div>
-                    <span className="text-amber-300 font-semibold">
-                      Suspected Whales Detected: {whaleTradesCount} tx
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {whaleSellCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setWhaleSideFilter('sell');
+                            setSubTab('follow_whale');
+                          }}
+                          className="rounded border border-red-500/50 bg-red-500/15 px-2 py-0.5 text-[10px] font-bold text-red-300 hover:bg-red-500/25 transition-colors"
+                        >
+                          Whale Sell Detected: {whaleSellCount} wallet
+                        </button>
+                      )}
+                      <span className="text-amber-300 font-semibold">
+                        Suspected Whales Detected: {whaleTradesCount} tx
+                      </span>
+                    </div>
                   </div>
                 )}
 
@@ -2587,76 +2801,172 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
 
               {whalesError ? (
                 <div className="text-xs text-red-300">{whalesError}</div>
-              ) : whalesLoading && whales.length === 0 ? (
+              ) : whalesLoading && detectedWhales.length === 0 ? (
                 <div className="py-6 text-center text-xs text-slate-400">
-                  Mapping whale wallets buying {symbol}...
+                  Mapping whale buy &amp; sell wallets on {symbol}...
                 </div>
-              ) : whaleBuyers.length === 0 ? (
+              ) : detectedWhales.length === 0 ? (
                 <div className="py-6 text-center text-xs text-slate-400">
-                  No large buy transactions (&ge;$200) detected on the {symbol} pool in the recent window.
+                  No large on-chain whale buy or sell transactions detected on the {symbol} pool yet.
                 </div>
               ) : (
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  {whaleBuyers.map((w) => {
-                    const isFollowed = effectiveFollowedWhales.includes(w.walletAddress);
-                    const isBusy = Boolean(followBusyMap[w.walletAddress]);
-                    return (
-                      <div
-                        key={w.walletAddress}
-                        className="rounded-lg border border-slate-800 bg-[#0F1623] p-3 space-y-2"
+                <div className="space-y-3">
+                  {/* Whale Sell Alert Banner when any whale is selling */}
+                  {whaleSellCount > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3.5 py-2.5 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-red-200">
+                        <ArrowDownRight className="h-4 w-4 text-red-400 shrink-0" />
+                        <span className="font-semibold">
+                          Whale Sell Detected ({whaleSellCount} wallet)
+                        </span>
+                        <span className="text-red-300/90 font-mono tabular-nums">
+                          · Total Sell{' '}
+                          {formatCompactUsd(
+                            whaleSellerWallets.reduce((s, w) => s + w.totalSellUsd, 0)
+                          )}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setWhaleSideFilter((prev) => (prev === 'sell' ? 'all' : 'sell'))
+                        }
+                        className="rounded border border-red-500/45 bg-red-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-red-200 hover:bg-red-500/30"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <Wallet className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                            <a
-                              href={buildChainExplorerAccountUrl(
-                                w.walletAddress,
-                                chainMeta.id,
-                                dexUrl
-                              )}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="font-mono text-xs font-semibold text-slate-100 hover:text-emerald-300 truncate"
-                            >
-                              {shortenAddress(w.walletAddress, 5)}
-                            </a>
-                            {w.isRoutineAccumulator && (
-                              <span className="text-[11px] font-medium text-emerald-400 whitespace-nowrap">
-                                · Routine
-                              </span>
-                            )}
-                          </div>
+                        {whaleSideFilter === 'sell' ? 'Show All Whales' : 'Show Sellers Only'}
+                      </button>
+                    </div>
+                  )}
 
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleToggleFollowWhale(w.walletAddress)}
-                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
-                              isFollowed
-                                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-                                : 'border-slate-700 bg-slate-800 text-slate-300 hover:text-white'
+                  {/* Filter Pills */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'all', label: `All (${detectedWhales.length})` },
+                        { id: 'sell', label: `Whale Sell (${whaleSellCount})` },
+                        { id: 'buy', label: `Whale Buy (${whaleBuyOnlyCount})` },
+                        {
+                          id: 'routine',
+                          label: `Routine (${detectedWhales.filter((w) => w.isRoutineAccumulator).length})`,
+                        },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setWhaleSideFilter(tab.id)}
+                        className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                          whaleSideFilter === tab.id
+                            ? tab.id === 'sell'
+                              ? 'border-red-500/60 bg-red-500/20 text-red-200'
+                              : tab.id === 'buy'
+                              ? 'border-emerald-500/60 bg-emerald-500/20 text-emerald-200'
+                              : 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
+                            : 'border-slate-800 bg-[#0F1623] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {filteredDetectedWhales.length === 0 ? (
+                    <div className="rounded-lg border border-slate-800 bg-[#0F1623] px-4 py-6 text-center text-xs text-slate-400">
+                      No whales match this filter in the current on-chain window.
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                      {filteredDetectedWhales.map((w) => {
+                        const isFollowed = effectiveFollowedWhales.some(
+                          (fw) => fw.toLowerCase() === w.walletAddress.toLowerCase()
+                        );
+                        const isBusy = Boolean(followBusyMap[w.walletAddress]);
+                        const isWhaleSeller =
+                          !w.isNoiseEntity &&
+                          (w.totalSellUsd >= whaleThresholdUsd ||
+                            (w.sellCount > 0 && w.netBuyUsd < 0));
+                        const isTwoSided = w.buyCount > 0 && w.sellCount > 0;
+                        return (
+                          <div
+                            key={w.walletAddress}
+                            className={`rounded-lg border p-3 space-y-2 ${
+                              isWhaleSeller
+                                ? 'border-red-500/45 bg-red-500/[0.06]'
+                                : 'border-slate-800 bg-[#0F1623]'
                             }`}
                           >
-                            <Bookmark
-                              className="h-3 w-3"
-                              fill={isFollowed ? 'currentColor' : 'none'}
-                            />
-                            {isBusy ? 'Saving...' : isFollowed ? 'Following' : 'Follow Whale'}
-                          </button>
-                        </div>
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                                <Wallet
+                                  className={`h-3.5 w-3.5 shrink-0 ${
+                                    isWhaleSeller ? 'text-red-400' : 'text-slate-400'
+                                  }`}
+                                />
+                                <a
+                                  href={buildChainExplorerAccountUrl(
+                                    w.walletAddress,
+                                    chainMeta.id,
+                                    dexUrl
+                                  )}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="font-mono text-xs font-semibold text-slate-100 hover:text-emerald-300 truncate"
+                                >
+                                  {shortenAddress(w.walletAddress, 5)}
+                                </a>
+                                {isWhaleSeller ? (
+                                  <span className="rounded border border-red-500/50 bg-red-500/20 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-red-200 whitespace-nowrap">
+                                    {isTwoSided ? 'Whale Buy+Sell' : 'Whale Sell Detected'}
+                                  </span>
+                                ) : w.isRoutineAccumulator ? (
+                                  <span className="text-[11px] font-medium text-emerald-400 whitespace-nowrap">
+                                    · Routine
+                                  </span>
+                                ) : w.totalBuyUsd >= whaleThresholdUsd ? (
+                                  <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase text-emerald-300 whitespace-nowrap">
+                                    Whale Buy
+                                  </span>
+                                ) : null}
+                              </div>
 
-                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-slate-300">
-                          <span>
-                            {w.buyCount}x Buy ({formatCompactUsd(w.totalBuyUsd)}) · {w.sellCount}x Sell
-                          </span>
-                          <span className={w.netBuyUsd >= 0 ? 'text-emerald-400' : 'text-red-400'}>
-                            Net {w.netBuyUsd >= 0 ? '+' : '-'}
-                            {formatCompactUsd(Math.abs(w.netBuyUsd))}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleToggleFollowWhale(w.walletAddress)}
+                                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-60 ${
+                                  isFollowed
+                                    ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                    : 'border-slate-700 bg-slate-800 text-slate-300 hover:text-white'
+                                }`}
+                              >
+                                <Bookmark
+                                  className="h-3 w-3"
+                                  fill={isFollowed ? 'currentColor' : 'none'}
+                                />
+                                {isBusy ? 'Saving...' : isFollowed ? 'Following' : 'Follow Whale'}
+                              </button>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-nums text-slate-300">
+                              <span className="space-x-1">
+                                <span className={w.buyCount > 0 ? 'text-emerald-300' : 'text-slate-400'}>
+                                  {w.buyCount}x Buy ({formatCompactUsd(w.totalBuyUsd)})
+                                </span>
+                                <span className="text-slate-600">·</span>
+                                <span className={w.sellCount > 0 ? 'text-red-300 font-semibold' : 'text-slate-400'}>
+                                  {w.sellCount}x Sell ({formatCompactUsd(w.totalSellUsd)})
+                                </span>
+                              </span>
+                              <span className={w.netBuyUsd >= 0 ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'}>
+                                Net {w.netBuyUsd >= 0 ? '+' : '-'}
+                                {formatCompactUsd(Math.abs(w.netBuyUsd))}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>

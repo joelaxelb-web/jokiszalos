@@ -6822,7 +6822,17 @@ Return structured JSON output in English.
 
   const dexPairMetaCache = new Map<
     string,
-    { chainId: string; baseMint: string; quoteMint: string; priceUsd: number; liquidityUsd: number; timestamp: number }
+    {
+      chainId: string;
+      baseMint: string;
+      quoteMint: string;
+      priceUsd: number;
+      liquidityUsd: number;
+      volume24h: number;
+      marketCap: number;
+      fdv: number;
+      timestamp: number;
+    }
   >();
 
   async function getDexPairMeta(pairAddress: string, maxAgeMs = 20_000, chainHint?: string) {
@@ -6872,6 +6882,9 @@ Return structured JSON output in English.
         quoteMint: pair.quoteToken?.address ?? '',
         priceUsd: Number(pair.priceUsd ?? 0) || 0,
         liquidityUsd: Number(pair.liquidity?.usd ?? 0) || 0,
+        volume24h: Number(pair.volume?.h24 ?? 0) || 0,
+        marketCap: Number(pair.marketCap ?? pair.fdv ?? 0) || 0,
+        fdv: Number(pair.fdv ?? pair.marketCap ?? 0) || 0,
         timestamp: Date.now(),
       };
       dexPairMetaCache.set(cleanPair.toLowerCase(), meta);
@@ -7437,6 +7450,239 @@ Return structured JSON output in English.
     return parsedTrades;
   }
 
+  const evmBlockTimestampCache = new Map<string, number>();
+
+  function computeDynamicWhaleThresholds(liquidityUsd: number): {
+    whaleThresholdUsd: number;
+    megaWhaleThresholdUsd: number;
+  } {
+    const whaleThresholdUsd =
+      liquidityUsd > 0 && liquidityUsd < 100_000
+        ? Math.max(250, Math.round(liquidityUsd * 0.01))
+        : liquidityUsd >= 100_000
+        ? Math.max(500, Math.min(2_500, Math.round(liquidityUsd * 0.01)))
+        : 500;
+    const megaWhaleThresholdUsd = Math.max(1_500, Math.round(whaleThresholdUsd * 3));
+    return { whaleThresholdUsd, megaWhaleThresholdUsd };
+  }
+
+  async function fetchEvmRpcPoolTradesFallback(
+    pairAddress: string,
+    chainId: string
+  ): Promise<GeckoTradeItem[]> {
+    const cleanChain = chainId.trim().toLowerCase();
+    const cfg = EVM_CHAIN_RPC_MAP[cleanChain];
+    if (!cfg || !cfg.rpcUrls?.length) return [];
+
+    const rpcCacheKey = `rpc-evm-pool-trades:${cleanChain}:${pairAddress.toLowerCase()}`;
+    const existing = geckoCache.get(rpcCacheKey);
+    if (existing && Date.now() - existing.timestamp < 12_000) {
+      return existing.data as GeckoTradeItem[];
+    }
+
+    const meta = await getDexPairMeta(pairAddress, 20_000, cleanChain).catch(() => null);
+    if (
+      !meta ||
+      !meta.baseMint ||
+      !/^0x[a-fA-F0-9]{40}$/.test(meta.baseMint) ||
+      !/^0x[a-fA-F0-9]{40}$/.test(pairAddress) ||
+      meta.priceUsd <= 0
+    ) {
+      return [];
+    }
+
+    const transferTopic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+    const pairLower = pairAddress.toLowerCase();
+    const zeroAddr = '0x0000000000000000000000000000000000000000';
+    const deadAddr = '0x000000000000000000000000000000000000dead';
+    const paddedPair = `0x000000000000000000000000${pairLower.slice(2)}`;
+
+    const rpcPost = async (url: string, method: string, params: unknown[], timeoutMs = 4500) => {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+          signal: ctrl.signal,
+        });
+        if (!resp.ok) return null;
+        return (await resp.json().catch(() => null)) as { result?: unknown } | null;
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(t);
+      }
+    };
+
+    for (const rpcUrl of cfg.rpcUrls) {
+      try {
+        const blkJson = await rpcPost(rpcUrl, 'eth_blockNumber', [], 3500);
+        const latestHex = typeof blkJson?.result === 'string' ? blkJson.result : '';
+        const latestBlock = latestHex ? Number.parseInt(latestHex, 16) : 0;
+        if (!Number.isFinite(latestBlock) || latestBlock <= 0) continue;
+
+        const lookbackBlocks = 900;
+        const fromHex = `0x${Math.max(1, latestBlock - lookbackBlocks).toString(16)}`;
+
+        const [decJson, outJson, inJson] = await Promise.all([
+          rpcPost(
+            rpcUrl,
+            'eth_call',
+            [{ to: meta.baseMint, data: '0x313ce567' }, 'latest'],
+            3500
+          ),
+          rpcPost(
+            rpcUrl,
+            'eth_getLogs',
+            [
+              {
+                fromBlock: fromHex,
+                toBlock: 'latest',
+                address: meta.baseMint,
+                topics: [transferTopic, paddedPair, null],
+              },
+            ],
+            5000
+          ),
+          rpcPost(
+            rpcUrl,
+            'eth_getLogs',
+            [
+              {
+                fromBlock: fromHex,
+                toBlock: 'latest',
+                address: meta.baseMint,
+                topics: [transferTopic, null, paddedPair],
+              },
+            ],
+            5000
+          ),
+        ]);
+
+        let decimals = 18;
+        if (typeof decJson?.result === 'string' && decJson.result.length > 2) {
+          const parsedDec = Number.parseInt(decJson.result, 16);
+          if (Number.isInteger(parsedDec) && parsedDec >= 0 && parsedDec <= 36) {
+            decimals = parsedDec;
+          }
+        }
+
+        type EvmLogItem = {
+          transactionHash?: string;
+          topics?: string[];
+          data?: string;
+          blockNumber?: string;
+          logIndex?: string;
+        };
+
+        const outLogs = Array.isArray(outJson?.result) ? (outJson.result as EvmLogItem[]) : [];
+        const inLogs = Array.isArray(inJson?.result) ? (inJson.result as EvmLogItem[]) : [];
+
+        const combined: Array<{ lg: EvmLogItem; kind: 'buy' | 'sell'; blk: number; logIdx: number }> = [];
+        for (const lg of outLogs) {
+          combined.push({
+            lg,
+            kind: 'buy',
+            blk: lg.blockNumber ? Number.parseInt(lg.blockNumber, 16) : 0,
+            logIdx: lg.logIndex ? Number.parseInt(lg.logIndex, 16) : 0,
+          });
+        }
+        for (const lg of inLogs) {
+          combined.push({
+            lg,
+            kind: 'sell',
+            blk: lg.blockNumber ? Number.parseInt(lg.blockNumber, 16) : 0,
+            logIdx: lg.logIndex ? Number.parseInt(lg.logIndex, 16) : 0,
+          });
+        }
+
+        // Newest on-chain logs first
+        combined.sort((a, b) => (b.blk !== a.blk ? b.blk - a.blk : b.logIdx - a.logIdx));
+        const recentCombined = combined.slice(0, 120);
+
+        // Resolve real block timestamps for top unique blocks (cached)
+        const uniqueBlkHex = Array.from(
+          new Set(recentCombined.map((x) => x.lg.blockNumber).filter((b): b is string => Boolean(b)))
+        ).slice(0, 16);
+        await Promise.all(
+          uniqueBlkHex.map(async (bHex) => {
+            const bKey = `${cleanChain}:${bHex.toLowerCase()}`;
+            if (evmBlockTimestampCache.has(bKey)) return;
+            const bRes = await rpcPost(rpcUrl, 'eth_getBlockByNumber', [bHex, false], 3500);
+            const tsHex =
+              bRes?.result && typeof bRes.result === 'object'
+                ? (bRes.result as { timestamp?: string }).timestamp
+                : undefined;
+            if (typeof tsHex === 'string') {
+              const ms = Number.parseInt(tsHex, 16) * 1000;
+              if (Number.isFinite(ms) && ms > 1_600_000_000_000) {
+                evmBlockTimestampCache.set(bKey, ms);
+              }
+            }
+          })
+        );
+
+        const scale = Math.pow(10, Math.min(decimals, 18));
+        const divExtra = decimals > 18 ? Math.pow(10, decimals - 18) : 1;
+        const parseAmt = (hexData?: string): number => {
+          if (!hexData || hexData === '0x') return 0;
+          try {
+            const val = BigInt(hexData);
+            const approx = Number(val / BigInt(Math.max(1, Math.floor(divExtra)))) / scale;
+            return Number.isFinite(approx) ? approx : 0;
+          } catch {
+            return 0;
+          }
+        };
+
+        const parsedTrades: GeckoTradeItem[] = [];
+        for (let i = 0; i < recentCombined.length; i++) {
+          const { lg, kind, blk } = recentCombined[i];
+          const topicIdx = kind === 'buy' ? 2 : 1;
+          const addrTopic = lg.topics?.[topicIdx];
+          if (!addrTopic || !lg.transactionHash) continue;
+          const trader = `0x${addrTopic.slice(-40).toLowerCase()}`;
+          if (trader === pairLower || trader === zeroAddr || trader === deadAddr) continue;
+
+          const tokenAmount = parseAmt(lg.data);
+          const usdValue = tokenAmount * meta.priceUsd;
+          if (!Number.isFinite(usdValue) || usdValue < 0.5) continue;
+
+          const bKey = lg.blockNumber ? `${cleanChain}:${lg.blockNumber.toLowerCase()}` : '';
+          const tsMs =
+            (bKey && evmBlockTimestampCache.get(bKey)) ||
+            Date.now() - Math.max(0, latestBlock - blk) * 3_000;
+
+          parsedTrades.push({
+            id: `evm-rpc-${kind}-${lg.transactionHash}-${lg.logIndex || i}`,
+            attributes: {
+              block_timestamp: new Date(tsMs).toISOString(),
+              tx_hash: lg.transactionHash,
+              tx_from_address: trader,
+              kind,
+              volume_in_usd: usdValue.toFixed(2),
+              to_token_amount: kind === 'buy' ? String(tokenAmount) : undefined,
+              from_token_amount: kind === 'sell' ? String(tokenAmount) : undefined,
+              price_to_in_usd: String(meta.priceUsd),
+              price_from_in_usd: String(meta.priceUsd),
+            },
+          });
+        }
+
+        if (parsedTrades.length > 0) {
+          geckoCache.set(rpcCacheKey, { data: parsedTrades, timestamp: Date.now() });
+          return parsedTrades;
+        }
+      } catch {
+        // Try next RPC endpoint
+      }
+    }
+
+    return [];
+  }
+
   async function fetchPoolTradesResilient(
     pairAddress: string,
     minTradeUsd = 0,
@@ -7500,6 +7746,17 @@ Return structured JSON output in English.
         minTradeUsd > 0
           ? rpcTrades.filter((t) => (Number(t.attributes?.volume_in_usd ?? 0) || 0) >= minTradeUsd)
           : rpcTrades;
+      return { trades: filtered, cached: false };
+    }
+
+    if (resolvedChain in EVM_CHAIN_RPC_MAP) {
+      const evmTrades = await fetchEvmRpcPoolTradesFallback(pairAddress, resolvedChain).catch(
+        () => []
+      );
+      const filtered =
+        minTradeUsd > 0
+          ? evmTrades.filter((t) => (Number(t.attributes?.volume_in_usd ?? 0) || 0) >= minTradeUsd)
+          : evmTrades;
       return { trades: filtered, cached: false };
     }
 
@@ -7738,7 +7995,8 @@ Return structured JSON output in English.
     for (const item of trades) {
       const attr = item.attributes;
       if (!attr?.tx_from_address || !attr.kind) continue;
-      const wallet = attr.tx_from_address;
+      const rawWallet = attr.tx_from_address.trim();
+      const wallet = rawWallet.startsWith('0x') ? rawWallet.toLowerCase() : rawWallet;
       const usdValue = Number(attr.volume_in_usd ?? 0) || 0;
       if (usdValue <= 0) continue;
       const timestamp = attr.block_timestamp ?? new Date().toISOString();
@@ -7929,12 +8187,13 @@ Return structured JSON output in English.
       })
       .sort((a, b) => {
         if (a.isNoiseEntity !== b.isNoiseEntity) return a.isNoiseEntity ? 1 : -1;
-        if (a.isRoutineAccumulator !== b.isRoutineAccumulator) {
-          return a.isRoutineAccumulator ? -1 : 1;
-        }
-        return b.netBuyUsd - a.netBuyUsd;
+        // Rank by total whale conviction (both big accumulators AND big sellers stay visible)
+        const aImpact = Math.max(Math.abs(a.netBuyUsd), (a.totalBuyUsd + a.totalSellUsd) * 0.85);
+        const bImpact = Math.max(Math.abs(b.netBuyUsd), (b.totalBuyUsd + b.totalSellUsd) * 0.85);
+        if (bImpact !== aImpact) return bImpact - aImpact;
+        return b.totalBuyUsd + b.totalSellUsd - (a.totalBuyUsd + a.totalSellUsd);
       })
-      .slice(0, 14);
+      .slice(0, 24);
 
     return {
       whales,
@@ -10998,11 +11257,35 @@ Return structured JSON output in English.
       return res.status(400).json({ error: 'Pair address is required.' });
     }
     try {
-      const activity = await fetchPoolWhaleActivity(pairAddress, 200, chainHint);
+      const pairMeta = await getDexPairMeta(pairAddress, 15_000, chainHint).catch(() => null);
+      const effectiveChain = chainHint || pairMeta?.chainId;
+      const liquidityUsd = pairMeta?.liquidityUsd ?? 0;
+      const { whaleThresholdUsd } = computeDynamicWhaleThresholds(liquidityUsd);
+      const minFilterUsd = Math.max(100, Math.min(250, Math.round(whaleThresholdUsd * 0.25)));
+      const activity = await fetchPoolWhaleActivity(
+        pairAddress,
+        minFilterUsd,
+        effectiveChain,
+        pairMeta
+          ? {
+              volume24h: pairMeta.volume24h,
+              marketCap: pairMeta.marketCap,
+              fdv: pairMeta.fdv,
+              priceUsd: pairMeta.priceUsd,
+            }
+          : undefined
+      );
       return res.json({
         pairAddress,
+        chainId: effectiveChain || 'solana',
+        liquidityUsd,
+        whaleThresholdUsd,
+        spotPriceUsd: pairMeta?.priceUsd ?? 0,
         ...activity,
         routineWhaleCount: activity.whales.filter((w) => w.isRoutineAccumulator).length,
+        whaleSellerCount: activity.whales.filter(
+          (w) => !w.isNoiseEntity && (w.totalSellUsd >= whaleThresholdUsd || (w.sellCount > 0 && w.netBuyUsd < 0))
+        ).length,
         totalWhaleNetBuyUsd: activity.totalBuyUsd - activity.totalSellUsd,
         fetchedAt: new Date().toISOString(),
       });
@@ -11724,16 +12007,11 @@ Provide an objective assessment in English in structured JSON format.
       );
 
       const liquidityUsd = pairMeta?.liquidityUsd ?? 0;
-      const whaleThresholdUsd =
-        liquidityUsd > 0 && liquidityUsd < 100_000
-          ? Math.max(250, Math.round(liquidityUsd * 0.01))
-          : liquidityUsd >= 100_000
-          ? Math.max(500, Math.min(2_500, Math.round(liquidityUsd * 0.01)))
-          : 500;
-      const megaWhaleThresholdUsd = Math.max(1_500, Math.round(whaleThresholdUsd * 3));
+      const { whaleThresholdUsd, megaWhaleThresholdUsd } =
+        computeDynamicWhaleThresholds(liquidityUsd);
 
       const trades = rawList
-        .slice(0, 25)
+        .slice(0, 120)
         .map((item, idx) => {
           const attr = item.attributes ?? {};
           const kind: 'buy' | 'sell' = attr.kind === 'sell' ? 'sell' : 'buy';
@@ -11880,16 +12158,11 @@ Provide an objective assessment in English in structured JSON format.
         if (closed) return;
 
         const liquidityUsd = pairMeta?.liquidityUsd ?? 0;
-        const whaleThresholdUsd =
-          liquidityUsd > 0 && liquidityUsd < 100_000
-            ? Math.max(250, Math.round(liquidityUsd * 0.01))
-            : liquidityUsd >= 100_000
-            ? Math.max(500, Math.min(2_500, Math.round(liquidityUsd * 0.01)))
-            : 500;
-        const megaWhaleThresholdUsd = Math.max(1_500, Math.round(whaleThresholdUsd * 3));
+        const { whaleThresholdUsd, megaWhaleThresholdUsd } =
+          computeDynamicWhaleThresholds(liquidityUsd);
 
         const trades = rawList
-          .slice(0, 25)
+          .slice(0, 120)
           .map((item, idx) => {
             const attr = item.attributes ?? {};
             const kind: 'buy' | 'sell' = attr.kind === 'sell' ? 'sell' : 'buy';

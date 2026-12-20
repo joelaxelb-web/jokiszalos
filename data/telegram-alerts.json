@@ -24,6 +24,42 @@
   "deliveryLogs": [],
   "recentServerAlerts": [
     {
+      "id": "srv-whale-7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr-1797735788826",
+      "mint": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+      "pairAddress": "FRhB8L7Y9Qq41qZXYLtC2nw8An1RJfLLxRF2x9RwLLMo",
+      "symbol": "POPCAT",
+      "name": "Popcat",
+      "dexId": "raydium",
+      "priceUsd": 0.0249,
+      "priceChange5m": -0.18,
+      "volume5m": 311.19,
+      "avg5mBaseline": 124.28416666666668,
+      "spikeMultiplier": 2.5,
+      "buyRatio": 99.1,
+      "timestamp": "2026-12-20T03:03:08.827Z",
+      "read": false,
+      "alertKind": "whale_repeat_buy",
+      "note": "Whale 5Hmf...w822 (Active Whale · WR 76%, 4x buys) · Buy Pressure 99% · Target +25%..+50%"
+    },
+    {
+      "id": "srv-whale-7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr-1797735261401",
+      "mint": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+      "pairAddress": "FRhB8L7Y9Qq41qZXYLtC2nw8An1RJfLLxRF2x9RwLLMo",
+      "symbol": "POPCAT",
+      "name": "Popcat",
+      "dexId": "raydium",
+      "priceUsd": 0.02494,
+      "priceChange5m": 0.17,
+      "volume5m": 393.94,
+      "avg5mBaseline": 75.86416666666666,
+      "spikeMultiplier": 5.19,
+      "buyRatio": 99.1,
+      "timestamp": "2026-12-20T02:54:21.401Z",
+      "read": false,
+      "alertKind": "whale_repeat_buy",
+      "note": "Whale 5Hmf...w822 (Active Whale · WR 73%, 6x buys) · Buy Pressure 99% · Target +25%..+50%"
+    },
+    {
       "id": "srv-whale-4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R-1797587121253",
       "mint": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
       "pairAddress": "2AXXcN6oN9bBT5owwmTH53C7QHUXvhLeu718Kqt8rvY2",
@@ -436,43 +472,7 @@
       "read": false,
       "alertKind": "whale_repeat_buy",
       "note": "Whale 4CXY...BKQr (Active Whale · WR 75%, 22x buys) · Buy Pressure 58% · Target +25%..+50%"
-    },
-    {
-      "id": "srv-early-5ncjxroYnJJ9DaXQA3gCNRCVDx6XgdioHb1BCXxrcMYt-1797568418655",
-      "mint": "5ncjxroYnJJ9DaXQA3gCNRCVDx6XgdioHb1BCXxrcMYt",
-      "pairAddress": "CbKy3PzQogvsYe5TyBPd2edUYVJrtXf1KXmQE2WGzK9n",
-      "symbol": "NOAH",
-      "name": "TryNoah.ai",
-      "dexId": "raydium",
-      "priceUsd": 0.001918,
-      "priceChange5m": 0,
-      "volume5m": 229.22,
-      "avg5mBaseline": 197.30583333333334,
-      "spikeMultiplier": 1.5,
-      "buyRatio": 52.3,
-      "timestamp": "2026-12-18T04:33:38.655Z",
-      "read": false,
-      "alertKind": "whale_early_safe",
-      "note": "Pool 1d 10h ago · Anti-Dump 93/100 · Whale WR 77% · Accumulated +$5,791 (18x buys) · E=+22.07% (TP +25%..+50%)"
-    },
-    {
-      "id": "srv-whale-4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R-1797565103851",
-      "mint": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
-      "pairAddress": "2AXXcN6oN9bBT5owwmTH53C7QHUXvhLeu718Kqt8rvY2",
-      "symbol": "RAY",
-      "name": "Raydium",
-      "dexId": "raydium",
-      "priceUsd": 1.2,
-      "priceChange5m": 0.17,
-      "volume5m": 830.69,
-      "avg5mBaseline": 1796.68,
-      "spikeMultiplier": 1.5,
-      "buyRatio": 91.4,
-      "timestamp": "2026-12-18T03:38:23.851Z",
-      "read": false,
-      "alertKind": "whale_repeat_buy",
-      "note": "Whale FkaL...3MZp (Active Whale · WR 79%, 4x buys) · Buy Pressure 91% · Target +25%..+50%"
     }
   ],
-  "lastTickAt": "2026-12-18T09:45:20.194Z"
+  "lastTickAt": "2026-12-20T03:02:58.484Z"
 }
