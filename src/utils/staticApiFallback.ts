@@ -9251,8 +9251,8 @@ async function dispatchStaticApiFallback(
               items?: Array<{
                 tx_hash?: string;
                 timestamp?: string;
-                from?: { hash?: string };
-                to?: { hash?: string };
+                from?: { hash?: string; is_contract?: boolean };
+                to?: { hash?: string; is_contract?: boolean };
                 token?: {
                   address?: string;
                   address_hash?: string;
@@ -9261,67 +9261,214 @@ async function dispatchStaticApiFallback(
                   decimals?: string;
                   total_supply?: string;
                   exchange_rate?: string;
+                  type?: string;
                 };
                 total?: { value?: string; decimals?: string };
               }>;
             };
             const selfL = fw.walletAddress.toLowerCase();
-            return (tj.items ?? []).slice(0, 16).map<FollowedWhaleLiveActivityItem>((tr, idx) => {
+            const QUOTE_SYMS = new Set(['USDC', 'USDT', 'USDBC', 'DAI', 'BUSD', 'WETH', 'WBNB', 'WPOL', 'WAVAX', 'WHYPE']);
+            const byTx = new Map<
+              string,
+              {
+                txHash: string;
+                timestamp: string;
+                hasContractCounterparty: boolean;
+                deltas: Map<
+                  string,
+                  {
+                    mint: string;
+                    sym: string;
+                    coinName: string;
+                    totalSupply?: number;
+                    priceUsd: number;
+                    delta: number;
+                    counterpartyIsContract: boolean;
+                  }
+                >;
+              }
+            >();
+            for (const tr of (tj.items ?? []).slice(0, 40)) {
+              if (!tr.tx_hash) continue;
+              if (tr.token?.type && tr.token.type !== 'ERC-20') continue;
               const mint = tr.token?.address_hash || tr.token?.address || '';
-              const held = mint ? heldByAddr.get(mint.toLowerCase()) : undefined;
+              if (!mint) continue;
+              const fromL = (tr.from?.hash ?? '').toLowerCase();
+              const toL = (tr.to?.hash ?? '').toLowerCase();
+              if (fromL !== selfL && toL !== selfL) continue;
+              const isIn = toL === selfL;
+              const dec = Number(tr.total?.decimals ?? tr.token?.decimals ?? 18);
+              const div = Math.pow(10, Number.isFinite(dec) && dec >= 0 && dec <= 36 ? dec : 18);
+              const amt = Number(tr.total?.value ?? 0) / div;
+              if (!Number.isFinite(amt) || amt <= 0) continue;
+              const mKey = mint.toLowerCase();
+              const held = heldByAddr.get(mKey);
               const sym = tr.token?.symbol?.trim() || held?.symbol || 'ERC20';
               const coinName = tr.token?.name?.trim() || held?.name || sym;
-              const isIn = (tr.to?.hash ?? '').toLowerCase() === selfL;
-              const dec = Number(tr.total?.decimals ?? tr.token?.decimals ?? 18);
-              const div = Math.pow(10, Number.isFinite(dec) ? dec : 18);
-              const amt = Number(tr.total?.value ?? 0) / div;
               const rawSup = Number(tr.token?.total_supply ?? 0);
               const parsedSup = Number.isFinite(rawSup) && rawSup > 0 ? rawSup / div : undefined;
               const totalSupply = parsedSup ?? held?.totalSupply;
               const px = Number(tr.token?.exchange_rate ?? 0) || 0;
-              const sig = tr.tx_hash || `${fw.walletAddress}-${idx}`;
-              const side: 'buy' | 'sell' = isIn ? 'buy' : 'sell';
-              const remainingTokenAmount =
-                tokRes && tokRes.ok ? (held?.balance ?? 0) : undefined;
-              const supplySharePct = computeStaticSupplyPct(amt, totalSupply);
-              const remainingSupplyPct = computeStaticSupplyPct(remainingTokenAmount, totalSupply);
+              const cpIsContract = Boolean(isIn ? tr.from?.is_contract : tr.to?.is_contract);
+              const txKey = tr.tx_hash.toLowerCase();
+              const grp = byTx.get(txKey) ?? {
+                txHash: tr.tx_hash,
+                timestamp: tr.timestamp || new Date().toISOString(),
+                hasContractCounterparty: false,
+                deltas: new Map(),
+              };
+              if (cpIsContract) grp.hasContractCounterparty = true;
+              const prev = grp.deltas.get(mKey);
+              grp.deltas.set(mKey, {
+                mint,
+                sym,
+                coinName: coinName || prev?.coinName || sym,
+                totalSupply: totalSupply ?? prev?.totalSupply,
+                priceUsd: px || prev?.priceUsd || 0,
+                delta: (prev?.delta ?? 0) + (isIn ? amt : -amt),
+                counterpartyIsContract: Boolean(prev?.counterpartyIsContract || cpIsContract),
+              });
+              byTx.set(txKey, grp);
+            }
+
+            // Enrich missing EVM token names, prices & supply via DexScreener
+            const needDex = new Set<string>();
+            for (const grp of byTx.values()) {
+              for (const d of grp.deltas.values()) {
+                if (d.priceUsd <= 0 || !d.totalSupply || !d.coinName || d.coinName === d.sym) {
+                  needDex.add(d.mint);
+                }
+              }
+            }
+            if (needDex.size > 0) {
+              try {
+                const dsRes = await baseFetch(
+                  `https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(Array.from(needDex).slice(0, 20).join(','))}`,
+                  undefined,
+                  4000
+                );
+                if (dsRes.ok) {
+                  const dsJson = (await dsRes.json()) as {
+                    pairs?: Array<{
+                      chainId?: string;
+                      baseToken?: { address?: string; name?: string; symbol?: string };
+                      priceUsd?: string;
+                      fdv?: number;
+                      liquidity?: { usd?: number };
+                    }>;
+                  };
+                  const bestMap = new Map<string, { name?: string; sym?: string; priceUsd?: number; supply?: number; liq: number }>();
+                  for (const p of dsJson.pairs ?? []) {
+                    if (p.chainId && p.chainId.toLowerCase() !== ch) continue;
+                    const addr = p.baseToken?.address?.toLowerCase();
+                    if (!addr) continue;
+                    const liq = Number(p.liquidity?.usd ?? 0);
+                    if (liq < (bestMap.get(addr)?.liq ?? -1)) continue;
+                    const priceUsd = Number(p.priceUsd ?? 0) || 0;
+                    const fdv = Number(p.fdv ?? 0) || 0;
+                    bestMap.set(addr, {
+                      name: p.baseToken?.name?.trim(),
+                      sym: p.baseToken?.symbol?.trim(),
+                      priceUsd: priceUsd > 0 ? priceUsd : undefined,
+                      supply: fdv > 0 && priceUsd > 0 ? fdv / priceUsd : undefined,
+                      liq,
+                    });
+                  }
+                  for (const grp of byTx.values()) {
+                    for (const [mKey, d] of grp.deltas.entries()) {
+                      const hit = bestMap.get(mKey);
+                      if (!hit) continue;
+                      if (d.priceUsd <= 0 && hit.priceUsd) d.priceUsd = hit.priceUsd;
+                      if ((!d.coinName || d.coinName === d.sym) && hit.name) d.coinName = hit.name;
+                      if ((!d.sym || d.sym === 'ERC20') && hit.sym) d.sym = hit.sym;
+                      if (!d.totalSupply && hit.supply) d.totalSupply = hit.supply;
+                    }
+                  }
+                }
+              } catch {
+                // Non-fatal fallback
+              }
+            }
+
+            const runningBal = new Map<string, number>();
+            for (const [mKey, h] of heldByAddr.entries()) {
+              runningBal.set(mKey, Math.max(0, h.balance));
+            }
+            const orderedGroups = Array.from(byTx.values()).sort(
+              (a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0)
+            );
+            const evmResults: FollowedWhaleLiveActivityItem[] = [];
+            for (const grp of orderedGroups) {
+              const listDeltas = Array.from(grp.deltas.values())
+                .filter((d) => Math.abs(d.delta) > 1e-8)
+                .sort((a, b) => {
+                  const aQ = QUOTE_SYMS.has(a.sym.toUpperCase());
+                  const bQ = QUOTE_SYMS.has(b.sym.toUpperCase());
+                  if (aQ !== bQ) return aQ ? 1 : -1;
+                  return Math.abs(b.delta) * (b.priceUsd || 0) - Math.abs(a.delta) * (a.priceUsd || 0);
+                });
+              const primary = listDeltas[0];
+              if (!primary) continue;
+              const mKey = primary.mint.toLowerCase();
+              const isSwap = listDeltas.length > 1 || grp.hasContractCounterparty || primary.counterpartyIsContract;
+              const side: 'buy' | 'sell' | 'transfer' =
+                primary.delta > 0 ? (isSwap ? 'buy' : 'transfer') : isSwap ? 'sell' : 'transfer';
+              const amt = Math.abs(primary.delta);
+              const postBal = runningBal.has(mKey) ? Math.max(0, runningBal.get(mKey)!) : undefined;
               const preTradeTokenAmount =
-                remainingTokenAmount !== undefined
-                  ? Math.max(0, side === 'sell' ? remainingTokenAmount + amt : remainingTokenAmount - amt)
-                  : undefined;
+                typeof postBal === 'number' ? Math.max(0, postBal - primary.delta) : undefined;
+              if (typeof preTradeTokenAmount === 'number') {
+                runningBal.set(mKey, preTradeTokenAmount);
+              }
+              const supplySharePct = computeStaticSupplyPct(amt, primary.totalSupply);
+              const remainingSupplyPct = computeStaticSupplyPct(postBal, primary.totalSupply);
               const soldPortionPct =
-                side === 'sell' && preTradeTokenAmount !== undefined && preTradeTokenAmount > 0
-                  ? Number(Math.min(100, (amt / preTradeTokenAmount) * 100).toFixed(2))
+                side === 'sell' && typeof preTradeTokenAmount === 'number' && preTradeTokenAmount > 0
+                  ? postBal !== undefined && postBal <= 0.000001
+                    ? 100
+                    : Number(Math.min(100, (amt / preTradeTokenAmount) * 100).toFixed(1))
                   : undefined;
-              return {
-                id: `${fw.id}-${sig}`,
+              const isSignificantDump =
+                side === 'sell' && typeof soldPortionPct === 'number' && soldPortionPct > 25;
+              evmResults.push({
+                id: `${fw.id}-${grp.txHash}`,
                 walletId: fw.id,
                 walletAddress: fw.walletAddress,
                 walletLabel: fw.label,
-                signature: sig,
+                signature: grp.txHash,
                 chainId: ch,
-                timestamp: tr.timestamp || new Date().toISOString(),
-                actionLabel: `${side === 'buy' ? 'BUY' : 'SELL'} ${sym}`,
+                timestamp: grp.timestamp,
+                actionLabel:
+                  side === 'buy'
+                    ? `BUY ${primary.sym}`
+                    : side === 'sell'
+                    ? isSignificantDump && typeof soldPortionPct === 'number'
+                      ? `SELL ALERT ${primary.sym} (-${soldPortionPct.toFixed(0)}%)`
+                      : `SELL ${primary.sym}`
+                    : primary.delta > 0
+                    ? `RECEIVE ${primary.sym}`
+                    : `SEND ${primary.sym}`,
                 tradeSide: side,
-                coinSymbol: sym,
-                coinName,
-                coinMint: mint,
+                coinSymbol: primary.sym,
+                coinName: primary.coinName,
+                coinMint: primary.mint,
                 tokenAmount: amt,
-                totalSupply,
+                totalSupply: primary.totalSupply,
                 supplySharePct,
-                remainingTokenAmount,
+                remainingTokenAmount: postBal,
                 remainingSupplyPct,
                 preTradeTokenAmount,
-                postTradeTokenAmount: remainingTokenAmount,
+                postTradeTokenAmount: postBal,
                 soldPortionPct,
-                isSignificantDump: side === 'sell' && typeof soldPortionPct === 'number' && soldPortionPct >= 20,
-                estimatedUsd: Number((amt * px).toFixed(2)),
+                isSignificantDump,
+                estimatedUsd: Number((amt * primary.priceUsd).toFixed(2)),
                 solDelta: 0,
                 feeSol: 0,
                 status: 'Success',
-                explorerUrl: buildStaticChainExplorerUrl(sig, ch, 'tx'),
-              };
-            });
+                explorerUrl: buildStaticChainExplorerUrl(grp.txHash, ch, 'tx'),
+              });
+            }
+            return evmResults;
           } catch {
             return [] as FollowedWhaleLiveActivityItem[];
           }
@@ -9339,15 +9486,30 @@ async function dispatchStaticApiFallback(
                   fee?: number;
                   preBalances?: number[];
                   postBalances?: number[];
-                  preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } }>;
-                  postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } }>;
+                  preTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { amount?: string; decimals?: number; uiAmount?: number | null; uiAmountString?: string } }>;
+                  postTokenBalances?: Array<{ owner?: string; mint?: string; uiTokenAmount?: { amount?: string; decimals?: number; uiAmount?: number | null; uiAmountString?: string } }>;
+                  logMessages?: string[];
                 } | null;
                 transaction?: { message?: { accountKeys?: Array<string | { pubkey: string }> } };
               } | null>('getTransaction', [s.signature, { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1 }]);
               const tx = txRes.result;
+              const parseUi = (u?: { amount?: string; decimals?: number; uiAmount?: number | null; uiAmountString?: string }) => {
+                if (!u) return 0;
+                if (typeof u.uiAmount === 'number' && Number.isFinite(u.uiAmount)) return u.uiAmount;
+                if (u.uiAmountString) {
+                  const n = Number(u.uiAmountString);
+                  if (Number.isFinite(n)) return n;
+                }
+                if (u.amount) {
+                  const raw = Number(u.amount);
+                  const dec = Number(u.decimals ?? 0);
+                  if (Number.isFinite(raw) && Number.isFinite(dec)) return raw / Math.pow(10, dec);
+                }
+                return 0;
+              };
               const keys = (tx?.transaction?.message?.accountKeys ?? []).map((k) => (typeof k === 'string' ? k : k.pubkey));
               const wIdx = keys.indexOf(fw.walletAddress);
-              const solDelta =
+              const nativeSolDelta =
                 wIdx >= 0 && tx?.meta?.preBalances?.[wIdx] !== undefined && tx?.meta?.postBalances?.[wIdx] !== undefined
                   ? (tx.meta.postBalances[wIdx] - tx.meta.preBalances[wIdx]) / 1_000_000_000
                   : 0;
@@ -9355,38 +9517,53 @@ async function dispatchStaticApiFallback(
               const preM = new Map<string, number>();
               const postM = new Map<string, number>();
               for (const b of tx?.meta?.preTokenBalances ?? []) {
-                if (b.owner === fw.walletAddress && b.mint && b.mint !== WSOL_MINT_ADDR) {
-                  preM.set(b.mint, (preM.get(b.mint) ?? 0) + (b.uiTokenAmount?.uiAmount ?? 0));
+                if (b.owner === fw.walletAddress && b.mint) {
+                  preM.set(b.mint, (preM.get(b.mint) ?? 0) + parseUi(b.uiTokenAmount));
                 }
               }
               for (const b of tx?.meta?.postTokenBalances ?? []) {
-                if (b.owner === fw.walletAddress && b.mint && b.mint !== WSOL_MINT_ADDR) {
-                  postM.set(b.mint, (postM.get(b.mint) ?? 0) + (b.uiTokenAmount?.uiAmount ?? 0));
+                if (b.owner === fw.walletAddress && b.mint) {
+                  postM.set(b.mint, (postM.get(b.mint) ?? 0) + parseUi(b.uiTokenAmount));
                 }
               }
-              let primaryMint = WSOL_MINT_ADDR;
-              let primaryDelta = solDelta;
-              let preBal: number | undefined;
-              let postBal: number | undefined;
+              const wsolDelta = (postM.get(WSOL_MINT_ADDR) ?? 0) - (preM.get(WSOL_MINT_ADDR) ?? 0);
+              const solDelta = Math.abs(wsolDelta) > 0.0001 ? nativeSolDelta + wsolDelta : nativeSolDelta;
+              const logs = (tx?.meta?.logMessages ?? []).join(' ').toLowerCase();
+              const isSwapLog =
+                logs.includes('swap') ||
+                logs.includes('raydium') ||
+                logs.includes('jupiter') ||
+                logs.includes('whirlpool') ||
+                logs.includes('orca') ||
+                logs.includes('meteora') ||
+                logs.includes('pump') ||
+                logs.includes('route') ||
+                logs.includes('sell') ||
+                logs.includes('buy');
+              const diffs: Array<{ mint: string; delta: number; pre: number; post: number }> = [];
               for (const m of new Set([...preM.keys(), ...postM.keys()])) {
+                if (m === WSOL_MINT_ADDR) continue;
                 const pr = preM.get(m) ?? 0;
                 const po = postM.get(m) ?? 0;
                 const d = po - pr;
-                if (Math.abs(d) > 0.0001) {
-                  primaryMint = m;
-                  primaryDelta = d;
-                  preBal = pr;
-                  postBal = po;
-                  break;
+                if (Math.abs(d) > 0.000001) {
+                  diffs.push({ mint: m, delta: d, pre: pr, post: po });
                 }
               }
+              const primary = diffs[0];
+              const primaryMint = primary ? primary.mint : WSOL_MINT_ADDR;
+              const primaryDelta = primary ? primary.delta : solDelta;
+              const preBal = primary?.pre;
+              const postBal = primary?.post;
               const isNonSolToken = primaryMint !== WSOL_MINT_ADDR;
               const absDelta = Math.abs(primaryDelta);
               const sym = isNonSolToken ? `${primaryMint.slice(0, 4)}..${primaryMint.slice(-4)}` : 'SOL';
+              const hasCounterOut = diffs.some((x) => x.mint !== primaryMint && x.delta < 0);
+              const hasCounterIn = diffs.some((x) => x.mint !== primaryMint && x.delta > 0);
               const side: 'buy' | 'sell' | 'transfer' = isNonSolToken
-                ? primaryDelta > 0 && solDelta < -0.0005
+                ? primaryDelta > 0 && (isSwapLog || solDelta < -0.0005 || nativeSolDelta < -0.0005 || wsolDelta < -0.0005 || hasCounterOut)
                   ? 'buy'
-                  : primaryDelta < 0 && solDelta > 0.0005
+                  : primaryDelta < 0 && (isSwapLog || solDelta > 0.0005 || nativeSolDelta > 0.0005 || wsolDelta > 0.0005 || hasCounterIn)
                   ? 'sell'
                   : 'transfer'
                 : 'transfer';
@@ -9394,8 +9571,12 @@ async function dispatchStaticApiFallback(
                 isNonSolToken && typeof postBal === 'number' ? Math.max(0, postBal) : undefined;
               const soldPortionPct =
                 side === 'sell' && typeof preBal === 'number' && preBal > 0
-                  ? Number(Math.min(100, (absDelta / preBal) * 100).toFixed(2))
+                  ? remainingTokenAmount !== undefined && remainingTokenAmount <= 0.000001
+                    ? 100
+                    : Number(Math.min(100, (absDelta / preBal) * 100).toFixed(1))
                   : undefined;
+              const isSignificantDump =
+                side === 'sell' && typeof soldPortionPct === 'number' && soldPortionPct > 25;
               return {
                 id: `${fw.id}-${s.signature}`,
                 walletId: fw.id,
@@ -9404,7 +9585,14 @@ async function dispatchStaticApiFallback(
                 signature: s.signature,
                 chainId: fw.chainId || 'solana',
                 timestamp: s.blockTime ? new Date(s.blockTime * 1000).toISOString() : new Date().toISOString(),
-                actionLabel: side === 'buy' ? `BUY ${sym}` : side === 'sell' ? `SELL ${sym}` : `TX ${sym}`,
+                actionLabel:
+                  side === 'buy'
+                    ? `BUY ${sym}`
+                    : side === 'sell'
+                    ? isSignificantDump && typeof soldPortionPct === 'number'
+                      ? `SELL ALERT ${sym} (-${soldPortionPct.toFixed(0)}%)`
+                      : `SELL ${sym}`
+                    : `TX ${sym}`,
                 tradeSide: side,
                 coinSymbol: sym,
                 coinName: isNonSolToken ? undefined : 'Solana',
@@ -9414,7 +9602,7 @@ async function dispatchStaticApiFallback(
                 postTradeTokenAmount: remainingTokenAmount,
                 remainingTokenAmount,
                 soldPortionPct,
-                isSignificantDump: side === 'sell' && typeof soldPortionPct === 'number' && soldPortionPct >= 20,
+                isSignificantDump,
                 solDelta: Number(solDelta.toFixed(6)),
                 feeSol: (tx?.meta?.fee ?? 5000) / 1_000_000_000,
                 status: 'Success',

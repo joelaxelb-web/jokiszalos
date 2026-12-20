@@ -138,10 +138,15 @@ function annotateActivitiesEarlyStatus(
         ...existing,
         ...item,
         coinName: item.coinName ?? existing.coinName,
+        coinSymbol: item.coinSymbol ?? existing.coinSymbol,
         totalSupply: item.totalSupply ?? existing.totalSupply,
         supplySharePct: item.supplySharePct ?? existing.supplySharePct,
         remainingTokenAmount: item.remainingTokenAmount ?? existing.remainingTokenAmount,
         remainingSupplyPct: item.remainingSupplyPct ?? existing.remainingSupplyPct,
+        preTradeTokenAmount: item.preTradeTokenAmount ?? existing.preTradeTokenAmount,
+        postTradeTokenAmount: item.postTradeTokenAmount ?? existing.postTradeTokenAmount,
+        soldPortionPct: item.soldPortionPct ?? existing.soldPortionPct,
+        isSignificantDump: item.isSignificantDump ?? existing.isSignificantDump,
         coinBuyCount: item.coinBuyCount ?? existing.coinBuyCount,
         isEarlyBuy: item.isEarlyBuy ?? existing.isEarlyBuy,
         entryStage: item.entryStage ?? existing.entryStage,
@@ -1836,14 +1841,24 @@ export const WhaleWatcherList: React.FC<WhaleWatcherListProps> = ({
                               </span>
                             )}
                             {isSell && remExact !== null && (
-                              <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
-                                Remaining:{' '}
-                                {remPct
-                                  ? `${remPct} supply`
-                                  : typeof act.soldPortionPct === 'number'
-                                  ? `${Math.max(0, 100 - act.soldPortionPct).toFixed(1)}% pos`
-                                  : 'Held'}{' '}
-                                ({remExact} {act.coinSymbol || ''})
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  (typeof remBal === 'number' && remBal <= 0.000001) ||
+                                  (typeof act.soldPortionPct === 'number' && act.soldPortionPct >= 99.5)
+                                    ? 'border-red-500/50 bg-red-500/15 text-red-200'
+                                    : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                                }`}
+                              >
+                                {(typeof remBal === 'number' && remBal <= 0.000001) ||
+                                (typeof act.soldPortionPct === 'number' && act.soldPortionPct >= 99.5)
+                                  ? `100% EXIT · Sisa 0% supply (0 ${act.coinSymbol || ''})`
+                                  : `Sisa: ${
+                                      remPct
+                                        ? `${remPct} supply`
+                                        : typeof act.soldPortionPct === 'number'
+                                        ? `${Math.max(0, 100 - act.soldPortionPct).toFixed(1)}% pos`
+                                        : 'Held'
+                                    } (${remExact} ${act.coinSymbol || ''})`}
                               </span>
                             )}
                           </div>

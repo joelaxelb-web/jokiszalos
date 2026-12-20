@@ -101,10 +101,17 @@ function formatExactTokenAmount(amount?: number): string {
 
 function getDisplayCoinName(tx: FollowedWhaleLiveActivityItem): string | null {
   const name = tx.coinName?.trim();
-  if (!name || name === 'SPL Token') return null;
-  if (tx.coinSymbol && name.toLowerCase() === tx.coinSymbol.trim().toLowerCase()) return null;
+  if (!name || name === 'SPL Token' || name === 'ERC20' || name === 'TOKEN') return null;
   if (name.includes('...') || name.endsWith('..')) return null;
   return name;
+}
+
+function getDisplayCoinSymbol(tx: FollowedWhaleLiveActivityItem, fallbackSymbol: string): string {
+  const sym = tx.coinSymbol?.trim();
+  if (!sym || sym === 'ERC20' || sym === 'TOKEN' || sym.includes('...') || sym.endsWith('..')) {
+    return fallbackSymbol;
+  }
+  return sym;
 }
 
 export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.memo(({
@@ -185,10 +192,15 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
         ...existing,
         ...item,
         coinName: item.coinName ?? existing?.coinName,
+        coinSymbol: item.coinSymbol ?? existing?.coinSymbol,
         totalSupply: item.totalSupply ?? existing?.totalSupply,
         supplySharePct: item.supplySharePct ?? existing?.supplySharePct,
         remainingTokenAmount: item.remainingTokenAmount ?? existing?.remainingTokenAmount,
         remainingSupplyPct: item.remainingSupplyPct ?? existing?.remainingSupplyPct,
+        preTradeTokenAmount: item.preTradeTokenAmount ?? existing?.preTradeTokenAmount,
+        postTradeTokenAmount: item.postTradeTokenAmount ?? existing?.postTradeTokenAmount,
+        soldPortionPct: item.soldPortionPct ?? existing?.soldPortionPct,
+        isSignificantDump: item.isSignificantDump ?? existing?.isSignificantDump,
         coinBuyCount: item.coinBuyCount ?? existing?.coinBuyCount,
         isEarlyBuy: item.isEarlyBuy ?? existing?.isEarlyBuy,
         entryStage: item.entryStage ?? existing?.entryStage,
@@ -415,6 +427,10 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                     className={`transition-colors ${
                       entryInfo.isEarly
                         ? 'bg-emerald-500/[0.07] hover:bg-emerald-500/[0.11]'
+                        : isSell && tx.isSignificantDump
+                        ? 'bg-red-500/[0.07] hover:bg-red-500/[0.11]'
+                        : isSell
+                        ? 'bg-red-500/[0.03] hover:bg-red-500/[0.06]'
                         : 'hover:bg-slate-800/30'
                     }`}
                   >
@@ -465,95 +481,163 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                       </div>
                     </td>
 
-                    <td className="px-4 py-2.5 min-w-[190px]">
-                      <div className="flex items-center gap-1.5 flex-nowrap">
-                        <span className="font-mono font-semibold text-slate-100 whitespace-nowrap">
-                          {tx.coinSymbol || txChain.nativeSymbol}
-                        </span>
-                        <span
-                          className={`rounded border px-1 py-0.5 font-mono text-[9px] font-semibold whitespace-nowrap shrink-0 ${txChain.badgeClass}`}
-                        >
-                          {txChain.shortLabel}
-                        </span>
-                        {tx.coinMint && onInspectMint && (
-                          <button
-                            type="button"
-                            onClick={() => onInspectMint(tx.coinMint as string)}
-                            className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 hover:border-cyan-500/50 whitespace-nowrap shrink-0"
-                          >
-                            Scan
-                          </button>
-                        )}
-                      </div>
-                      {getDisplayCoinName(tx) && (
-                        <div className="text-[11px] font-medium text-slate-300 truncate max-w-[220px] mt-0.5">
-                          {getDisplayCoinName(tx)}
-                        </div>
-                      )}
-                      {tx.coinMint && (
-                        <div className="font-mono text-[10px] text-slate-500">
-                          {shortenAddress(tx.coinMint)}
-                        </div>
-                      )}
+                    <td className="px-4 py-2.5 min-w-[210px] max-w-[260px]">
+                      {(() => {
+                        const displayName = getDisplayCoinName(tx);
+                        const displaySym = getDisplayCoinSymbol(tx, txChain.nativeSymbol);
+                        const headline = displayName || displaySym;
+                        const showTickerSeparate =
+                          Boolean(displayName) &&
+                          displayName!.toLowerCase() !== displaySym.toLowerCase();
+                        return (
+                          <div className="space-y-0.5">
+                            <div
+                              className="text-xs font-semibold text-slate-50 truncate max-w-[235px]"
+                              title={displayName || displaySym}
+                            >
+                              {headline}
+                            </div>
+                            <div className="flex items-center gap-1.5 flex-nowrap">
+                              {showTickerSeparate && (
+                                <span className="font-mono text-[10px] font-semibold text-slate-300 whitespace-nowrap">
+                                  ${displaySym}
+                                </span>
+                              )}
+                              <span
+                                className={`rounded border px-1 py-0.5 font-mono text-[9px] font-semibold whitespace-nowrap shrink-0 ${txChain.badgeClass}`}
+                              >
+                                {txChain.shortLabel}
+                              </span>
+                              {tx.coinMint && onInspectMint && (
+                                <button
+                                  type="button"
+                                  onClick={() => onInspectMint(tx.coinMint as string)}
+                                  className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 hover:border-cyan-500/50 whitespace-nowrap shrink-0"
+                                >
+                                  Scan
+                                </button>
+                              )}
+                            </div>
+                            {tx.coinMint && (
+                              <div className="font-mono text-[10px] text-slate-500">
+                                {shortenAddress(tx.coinMint)}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
 
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap">
-                      {isBuy ? (
-                        <div className="space-y-0.5">
-                          <div className="font-semibold text-emerald-300">
-                            {typeof tx.supplySharePct === 'number'
-                              ? `+${formatSupplyPct(tx.supplySharePct)} supply`
-                              : tx.tokenAmount && tx.tokenAmount > 0
-                              ? `+${formatExactTokenAmount(tx.tokenAmount)} ${tx.coinSymbol || ''}`
-                              : '--'}
-                          </div>
-                          {tx.tokenAmount && tx.tokenAmount > 0 && (
-                            <div className="text-[10px] text-slate-400">
-                              {formatExactTokenAmount(tx.tokenAmount)} {tx.coinSymbol || ''}
+                      {(() => {
+                        const displaySym = getDisplayCoinSymbol(tx, txChain.nativeSymbol);
+                        const remBal = tx.remainingTokenAmount ?? tx.postTradeTokenAmount;
+                        const hasRemBal = typeof remBal === 'number' && Number.isFinite(remBal) && remBal >= 0;
+                        const isFullExit =
+                          isSell &&
+                          ((hasRemBal && remBal <= 0.000001) ||
+                            (typeof tx.soldPortionPct === 'number' && tx.soldPortionPct >= 99.5));
+                        if (isBuy) {
+                          return (
+                            <div className="space-y-0.5">
+                              <div className="font-semibold text-emerald-300">
+                                {typeof tx.supplySharePct === 'number'
+                                  ? `+${formatSupplyPct(tx.supplySharePct)} supply`
+                                  : tx.tokenAmount && tx.tokenAmount > 0
+                                  ? `+${formatExactTokenAmount(tx.tokenAmount)} ${displaySym}`
+                                  : '--'}
+                              </div>
+                              {tx.tokenAmount && tx.tokenAmount > 0 && (
+                                <div className="text-[10px] text-slate-300">
+                                  +{formatExactTokenAmount(tx.tokenAmount)} {displaySym}
+                                </div>
+                              )}
+                              {hasRemBal && (
+                                <div className="text-[10px] text-slate-400">
+                                  Hold:{' '}
+                                  <span className="text-slate-200 font-medium">
+                                    {typeof tx.remainingSupplyPct === 'number'
+                                      ? `${formatSupplyPct(tx.remainingSupplyPct)} supply`
+                                      : `${formatExactTokenAmount(remBal)} ${displaySym}`}
+                                  </span>
+                                  {typeof tx.remainingSupplyPct === 'number' && (
+                                    <span> · {formatExactTokenAmount(remBal)}</span>
+                                  )}
+                                </div>
+                              )}
                             </div>
-                          )}
-                        </div>
-                      ) : isSell ? (
-                        <div className="space-y-0.5">
-                          <div className="font-semibold text-red-300">
-                            {typeof tx.supplySharePct === 'number'
-                              ? `-${formatSupplyPct(tx.supplySharePct)} supply`
-                              : tx.tokenAmount && tx.tokenAmount > 0
-                              ? `-${formatExactTokenAmount(tx.tokenAmount)} ${tx.coinSymbol || ''}`
-                              : '--'}
-                          </div>
-                          {typeof (tx.remainingTokenAmount ?? tx.postTradeTokenAmount) === 'number' && (
-                            <div className="text-[10px] text-amber-200/90">
-                              Sisa:{' '}
-                              <span className="font-semibold">
-                                {typeof tx.remainingSupplyPct === 'number'
-                                  ? `${formatSupplyPct(tx.remainingSupplyPct)} supply`
-                                  : typeof tx.soldPortionPct === 'number'
-                                  ? `${Math.max(0, 100 - tx.soldPortionPct).toFixed(1)}% pos`
-                                  : 'Held'}
-                              </span>{' '}
-                              ·{' '}
-                              <span className="text-slate-200">
-                                {formatExactTokenAmount(tx.remainingTokenAmount ?? tx.postTradeTokenAmount)}{' '}
-                                {tx.coinSymbol || ''}
-                              </span>
+                          );
+                        }
+                        if (isSell) {
+                          return (
+                            <div className="space-y-0.5">
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {isFullExit ? (
+                                  <span className="rounded border border-red-500/60 bg-red-500/20 px-1.5 py-0.5 text-[9px] font-bold text-red-200">
+                                    100% EXIT
+                                  </span>
+                                ) : typeof tx.soldPortionPct === 'number' && tx.soldPortionPct > 0 ? (
+                                  <span
+                                    className={`rounded border px-1.5 py-0.5 text-[9px] font-semibold ${
+                                      tx.isSignificantDump
+                                        ? 'border-red-500/50 bg-red-500/15 text-red-200'
+                                        : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                                    }`}
+                                  >
+                                    -{tx.soldPortionPct.toFixed(tx.soldPortionPct >= 10 ? 0 : 1)}% pos
+                                  </span>
+                                ) : null}
+                                <span className="font-semibold text-red-300">
+                                  {typeof tx.supplySharePct === 'number'
+                                    ? `-${formatSupplyPct(tx.supplySharePct)} supply`
+                                    : tx.tokenAmount && tx.tokenAmount > 0
+                                    ? `-${formatExactTokenAmount(tx.tokenAmount)} ${displaySym}`
+                                    : '--'}
+                                </span>
+                              </div>
+                              {tx.tokenAmount && tx.tokenAmount > 0 && (
+                                <div className="text-[10px] text-slate-300">
+                                  -{formatExactTokenAmount(tx.tokenAmount)} {displaySym}
+                                </div>
+                              )}
+                              {hasRemBal ? (
+                                <div className={`text-[10px] ${isFullExit ? 'text-red-300 font-semibold' : 'text-amber-200/95'}`}>
+                                  Sisa:{' '}
+                                  <span className="font-semibold">
+                                    {typeof tx.remainingSupplyPct === 'number'
+                                      ? `${formatSupplyPct(tx.remainingSupplyPct)} supply`
+                                      : isFullExit
+                                      ? '0% supply'
+                                      : typeof tx.soldPortionPct === 'number'
+                                      ? `${Math.max(0, 100 - tx.soldPortionPct).toFixed(1)}% pos`
+                                      : 'Held'}
+                                  </span>{' '}
+                                  ·{' '}
+                                  <span className="text-slate-100">
+                                    {formatExactTokenAmount(remBal)} {displaySym}
+                                  </span>
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-slate-500">Sisa: --</div>
+                              )}
                             </div>
-                          )}
-                        </div>
-                      ) : (
-                        <div className="space-y-0.5 text-slate-400">
-                          <div>
-                            {typeof tx.supplySharePct === 'number'
-                              ? `${formatSupplyPct(tx.supplySharePct)} supply`
-                              : '--'}
-                          </div>
-                          {tx.tokenAmount && tx.tokenAmount > 0 && (
-                            <div className="text-[10px] text-slate-500">
-                              {formatExactTokenAmount(tx.tokenAmount)} {tx.coinSymbol || ''}
+                          );
+                        }
+                        return (
+                          <div className="space-y-0.5 text-slate-400">
+                            <div>
+                              {typeof tx.supplySharePct === 'number'
+                                ? `${formatSupplyPct(tx.supplySharePct)} supply`
+                                : '--'}
                             </div>
-                          )}
-                        </div>
-                      )}
+                            {tx.tokenAmount && tx.tokenAmount > 0 && (
+                              <div className="text-[10px] text-slate-500">
+                                {formatExactTokenAmount(tx.tokenAmount)} {displaySym}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
 
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
