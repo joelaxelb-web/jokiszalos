@@ -81,6 +81,7 @@ import { playVolumeAlertChime } from './utils/sound';
 import { beginGlobalRefresh } from './utils/refreshFeedback';
 import { GlobalRefreshBar } from './components/GlobalRefreshBar';
 import { LiveCoinTickerBar } from './components/LiveCoinTickerBar';
+import { HeaderGasFeeWidget } from './components/HeaderGasFeeWidget';
 import { QuenvoraHeroSection } from './components/QuenvoraHeroSection';
 import {
   BackgroundThemesModal,
@@ -100,60 +101,81 @@ import {
 import { installAutoLayoutGuard } from './utils/autoLayoutGuard';
 import type { ChartFibonacciOverlayLevels } from './components/LightweightTokenChart';
 
-const WalletAuthView = React.lazy(() =>
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>,
+  retries = 2,
+  delayMs = 450
+): React.LazyExoticComponent<T> {
+  return React.lazy(async () => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        return await factory();
+      } catch (err) {
+        lastError = err;
+        if (attempt < retries) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs * (attempt + 1)));
+        }
+      }
+    }
+    throw lastError;
+  });
+}
+
+const WalletAuthView = lazyWithRetry(() =>
   import('./components/WalletAuthView').then((mod) => ({ default: mod.WalletAuthView }))
 );
-const MarketScannerView = React.lazy(() =>
+const MarketScannerView = lazyWithRetry(() =>
   import('./components/MarketScannerView').then((mod) => ({ default: mod.MarketScannerView }))
 );
-const WalletPortfolioView = React.lazy(() =>
+const WalletPortfolioView = lazyWithRetry(() =>
   import('./components/WalletPortfolioView').then((mod) => ({ default: mod.WalletPortfolioView }))
 );
-const SentimentPanelView = React.lazy(() =>
+const SentimentPanelView = lazyWithRetry(() =>
   import('./components/SentimentPanelView').then((mod) => ({ default: mod.SentimentPanelView }))
 );
-const VolumeAlertsView = React.lazy(() =>
+const VolumeAlertsView = lazyWithRetry(() =>
   import('./components/VolumeAlertsView').then((mod) => ({ default: mod.VolumeAlertsView }))
 );
-const MomentumSniperView = React.lazy(() =>
+const MomentumSniperView = lazyWithRetry(() =>
   import('./components/MomentumSniperView').then((mod) => ({ default: mod.MomentumSniperView }))
 );
-const WhaleRadarView = React.lazy(() =>
+const WhaleRadarView = lazyWithRetry(() =>
   import('./components/WhaleRadarView').then((mod) => ({ default: mod.WhaleRadarView }))
 );
-const WhaleActivityHeatmapView = React.lazy(() =>
+const WhaleActivityHeatmapView = lazyWithRetry(() =>
   import('./components/WhaleActivityHeatmapView').then((mod) => ({
     default: mod.WhaleActivityHeatmapView,
   }))
 );
-const AntiRugShieldView = React.lazy(() =>
+const AntiRugShieldView = lazyWithRetry(() =>
   import('./components/AntiRugShieldView').then((mod) => ({ default: mod.AntiRugShieldView }))
 );
-const CopyTradingView = React.lazy(() =>
+const CopyTradingView = lazyWithRetry(() =>
   import('./components/CopyTradingView').then((mod) => ({ default: mod.CopyTradingView }))
 );
-const TopWhales24hChartPanel = React.lazy(() =>
+const TopWhales24hChartPanel = lazyWithRetry(() =>
   import('./components/TopWhales24hChartPanel').then((mod) => ({
     default: mod.TopWhales24hChartPanel,
   }))
 );
-const EarlyWhaleEntryDashboard = React.lazy(() =>
+const EarlyWhaleEntryDashboard = lazyWithRetry(() =>
   import('./components/EarlyWhaleEntryDashboard').then((mod) => ({
     default: mod.EarlyWhaleEntryDashboard,
   }))
 );
-const WhaleActivityLogCard = React.lazy(() =>
+const WhaleActivityLogCard = lazyWithRetry(() =>
   import('./components/WhaleActivityLogCard').then((mod) => ({
     default: mod.WhaleActivityLogCard,
   }))
 );
-const SwingTradeView = React.lazy(() =>
+const SwingTradeView = lazyWithRetry(() =>
   import('./components/SwingTradeView').then((mod) => ({ default: mod.SwingTradeView }))
 );
-const TokenChartModal = React.lazy(() =>
+const TokenChartModal = lazyWithRetry(() =>
   import('./components/TokenChartPanel').then((mod) => ({ default: mod.TokenChartModal }))
 );
-const MobileTradeLauncherModal = React.lazy(() =>
+const MobileTradeLauncherModal = lazyWithRetry(() =>
   import('./components/MobileTradeLauncherModal').then((mod) => ({
     default: mod.MobileTradeLauncherModal,
   }))
@@ -4171,7 +4193,9 @@ export default function App() {
     let cancelProviderInit: (() => void) | null = null;
     const cancelBootWarmup = scheduleIdleWork(
       () => {
-        void import('./components/WalletAuthView');
+        import('./components/WalletAuthView').catch(() => {
+          // Non-fatal background preload; lazyWithRetry handles actual navigation
+        });
         cancelProviderInit = initializeNonPhantomProvidersDeferred(
           () => {
             setNonPhantomBootReady(true);
@@ -4179,13 +4203,15 @@ export default function App() {
           { initialDelayMs: 120 }
         );
       },
-      { delayMs: 320, timeoutMs: 900 }
+      { delayMs: 1400, timeoutMs: 2500 }
     );
     const cancelChartWarmup = scheduleIdleWork(
       () => {
-        void import('./components/TokenChartPanel');
+        import('./components/TokenChartPanel').catch(() => {
+          // Non-fatal background preload; lazyWithRetry handles actual modal open
+        });
       },
-      { delayMs: 1200, timeoutMs: 2500 }
+      { delayMs: 2800, timeoutMs: 4000 }
     );
     return () => {
       cancelBootWarmup();
@@ -5013,8 +5039,11 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Official X Link + Primary Wallet Action (Top-Right Corner) */}
+          {/* Zone 3: Live Gas Fee Tracker + Official X Link + Primary Wallet Action (Top-Right Corner) */}
           <div className="shrink-0 flex items-center gap-2 sm:gap-2.5 max-w-full">
+            <div className="hidden sm:block">
+              <HeaderGasFeeWidget holidayTheme={holidayTheme} variant="desktop" />
+            </div>
             <a
               href={QUENVORA_X_URL}
               target="_blank"
@@ -5062,6 +5091,11 @@ export default function App() {
               </button>
             )}
           </div>
+        </div>
+
+        {/* Mobile Compact Gas Fee Strip */}
+        <div className="flex sm:hidden items-center justify-between gap-2 border-t border-white/[0.06] px-3 py-1.5">
+          <HeaderGasFeeWidget holidayTheme={holidayTheme} variant="mobile" />
         </div>
 
         {/* Tablet/Mobile Single-Line Horizontal Scroll Navigation */}

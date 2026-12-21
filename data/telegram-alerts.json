@@ -24,7 +24,27 @@
   "deliveryLogs": [],
   "recentServerAlerts": [
     {
+      "id": "srv-whale-4nudep46jxo3zfFX17dtVGDSrw2PGGHuVioxXLbypump-1797830172877",
+      "chainId": "solana",
+      "mint": "4nudep46jxo3zfFX17dtVGDSrw2PGGHuVioxXLbypump",
+      "pairAddress": "6QBZTrQjWFe5o57yVivdHbjizXoWRV4pw5nZ9iCSgBby",
+      "symbol": "Jesus",
+      "name": "So Did Jesus",
+      "dexId": "pumpswap",
+      "priceUsd": 0.0001316,
+      "priceChange5m": -0.18,
+      "volume5m": 32.38,
+      "avg5mBaseline": 283.59,
+      "spikeMultiplier": 1.5,
+      "buyRatio": 60.5,
+      "timestamp": "2026-12-21T05:16:12.877Z",
+      "read": false,
+      "alertKind": "whale_repeat_buy",
+      "note": "Tracked Whale (Active Whale · WR 74%, 3x buys) · Buy Pressure 61% · Target +25%..+50%"
+    },
+    {
       "id": "srv-whale-6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN-1797746622673",
+      "chainId": "solana",
       "mint": "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN",
       "pairAddress": "3C5YE97HADPDxZehYq9Cis8AXr9aNyrUsczKzE1nDbW9",
       "symbol": "TRUMP",
@@ -39,10 +59,11 @@
       "timestamp": "2026-12-20T06:03:42.673Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale MfDu...GVWa (Active Whale · WR 74%, 109x buys) · Buy Pressure 56% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 74%, 109x buys) · Buy Pressure 56% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-38M2z4UCfZEkUHFzD48vhKQhFhNyRGto8pZbLjNipump-1797746533903",
+      "chainId": "solana",
       "mint": "38M2z4UCfZEkUHFzD48vhKQhFhNyRGto8pZbLjNipump",
       "pairAddress": "FnHWfV49ywCtGCDTyf34AVN8BiXxcgXUKqLctkrkP1gQ",
       "symbol": "JIMMY",
@@ -57,10 +78,11 @@
       "timestamp": "2026-12-20T06:02:13.903Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale DtVW...KeWx (Active Whale · WR 79%, 4x buys) · Buy Pressure 56% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 79%, 4x buys) · Buy Pressure 56% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr-1797735788826",
+      "chainId": "solana",
       "mint": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
       "pairAddress": "FRhB8L7Y9Qq41qZXYLtC2nw8An1RJfLLxRF2x9RwLLMo",
       "symbol": "POPCAT",
@@ -75,10 +97,11 @@
       "timestamp": "2026-12-20T03:03:08.827Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale 5Hmf...w822 (Active Whale · WR 76%, 4x buys) · Buy Pressure 99% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 76%, 4x buys) · Buy Pressure 99% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr-1797735261401",
+      "chainId": "solana",
       "mint": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
       "pairAddress": "FRhB8L7Y9Qq41qZXYLtC2nw8An1RJfLLxRF2x9RwLLMo",
       "symbol": "POPCAT",
@@ -93,10 +116,11 @@
       "timestamp": "2026-12-20T02:54:21.401Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale 5Hmf...w822 (Active Whale · WR 73%, 6x buys) · Buy Pressure 99% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 73%, 6x buys) · Buy Pressure 99% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R-1797587121253",
+      "chainId": "solana",
       "mint": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
       "pairAddress": "2AXXcN6oN9bBT5owwmTH53C7QHUXvhLeu718Kqt8rvY2",
       "symbol": "RAY",
@@ -111,10 +135,11 @@
       "timestamp": "2026-12-18T09:45:21.253Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale FkaL...3MZp (Active Whale · WR 79%, 42x buys) · Buy Pressure 65% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 79%, 42x buys) · Buy Pressure 65% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-DtcicPCKTKeAh7TDEzTym3hXeoHAoMiBdYJhMYxZpump-1797587101507",
+      "chainId": "solana",
       "mint": "DtcicPCKTKeAh7TDEzTym3hXeoHAoMiBdYJhMYxZpump",
       "pairAddress": "B4Cp45PGifVM5FAXfh6AeV8QZ3eUNQnqGBw7KuC7MHnB",
       "symbol": "CBUCKS",
@@ -129,10 +154,11 @@
       "timestamp": "2026-12-18T09:45:01.507Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale F7p3...gmNe (Active Whale · WR 79%, 4x buys) · Buy Pressure 54% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 79%, 4x buys) · Buy Pressure 54% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R-1797586811171",
+      "chainId": "solana",
       "mint": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
       "pairAddress": "2AXXcN6oN9bBT5owwmTH53C7QHUXvhLeu718Kqt8rvY2",
       "symbol": "RAY",
@@ -147,10 +173,11 @@
       "timestamp": "2026-12-18T09:40:11.171Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale FkaL...3MZp (Active Whale · WR 79%, 41x buys) · Buy Pressure 64% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 79%, 41x buys) · Buy Pressure 64% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN-1797586797436",
+      "chainId": "solana",
       "mint": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
       "pairAddress": "C1MgLojNLWBKADvu9BHdtgzz1oZX4dZ5zGdGcgvvW8Wz",
       "symbol": "JUP",
@@ -165,10 +192,11 @@
       "timestamp": "2026-12-18T09:39:57.436Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale CsVd...DaED (Active Whale · WR 74%, 3x buys) · Buy Pressure 88% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 74%, 3x buys) · Buy Pressure 88% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-DtcicPCKTKeAh7TDEzTym3hXeoHAoMiBdYJhMYxZpump-1797586797436",
+      "chainId": "solana",
       "mint": "DtcicPCKTKeAh7TDEzTym3hXeoHAoMiBdYJhMYxZpump",
       "pairAddress": "B4Cp45PGifVM5FAXfh6AeV8QZ3eUNQnqGBw7KuC7MHnB",
       "symbol": "CBUCKS",
@@ -183,10 +211,11 @@
       "timestamp": "2026-12-18T09:39:57.436Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale F7p3...gmNe (Active Whale · WR 79%, 4x buys) · Buy Pressure 52% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 79%, 4x buys) · Buy Pressure 52% · Target +25%..+50%"
     },
     {
       "id": "srv-vol-So11111111111111111111111111111111111111112-1797586792382",
+      "chainId": "solana",
       "mint": "So11111111111111111111111111111111111111112",
       "pairAddress": "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE",
       "symbol": "SOL",
@@ -205,6 +234,7 @@
     },
     {
       "id": "srv-vol-So11111111111111111111111111111111111111112-1797586556060",
+      "chainId": "solana",
       "mint": "So11111111111111111111111111111111111111112",
       "pairAddress": "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE",
       "symbol": "SOL",
@@ -223,6 +253,7 @@
     },
     {
       "id": "srv-whale-DtcicPCKTKeAh7TDEzTym3hXeoHAoMiBdYJhMYxZpump-1797586503000",
+      "chainId": "solana",
       "mint": "DtcicPCKTKeAh7TDEzTym3hXeoHAoMiBdYJhMYxZpump",
       "pairAddress": "B4Cp45PGifVM5FAXfh6AeV8QZ3eUNQnqGBw7KuC7MHnB",
       "symbol": "CBUCKS",
@@ -237,10 +268,11 @@
       "timestamp": "2026-12-18T09:35:03.000Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale F7p3...gmNe (Active Whale · WR 79%, 4x buys) · Buy Pressure 52% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 79%, 4x buys) · Buy Pressure 52% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN-1797586368389",
+      "chainId": "solana",
       "mint": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
       "pairAddress": "C1MgLojNLWBKADvu9BHdtgzz1oZX4dZ5zGdGcgvvW8Wz",
       "symbol": "JUP",
@@ -255,10 +287,11 @@
       "timestamp": "2026-12-18T09:32:48.389Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale 9fMv...3mrx (Active Whale · WR 75%, 5x buys) · Buy Pressure 48% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 75%, 5x buys) · Buy Pressure 48% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R-1797586368389",
+      "chainId": "solana",
       "mint": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
       "pairAddress": "2AXXcN6oN9bBT5owwmTH53C7QHUXvhLeu718Kqt8rvY2",
       "symbol": "RAY",
@@ -273,10 +306,11 @@
       "timestamp": "2026-12-18T09:32:48.389Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale FkaL...3MZp (Active Whale · WR 79%, 23x buys) · Buy Pressure 61% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 79%, 23x buys) · Buy Pressure 61% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R-1797586170752",
+      "chainId": "solana",
       "mint": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
       "pairAddress": "2AXXcN6oN9bBT5owwmTH53C7QHUXvhLeu718Kqt8rvY2",
       "symbol": "RAY",
@@ -291,10 +325,11 @@
       "timestamp": "2026-12-18T09:29:30.752Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale FkaL...3MZp (Active Whale · WR 79%, 23x buys) · Buy Pressure 66% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 79%, 23x buys) · Buy Pressure 66% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263-1797586122024",
+      "chainId": "solana",
       "mint": "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
       "pairAddress": "5zpyutJu9ee6jFymDGoK7F6S5Kczqtc9FomP3ueKuyA9",
       "symbol": "Bonk",
@@ -309,10 +344,11 @@
       "timestamp": "2026-12-18T09:28:42.024Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale EHce...urJP (Active Whale · WR 74%, 6x buys) · Buy Pressure 86% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 74%, 6x buys) · Buy Pressure 86% · Target +25%..+50%"
     },
     {
       "id": "srv-early-5CBCBepXM8na9C1E6UMHfbjm1djhTAUBNqkcgP5KT9J-1797586094575",
+      "chainId": "solana",
       "mint": "5CBCBepXM8na9C1E6UMHfbjm1djhTAUBNqkcgP5KT9J",
       "pairAddress": "vh3SsvWj9n3V4nvEUU1fHwMQCL7nqcRSkwjsLByosAN",
       "symbol": "Bob",
@@ -331,6 +367,7 @@
     },
     {
       "id": "srv-whale-JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN-1797585984211",
+      "chainId": "solana",
       "mint": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
       "pairAddress": "C1MgLojNLWBKADvu9BHdtgzz1oZX4dZ5zGdGcgvvW8Wz",
       "symbol": "JUP",
@@ -345,10 +382,11 @@
       "timestamp": "2026-12-18T09:26:24.211Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale 3v3Q...DDFA (Active Whale · WR 70%, 4x buys) · Buy Pressure 47% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 70%, 4x buys) · Buy Pressure 47% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R-1797585984210",
+      "chainId": "solana",
       "mint": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
       "pairAddress": "2AXXcN6oN9bBT5owwmTH53C7QHUXvhLeu718Kqt8rvY2",
       "symbol": "RAY",
@@ -363,10 +401,11 @@
       "timestamp": "2026-12-18T09:26:24.210Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale FkaL...3MZp (Active Whale · WR 77%, 12x buys) · Buy Pressure 62% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 77%, 12x buys) · Buy Pressure 62% · Target +25%..+50%"
     },
     {
       "id": "srv-whale-4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R-1797585683730",
+      "chainId": "solana",
       "mint": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
       "pairAddress": "2AXXcN6oN9bBT5owwmTH53C7QHUXvhLeu718Kqt8rvY2",
       "symbol": "RAY",
@@ -381,10 +420,11 @@
       "timestamp": "2026-12-18T09:21:23.730Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale FkaL...3MZp (Active Whale · WR 77%, 10x buys) · Buy Pressure 60% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 77%, 10x buys) · Buy Pressure 60% · Target +25%..+50%"
     },
     {
       "id": "srv-early-5ncjxroYnJJ9DaXQA3gCNRCVDx6XgdioHb1BCXxrcMYt-1797581978173",
+      "chainId": "solana",
       "mint": "5ncjxroYnJJ9DaXQA3gCNRCVDx6XgdioHb1BCXxrcMYt",
       "pairAddress": "CbKy3PzQogvsYe5TyBPd2edUYVJrtXf1KXmQE2WGzK9n",
       "symbol": "NOAH",
@@ -403,6 +443,7 @@
     },
     {
       "id": "srv-whale-MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5-1797581927511",
+      "chainId": "solana",
       "mint": "MEW1gQWJ3nEXg2qgERiKu7FAFj79PHvQVREQUzScPP5",
       "pairAddress": "879F697iuDJGMevRkRcnW21fcXiAeLJK1ffsw2ATebce",
       "symbol": "MEW",
@@ -417,10 +458,11 @@
       "timestamp": "2026-12-18T08:18:47.511Z",
       "read": false,
       "alertKind": "whale_repeat_buy",
-      "note": "Whale MfDu...GVWa (Active Whale · WR 75%, 6x buys) · Buy Pressure 88% · Target +25%..+50%"
+      "note": "Tracked Whale (Active Whale · WR 75%, 6x buys) · Buy Pressure 88% · Target +25%..+50%"
     },
     {
       "id": "srv-early-5ncjxroYnJJ9DaXQA3gCNRCVDx6XgdioHb1BCXxrcMYt-1797569336854",
+      "chainId": "solana",
       "mint": "5ncjxroYnJJ9DaXQA3gCNRCVDx6XgdioHb1BCXxrcMYt",
       "pairAddress": "CbKy3PzQogvsYe5TyBPd2edUYVJrtXf1KXmQE2WGzK9n",
       "symbol": "NOAH",
@@ -439,6 +481,7 @@
     },
     {
       "id": "srv-early-0x3636b425cf1ae63b3460dEd96566E5C65d2D7777-1797568620862",
+      "chainId": "bsc",
       "mint": "0x3636b425cf1ae63b3460dEd96566E5C65d2D7777",
       "pairAddress": "0xdc0Cd161103cC13076DA39e73317170E284a5f34",
       "symbol": "psyopcat",
@@ -454,25 +497,7 @@
       "read": false,
       "alertKind": "whale_early_safe",
       "note": "Pool 4h ago · Anti-Dump 84/100 · Whale WR 77% · Accumulated +$1,812 (26x buys) · E=+14.75% (TP +25%..+50%)"
-    },
-    {
-      "id": "srv-early-44oR3fN9iKuuYVoDoTSsPm9wWDFGZ1BfmsnT7bAhpump-1797568509691",
-      "mint": "44oR3fN9iKuuYVoDoTSsPm9wWDFGZ1BfmsnT7bAhpump",
-      "pairAddress": "BHdg5uGFq8TknjxffQ2DQG2ZZH1Gz68txb7brVyZSwGe",
-      "symbol": "BITCAT",
-      "name": "Bitcoin Cat",
-      "dexId": "pumpswap",
-      "priceUsd": 0.0001824,
-      "priceChange5m": 0,
-      "volume5m": 560.35,
-      "avg5mBaseline": 686.4725,
-      "spikeMultiplier": 1.5,
-      "buyRatio": 60.6,
-      "timestamp": "2026-12-18T04:35:09.691Z",
-      "read": false,
-      "alertKind": "whale_early_safe",
-      "note": "Pool 11h ago · Anti-Dump 94/100 · Whale WR 79% · Accumulated +$1,739 (34x buys) · E=+23.24% (TP +25%..+50%)"
     }
   ],
-  "lastTickAt": "2026-12-20T06:03:36.631Z"
+  "lastTickAt": "2026-12-21T05:16:05.862Z"
 }

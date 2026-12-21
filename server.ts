@@ -28058,6 +28058,35 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     );
   }
 
+  function cleanRssLinkUrl(raw: string): string {
+    if (!raw || typeof raw !== 'string') return '';
+    const cleaned = decodeXmlEntities(
+      raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+    ).trim();
+    if (!cleaned) return '';
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+      return parsed.toString();
+    } catch {
+      return '';
+    }
+  }
+
+  function makeUniqueNewsWireId(platform: string, url: string, title: string): string {
+    const slug =
+      platform
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || 'news';
+    const hash = crypto
+      .createHash('sha1')
+      .update(`${platform}|${url}|${title}`)
+      .digest('hex')
+      .slice(0, 14);
+    return `nw-${slug}-${hash}`;
+  }
+
   function loadNewsArchiveFromDisk(): void {
     try {
       if (!fs.existsSync(NEWS_ARCHIVE_FILE_PATH)) return;
@@ -28065,20 +28094,43 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       const parsed = JSON.parse(raw) as { items?: InternalXWireItem[]; updatedAt?: string };
       if (!Array.isArray(parsed.items)) return;
       const cutoff = Date.now() - NEWS_ARCHIVE_MAX_AGE_MS;
+      const seenIds = new Set<string>();
+      let repairedOnLoad = false;
       for (const it of parsed.items) {
-        if (!it || typeof it.title !== 'string' || typeof it.url !== 'string') continue;
+        if (!it || typeof it.title !== 'string' || typeof it.url !== 'string') {
+          repairedOnLoad = true;
+          continue;
+        }
+        const cleanedUrl = cleanRssLinkUrl(it.url);
+        if (!cleanedUrl) {
+          repairedOnLoad = true;
+          continue;
+        }
         const ts = Date.parse(it.publishedAt);
         if (Number.isFinite(ts) && ts < cutoff) continue;
-        const key = makeNewsArchiveKey(it);
+        let nextItem: InternalXWireItem = cleanedUrl !== it.url ? { ...it, url: cleanedUrl } : it;
+        if (cleanedUrl !== it.url) repairedOnLoad = true;
+        if (!nextItem.id || seenIds.has(nextItem.id)) {
+          nextItem = {
+            ...nextItem,
+            id: makeUniqueNewsWireId(nextItem.platform, cleanedUrl, nextItem.title),
+          };
+          repairedOnLoad = true;
+        }
+        seenIds.add(nextItem.id);
+        const key = makeNewsArchiveKey(nextItem);
         if (!key) continue;
         const prev = xNewsArchiveMap.get(key);
-        if (!prev || scoreNewsWireItem(it) > scoreNewsWireItem(prev)) {
-          xNewsArchiveMap.set(key, it);
+        if (!prev || scoreNewsWireItem(nextItem) > scoreNewsWireItem(prev)) {
+          xNewsArchiveMap.set(key, nextItem);
         }
       }
       if (parsed.updatedAt) {
         const parsedTs = Date.parse(parsed.updatedAt);
         if (Number.isFinite(parsedTs)) lastNewsRssRefreshedAt = parsedTs;
+      }
+      if (repairedOnLoad) {
+        scheduleSaveNewsArchiveToDisk();
       }
     } catch {
       // Ignore corrupt/missing archive file and rebuild from live feeds
@@ -28487,7 +28539,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         const rawDesc = block.match(/<description>([\s\S]*?)<\/description>/)?.[1] ?? '';
 
         const title = cleanXPostAndMediaText(rawTitle);
-        const link = rawLink.trim();
+        const link = cleanRssLinkUrl(rawLink);
         if (!title || !link) continue;
 
         const parsedDate = rawDate ? new Date(rawDate) : new Date();
@@ -28526,7 +28578,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         );
 
         out.push({
-          id: `nw-${cfg.platform}-${handleSlug || 'feed'}-${i}-${Buffer.from(title).toString('base64').slice(0, 10)}`,
+          id: makeUniqueNewsWireId(cfg.platform, link, rich.cleanTitle || title),
           coinSymbol: primaryCoin,
           matchedCoins,
           platform: cfg.platform,
@@ -31728,6 +31780,270 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
       fastDeltaInFlight = false;
     }
   }
+
+  // Real-time Solana & EVM Gas / Priority Fee Tracker (public RPCs, 15s cache, 60s 429 cooldown)
+  type GasFeeCachePayload = {
+    updatedAt: string;
+    cached?: boolean;
+    solana: {
+      status: 'ok' | 'unavailable';
+      baseFeeLamports: number;
+      medianPriorityMicroLamports: number | null;
+      fastPriorityMicroLamports: number | null;
+      estTxFeeSol: number | null;
+      congestion: 'low' | 'normal' | 'high' | 'unavailable';
+      latencyMs: number | null;
+      source: string;
+    };
+    evm: Array<{
+      chainId: 'ethereum' | 'base' | 'arbitrum' | 'bsc' | 'polygon';
+      label: string;
+      shortLabel: string;
+      nativeSymbol: string;
+      status: 'ok' | 'unavailable';
+      gasPriceGwei: number | null;
+      congestion: 'low' | 'normal' | 'high' | 'unavailable';
+      latencyMs: number | null;
+      source: string;
+    }>;
+  };
+  const EVM_GAS_RPC_CONFIGS: Array<{
+    chainId: 'ethereum' | 'base' | 'arbitrum' | 'bsc' | 'polygon';
+    label: string;
+    shortLabel: string;
+    nativeSymbol: string;
+    urls: string[];
+    lowMaxGwei: number;
+    normalMaxGwei: number;
+  }> = [
+    {
+      chainId: 'ethereum',
+      label: 'Ethereum',
+      shortLabel: 'ETH',
+      nativeSymbol: 'ETH',
+      urls: ['https://ethereum-rpc.publicnode.com', 'https://cloudflare-eth.com'],
+      lowMaxGwei: 12,
+      normalMaxGwei: 35,
+    },
+    {
+      chainId: 'base',
+      label: 'Base',
+      shortLabel: 'BASE',
+      nativeSymbol: 'ETH',
+      urls: ['https://base-rpc.publicnode.com', 'https://mainnet.base.org'],
+      lowMaxGwei: 0.05,
+      normalMaxGwei: 0.25,
+    },
+    {
+      chainId: 'arbitrum',
+      label: 'Arbitrum',
+      shortLabel: 'ARB',
+      nativeSymbol: 'ETH',
+      urls: ['https://arbitrum-one-rpc.publicnode.com', 'https://arb1.arbitrum.io/rpc'],
+      lowMaxGwei: 0.05,
+      normalMaxGwei: 0.3,
+    },
+    {
+      chainId: 'bsc',
+      label: 'BNB Chain',
+      shortLabel: 'BSC',
+      nativeSymbol: 'BNB',
+      urls: ['https://bsc-rpc.publicnode.com', 'https://bsc-dataseed.binance.org'],
+      lowMaxGwei: 1.5,
+      normalMaxGwei: 5,
+    },
+    {
+      chainId: 'polygon',
+      label: 'Polygon',
+      shortLabel: 'POL',
+      nativeSymbol: 'POL',
+      urls: ['https://polygon-bor-rpc.publicnode.com', 'https://polygon-rpc.com'],
+      lowMaxGwei: 45,
+      normalMaxGwei: 120,
+    },
+  ];
+  const gasRpcCooldownUntil = new Map<string, number>();
+  let gasFeesCache: { ts: number; data: GasFeeCachePayload } | null = null;
+  let gasFeesInFlight: Promise<GasFeeCachePayload> | null = null;
+
+  async function fetchSolanaGasMetrics(): Promise<GasFeeCachePayload['solana']> {
+    const baseFeeLamports = 5_000;
+    const now = Date.now();
+    const candidates = [
+      ...SOLANA_RPC_ENDPOINTS.filter((u) => (gasRpcCooldownUntil.get(u) ?? 0) <= now),
+      ...SOLANA_RPC_ENDPOINTS.filter((u) => (gasRpcCooldownUntil.get(u) ?? 0) > now),
+    ];
+    for (const endpoint of candidates) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 3_800);
+      const started = Date.now();
+      try {
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'getRecentPrioritizationFees',
+            params: [[]],
+          }),
+          signal: ctrl.signal,
+        });
+        if (resp.status === 429 || resp.status === 403) {
+          gasRpcCooldownUntil.set(endpoint, Date.now() + 60_000);
+          continue;
+        }
+        if (!resp.ok) continue;
+        const json = (await resp.json()) as {
+          result?: Array<{ prioritizationFee?: number }>;
+        };
+        const fees = (Array.isArray(json.result) ? json.result : [])
+          .map((item) => Number(item?.prioritizationFee))
+          .filter((v) => Number.isFinite(v) && v >= 0)
+          .sort((a, b) => a - b);
+        if (fees.length === 0) continue;
+        const median = fees[Math.floor(fees.length * 0.5)] ?? 0;
+        const fast = fees[Math.min(fees.length - 1, Math.floor(fees.length * 0.75))] ?? median;
+        const estTxFeeSol = (baseFeeLamports + (median * 200_000) / 1_000_000) / 1_000_000_000;
+        const congestion: 'low' | 'normal' | 'high' =
+          median <= 5_000 ? 'low' : median <= 50_000 ? 'normal' : 'high';
+        return {
+          status: 'ok',
+          baseFeeLamports,
+          medianPriorityMicroLamports: Math.round(median),
+          fastPriorityMicroLamports: Math.round(fast),
+          estTxFeeSol: Number(estTxFeeSol.toFixed(7)),
+          congestion,
+          latencyMs: Date.now() - started,
+          source: new URL(endpoint).hostname,
+        };
+      } catch {
+        continue;
+      } finally {
+        clearTimeout(t);
+      }
+    }
+    return {
+      status: 'unavailable',
+      baseFeeLamports,
+      medianPriorityMicroLamports: null,
+      fastPriorityMicroLamports: null,
+      estTxFeeSol: null,
+      congestion: 'unavailable',
+      latencyMs: null,
+      source: 'unavailable',
+    };
+  }
+
+  async function fetchEvmChainGas(
+    cfg: (typeof EVM_GAS_RPC_CONFIGS)[number]
+  ): Promise<GasFeeCachePayload['evm'][number]> {
+    const now = Date.now();
+    const candidates = [
+      ...cfg.urls.filter((u) => (gasRpcCooldownUntil.get(u) ?? 0) <= now),
+      ...cfg.urls.filter((u) => (gasRpcCooldownUntil.get(u) ?? 0) > now),
+    ];
+    for (const url of candidates) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 3_800);
+      const started = Date.now();
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'eth_gasPrice',
+            params: [],
+          }),
+          signal: ctrl.signal,
+        });
+        if (resp.status === 429 || resp.status === 403) {
+          gasRpcCooldownUntil.set(url, Date.now() + 60_000);
+          continue;
+        }
+        if (!resp.ok) continue;
+        const json = (await resp.json()) as { result?: string };
+        if (typeof json.result !== 'string' || !/^0x[0-9a-f]+$/i.test(json.result)) continue;
+        const wei = BigInt(json.result);
+        const gwei = Number(wei) / 1e9;
+        if (!Number.isFinite(gwei) || gwei < 0) continue;
+        const roundedGwei =
+          gwei < 0.1 ? Number(gwei.toFixed(4)) : gwei < 2 ? Number(gwei.toFixed(3)) : Number(gwei.toFixed(2));
+        const congestion: 'low' | 'normal' | 'high' =
+          roundedGwei <= cfg.lowMaxGwei
+            ? 'low'
+            : roundedGwei <= cfg.normalMaxGwei
+            ? 'normal'
+            : 'high';
+        return {
+          chainId: cfg.chainId,
+          label: cfg.label,
+          shortLabel: cfg.shortLabel,
+          nativeSymbol: cfg.nativeSymbol,
+          status: 'ok',
+          gasPriceGwei: roundedGwei,
+          congestion,
+          latencyMs: Date.now() - started,
+          source: new URL(url).hostname,
+        };
+      } catch {
+        continue;
+      } finally {
+        clearTimeout(t);
+      }
+    }
+    return {
+      chainId: cfg.chainId,
+      label: cfg.label,
+      shortLabel: cfg.shortLabel,
+      nativeSymbol: cfg.nativeSymbol,
+      status: 'unavailable',
+      gasPriceGwei: null,
+      congestion: 'unavailable',
+      latencyMs: null,
+      source: 'unavailable',
+    };
+  }
+
+  async function fetchAllNetworkGasFees(forceRefresh = false): Promise<GasFeeCachePayload> {
+    if (!forceRefresh && gasFeesCache && Date.now() - gasFeesCache.ts < 15_000) {
+      return { ...gasFeesCache.data, cached: true };
+    }
+    if (gasFeesInFlight) return gasFeesInFlight;
+    gasFeesInFlight = (async () => {
+      try {
+        const [solana, ...evm] = await Promise.all([
+          fetchSolanaGasMetrics(),
+          ...EVM_GAS_RPC_CONFIGS.map((cfg) => fetchEvmChainGas(cfg)),
+        ]);
+        const payload: GasFeeCachePayload = {
+          updatedAt: new Date().toISOString(),
+          cached: false,
+          solana,
+          evm,
+        };
+        gasFeesCache = { ts: Date.now(), data: payload };
+        return payload;
+      } finally {
+        gasFeesInFlight = null;
+      }
+    })();
+    return gasFeesInFlight;
+  }
+
+  app.get('/api/network/gas-fees', async (req, res) => {
+    try {
+      const force = req.query.refresh === '1' || req.query.refresh === 'true';
+      const data = await fetchAllNetworkGasFees(force);
+      res.setHeader('Cache-Control', 'private, max-age=10, stale-while-revalidate=20');
+      return res.json(data);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to fetch network gas fees.';
+      return res.status(502).json({ error: msg });
+    }
+  });
 
   // Gentle background X news & developer updates accumulator
   setTimeout(() => {
