@@ -31894,6 +31894,10 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
   });
 }
 
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection in Quenvora server:', reason);
+});
+
 startServer().catch((err) => {
   console.error('Failed to start Quenvora server:', err);
   process.exit(1);

@@ -10977,7 +10977,16 @@ export function installApiFallbackTransport(): void {
       }
       return res;
     } catch (err) {
-      if (!apiBase) {
+      const isAbortError =
+        Boolean(init?.signal?.aborted) ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (typeof err === 'object' &&
+          err !== null &&
+          (err as { name?: string }).name === 'AbortError');
+      if (isAbortError) {
+        throw err;
+      }
+      if (!apiBase && isHostLikelyStatic()) {
         staticBackendUnavailable = true;
         return dispatchStaticApiFallback(parsedUrl, init);
       }

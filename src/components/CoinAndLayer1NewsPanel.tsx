@@ -28,6 +28,7 @@ import type {
   XCryptoSourceAccountMeta,
 } from '../types/solana';
 import { formatCompactUsd, formatPrice, formatSignedPct } from '../utils/solanaWallet';
+import { shouldUseRealtimeSseStream } from '../utils/staticApiFallback';
 
 const FIVE_MIN_MS = 5 * 60_000;
 const RATE_LIMIT_BACKOFF_MS = 30_000;
@@ -380,7 +381,7 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
 
   // Real-time Server-Sent Events (SSE) subscription for incoming X posts & developer updates
   useEffect(() => {
-    if (typeof EventSource === 'undefined') return;
+    if (typeof EventSource === 'undefined' || !shouldUseRealtimeSseStream()) return;
     const params = new URLSearchParams({ scope: 'all', symbol: cleanSymbol });
     const es = new EventSource(`/api/news/stream?${params.toString()}`);
 
