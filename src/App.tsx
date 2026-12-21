@@ -81,7 +81,6 @@ import { playVolumeAlertChime } from './utils/sound';
 import { beginGlobalRefresh } from './utils/refreshFeedback';
 import { GlobalRefreshBar } from './components/GlobalRefreshBar';
 import { LiveCoinTickerBar } from './components/LiveCoinTickerBar';
-import { HeaderGasFeeWidget } from './components/HeaderGasFeeWidget';
 import { QuenvoraHeroSection } from './components/QuenvoraHeroSection';
 import {
   BackgroundThemesModal,
@@ -5039,11 +5038,8 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Live Gas Fee Tracker + Official X Link + Primary Wallet Action (Top-Right Corner) */}
+          {/* Zone 3: Official X Link + Primary Wallet Action (Top-Right Corner) */}
           <div className="shrink-0 flex items-center gap-2 sm:gap-2.5 max-w-full">
-            <div className="hidden sm:block">
-              <HeaderGasFeeWidget holidayTheme={holidayTheme} variant="desktop" />
-            </div>
             <a
               href={QUENVORA_X_URL}
               target="_blank"
@@ -5091,11 +5087,6 @@ export default function App() {
               </button>
             )}
           </div>
-        </div>
-
-        {/* Mobile Compact Gas Fee Strip */}
-        <div className="flex sm:hidden items-center justify-between gap-2 border-t border-white/[0.06] px-3 py-1.5">
-          <HeaderGasFeeWidget holidayTheme={holidayTheme} variant="mobile" />
         </div>
 
         {/* Tablet/Mobile Single-Line Horizontal Scroll Navigation */}

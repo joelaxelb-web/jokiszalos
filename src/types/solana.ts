@@ -2341,35 +2341,3 @@ export interface WhaleDeepPositionsResponse {
   };
   fetchedAt: string;
 }
-
-export type GasCongestionLevel = 'low' | 'normal' | 'high' | 'unavailable';
-
-export interface SolanaGasFeeMetrics {
-  status: 'ok' | 'unavailable';
-  baseFeeLamports: number;
-  medianPriorityMicroLamports: number | null;
-  fastPriorityMicroLamports: number | null;
-  estTxFeeSol: number | null;
-  congestion: GasCongestionLevel;
-  latencyMs: number | null;
-  source: string;
-}
-
-export interface EvmChainGasFeeItem {
-  chainId: 'ethereum' | 'base' | 'arbitrum' | 'bsc' | 'polygon';
-  label: string;
-  shortLabel: string;
-  nativeSymbol: string;
-  status: 'ok' | 'unavailable';
-  gasPriceGwei: number | null;
-  congestion: GasCongestionLevel;
-  latencyMs: number | null;
-  source: string;
-}
-
-export interface NetworkGasFeesResponse {
-  updatedAt: string;
-  cached?: boolean;
-  solana: SolanaGasFeeMetrics;
-  evm: EvmChainGasFeeItem[];
-}
