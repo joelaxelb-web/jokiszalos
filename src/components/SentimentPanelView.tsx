@@ -1054,18 +1054,18 @@ export const SentimentPanelView: React.FC<SentimentPanelViewProps> = ({
         <section className="rounded-xl border border-slate-800 bg-[#0F1623] p-5 space-y-4">
           <div className="flex flex-col gap-3 border-b border-slate-800 pb-3.5 lg:flex-row lg:items-start lg:justify-between">
             <div className="w-full min-w-0 lg:flex-1">
-              <div className="flex items-center gap-2">
-                <Activity className="h-4 w-4 text-emerald-400 shrink-0" />
-                <h3 className="font-display text-sm font-semibold text-slate-100">
+              <div className="flex items-start gap-2">
+                <Activity className="mt-0.5 h-4 w-4 text-emerald-400 shrink-0" />
+                <h3 className="font-display text-sm font-semibold leading-snug text-slate-100 text-balance">
                   {active.symbol} Sentiment Score Trend ({getPumpFunChainMeta(active.chainId, active.mint).shortLabel})
                 </h3>
               </div>
-              <p className="mt-0.5 text-xs text-slate-400">
+              <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
                 Fluctuation of on-chain sentiment index (RSI, EMA-9/21 &amp; volume pressure) alongside Gemini AI snapshot markers over time
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
               <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#090D16] p-1">
                 {(
                   [

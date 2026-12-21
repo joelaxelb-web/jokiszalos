@@ -862,18 +862,18 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
       {/* Header (2-tier flexible layout so laptop & narrow viewports never squish the title block) */}
       <div className="flex flex-col gap-3.5 border-b border-slate-800 px-4 sm:px-5 py-4">
         {/* Tier 1: Title, Live Status & Primary Scan Controls */}
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-medium text-emerald-400">
-              <ShieldCheck className="h-4 w-4 shrink-0" />
-              <span>Anti-Rugpull Protection · Liquidity &lt; $50K USD</span>
-              <span className="text-slate-600" aria-hidden="true">·</span>
-              <span className="text-slate-400 font-mono tabular-nums">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium text-emerald-400">
+              <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                <ShieldCheck className="h-4 w-4 shrink-0" />
+                <span>Anti-Rugpull Protection · Liq &lt; $50K</span>
+              </span>
+              <span className="text-slate-400 font-mono tabular-nums whitespace-nowrap">
                 {followedWhales.filter((w) => w.active).length} active followed whales
               </span>
-              <span className="text-slate-600" aria-hidden="true">·</span>
               <span
-                className={`font-mono tabular-nums ${
+                className={`font-mono tabular-nums whitespace-nowrap ${
                   pushNotifyEnabled ? 'text-cyan-300' : 'text-slate-500'
                 }`}
               >
@@ -889,12 +889,12 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
               <strong className="text-emerald-300">Whale Trust Score</strong> (combining{' '}
               <strong className="text-emerald-300">Win-Rate ≥ 70%</strong> &amp;{' '}
               <strong className="text-cyan-300">Profit Factor ≥ 1.5x</strong> from{' '}
-              <span className="font-mono text-cyan-300">E = (Pw × W) − (Pl × L) − C</span>) · Target profit{' '}
-              <strong className="text-emerald-300">+25% min / +50% max</strong>.
+              <span className="font-mono text-cyan-300 whitespace-nowrap">E = (Pw × W) − (Pl × L) − C</span>) · Target profit{' '}
+              <strong className="text-emerald-300 whitespace-nowrap">+25% min / +50% max</strong>.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
+          <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
             <AutoRefreshChip
               autoRefreshEnabled={autoRefreshEnabled}
               isAutoRefreshPaused={isAutoRefreshPaused}

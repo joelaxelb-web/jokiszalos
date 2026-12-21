@@ -402,16 +402,16 @@ export const AntiRugShieldView: React.FC<AntiRugShieldViewProps> = ({
         {/* Left: Mint Audit Input & Candidate List (5 cols) */}
         <div className="lg:col-span-5 rounded-xl border border-slate-800 bg-[#0F1623] min-w-0 overflow-hidden">
           <div className="border-b border-slate-800 p-4 space-y-3">
-            <div className="flex flex-col gap-2.5 sm:flex-row sm:items-start sm:justify-between">
-              <div className="min-w-0">
-                <h2 className="font-display text-base font-semibold text-slate-100">
+            <div className="flex flex-col gap-2.5 xl:flex-row xl:items-start xl:justify-between">
+              <div className="min-w-0 flex-1">
+                <h2 className="font-display text-base font-semibold leading-snug text-slate-100 text-balance">
                   Buy/Sell Pressure &amp; Anti-Rug Audit
                 </h2>
-                <p className="text-xs text-slate-400 mt-0.5">
+                <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
                   Filter safe, positive-EV tokens for +25% to +50% profit targets
                 </p>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto sm:shrink-0">
+              <div className="flex flex-wrap items-center gap-1.5 w-full xl:w-auto xl:shrink-0">
                 {onDismissCoin && onRestoreCoin && onClearDismissedCoins && (
                   <button
                     type="button"

@@ -750,17 +750,17 @@ export const WalletPortfolioView: React.FC<WalletPortfolioViewProps> = ({
         aria-label="Portfolio Best and Worst Coin Performance Spotlight"
         className="rounded-xl border border-slate-800 bg-[#0F1623] p-5 space-y-4"
       >
-        <div className="flex flex-col gap-3 border-b border-slate-800 pb-3.5 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <h3 className="font-display text-sm font-semibold text-slate-100">
+        <div className="flex flex-col gap-3 border-b border-slate-800 pb-3.5 md:flex-row md:items-center md:justify-between">
+          <div className="min-w-0 flex-1">
+            <h3 className="font-display text-sm font-semibold leading-snug text-slate-100 text-balance">
               Portfolio Performance Spotlight · Best &amp; Worst Coins
             </h3>
-            <p className="mt-0.5 text-xs text-slate-400">
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
               Click any card or comparison bar to highlight the coin position directly in the portfolio table
             </p>
           </div>
 
-          <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#090D16] p-1 self-start sm:self-auto">
+          <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#090D16] p-1 self-start md:self-auto shrink-0">
             <button
               type="button"
               onClick={() => setPerfBasis('change24h')}

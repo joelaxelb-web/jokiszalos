@@ -789,12 +789,12 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
       </div>
 
       {/* Smart Money Focus Filter Bar (Win-Rate > 70% & Positive 30d PNL) */}
-      <div className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-[#0F1623] px-4 py-3.5 sm:px-5 sm:py-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 className="font-display text-sm font-semibold text-slate-100">
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-800 bg-[#0F1623] px-4 py-3.5 sm:px-5 sm:py-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="min-w-0 flex-1">
+          <h2 className="font-display text-sm font-semibold leading-snug text-slate-100 text-balance">
             Smart Money Focus Filter (Win-Rate &gt; 70% &amp; Positive 30D PNL)
           </h2>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
             Filter the entire Whale Radar &amp; WhaleLeaderboard to show only whale wallets with proven 30-day profitability.
           </p>
         </div>
@@ -802,7 +802,7 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
           type="button"
           onClick={() => setSmartMoneyOnly((prev) => !prev)}
           aria-pressed={smartMoneyOnly}
-          className={`inline-flex min-h-[40px] sm:min-h-0 w-full sm:w-auto items-center justify-center gap-2 rounded-lg border px-4 py-2 text-center text-xs font-semibold transition-colors whitespace-normal sm:whitespace-nowrap sm:shrink-0 ${
+          className={`inline-flex min-h-[40px] lg:min-h-0 w-full lg:w-auto items-center justify-center gap-2 rounded-lg border px-4 py-2 text-center text-xs font-semibold transition-colors whitespace-normal lg:whitespace-nowrap lg:shrink-0 ${
             smartMoneyOnly
               ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
               : 'border-slate-700 bg-[#090D16] text-slate-200 hover:border-emerald-500/40 hover:text-emerald-300'

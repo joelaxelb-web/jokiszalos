@@ -62,15 +62,15 @@ export const DeepMarketInsight: React.FC<DeepMarketInsightProps> = ({ selectedTo
 
   return (
     <section className="rounded-xl border border-slate-800 bg-[#0F1623] p-6 space-y-5">
-      <div className="flex flex-col gap-3 border-b border-slate-800 pb-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <div className="flex items-center gap-2">
-            <BrainCircuit className="h-4 w-4 text-sky-400 shrink-0" />
-            <h3 className="font-display text-base font-semibold text-slate-100">
+      <div className="flex flex-col gap-3 border-b border-slate-800 pb-4 md:flex-row md:items-center md:justify-between">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start gap-2">
+            <BrainCircuit className="mt-0.5 h-4 w-4 text-sky-400 shrink-0" />
+            <h3 className="font-display text-base font-semibold leading-snug text-slate-100 text-balance">
               DeepMarketInsight · Twitter/Reddit Sentiment &amp; Volume Spike Correlation
             </h3>
           </div>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
             Quantitative &amp; AI correlation between social narratives (X/Twitter &amp; Reddit) and DEX volume candles
           </p>
         </div>
@@ -79,7 +79,7 @@ export const DeepMarketInsight: React.FC<DeepMarketInsightProps> = ({ selectedTo
           type="button"
           disabled={!selectedToken || loading}
           onClick={() => void handleAnalyze()}
-          className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-2 self-start md:self-auto rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
         >
           {loading ? (
             <RefreshCw className="h-3.5 w-3.5 animate-spin" />

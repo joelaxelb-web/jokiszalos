@@ -175,20 +175,20 @@ export const WhaleLeaderboard: React.FC<WhaleLeaderboardProps> = ({
       className="rounded-xl border border-slate-800 bg-[#0F1623] overflow-hidden"
     >
       {/* Header & Sort Controls */}
-      <div className="flex flex-col gap-3 border-b border-slate-800 p-5 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <div className="flex items-center gap-2">
-            <Award className="h-4 w-4 text-amber-400 shrink-0" />
-            <h2 className="font-display text-base font-semibold text-slate-100">
+      <div className="flex flex-col gap-3 border-b border-slate-800 p-5 lg:flex-row lg:items-center lg:justify-between">
+        <div className="min-w-0 flex-1">
+          <div className="flex items-start gap-2">
+            <Award className="mt-0.5 h-4 w-4 text-amber-400 shrink-0" />
+            <h2 className="font-display text-base font-semibold leading-snug text-slate-100 text-balance">
               WhaleLeaderboard · Smart Money Volume &amp; Win-Rate Rankings
             </h2>
           </div>
-          <p className="mt-0.5 text-xs text-slate-400">
+          <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
             Top whale wallets ranked by on-chain trading volume and estimated win rate, plus assets currently being accumulated
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
           <button
             type="button"
             onClick={() => setSmartMoneyOnly(!smartMoneyOnly)}

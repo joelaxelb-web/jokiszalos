@@ -1143,7 +1143,7 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
                 return (
                   <div
                     key={alert.id}
-                    className={`flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between ${
+                    className={`flex flex-col gap-3 px-5 py-4 md:flex-row md:items-center md:justify-between ${
                       isFollowedWhaleSell
                         ? 'bg-red-500/10'
                         : isSwingFibAlert && !alert.read
@@ -1153,7 +1153,7 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
                         : ''
                     }`}
                   >
-                    <div className="space-y-1">
+                    <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2 text-xs">
                         {isSwingFibAlert ? (
                           <span className="inline-flex items-center gap-1 font-semibold text-cyan-300">

@@ -22,11 +22,16 @@ import type {
   CoinAndLayer1NewsResponse,
   CoinNewsFeedItem,
   Layer1InterestSummary,
+  NewsFeedPageResponse,
+  NewsStreamEventPayload,
+  NewsSyncResponse,
   XCryptoSourceAccountMeta,
 } from '../types/solana';
 import { formatCompactUsd, formatPrice, formatSignedPct } from '../utils/solanaWallet';
 
-const ONE_HOUR_MS = 3_600_000;
+const FIVE_MIN_MS = 5 * 60_000;
+const RATE_LIMIT_BACKOFF_MS = 30_000;
+const ARCHIVE_PAGE_SIZE = 60;
 const QUICK_COIN_PRESETS = ['BTC', 'ETH', 'SOL', 'XRP', 'SUI', 'BNB', 'HYPE', 'WIF', 'PEPE'] as const;
 
 interface CoinAndLayer1NewsPanelProps {
@@ -53,6 +58,8 @@ function getPlatformBadgeClass(platform: CoinNewsFeedItem['platform']): string {
   switch (platform) {
     case 'X (Twitter)':
       return 'border-sky-500/40 bg-sky-500/15 text-sky-300';
+    case 'Developer Updates':
+      return 'border-violet-500/40 bg-violet-500/15 text-violet-300';
     case 'Google News':
       return 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300';
     default:
@@ -68,6 +75,8 @@ function getXCategoryBadgeClass(cat?: CoinNewsFeedItem['sourceCategory']): strin
       return 'border-amber-500/35 bg-amber-500/10 text-amber-200';
     case 'X Community & Ecosystem':
       return 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200';
+    case 'Developer Updates':
+      return 'border-violet-500/35 bg-violet-500/10 text-violet-200';
     default:
       return 'border-slate-700 bg-slate-800/70 text-slate-300';
   }
@@ -129,7 +138,7 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [activeTab, setActiveTab] = useState<'coin' | 'allcoins' | 'layer1'>(defaultTab);
   const [platformFilter, setPlatformFilter] = useState<
-    'ALL' | 'X (Twitter)' | 'Google News' | 'Crypto Media'
+    'ALL' | 'X (Twitter)' | 'Developer Updates' | 'Google News' | 'Crypto Media'
   >('ALL');
   const [selectedXHandle, setSelectedXHandle] = useState<string>('ALL');
   const [selectedXCategory, setSelectedXCategory] = useState<
@@ -139,14 +148,34 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
   const [selectedL1Filter, setSelectedL1Filter] = useState<string>('ALL');
   const [data, setData] = useState<CoinAndLayer1NewsResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [syncingX, setSyncingX] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [streamConnected, setStreamConnected] = useState(false);
+  const [liveDeltaStats, setLiveDeltaStats] = useState<{
+    archiveSize: number;
+    totalXPosts: number;
+    totalDevUpdates: number;
+    sourcesCount: number;
+  } | null>(null);
+  const [streamIncomingItems, setStreamIncomingItems] = useState<CoinNewsFeedItem[]>([]);
+  const [archivedExtraItems, setArchivedExtraItems] = useState<CoinNewsFeedItem[]>([]);
+  const [archiveTotalMatches, setArchiveTotalMatches] = useState<number | null>(null);
+  const [archiveHasMore, setArchiveHasMore] = useState(false);
+  const [archiveNextOffset, setArchiveNextOffset] = useState<number | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [coinVisibleCount, setCoinVisibleCount] = useState(compact ? 24 : 40);
+  const [l1VisibleCount, setL1VisibleCount] = useState(compact ? 24 : 48);
   const requestSeqRef = useRef(0);
+  const rateLimitUntilRef = useRef(0);
+  const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
 
   const cleanSymbol = queryTarget.symbol;
   const cleanName = queryTarget.name;
 
   const fetchNews = useCallback(
     async (forceRefresh = false) => {
+      if (!forceRefresh && Date.now() < rateLimitUntilRef.current) return;
       const seq = ++requestSeqRef.current;
       setLoading(true);
       setError(null);
@@ -160,6 +189,10 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
         if (forceRefresh) params.set('refresh', '1');
 
         const res = await fetch(`/api/news/coin-and-l1?${params.toString()}`);
+        if (res.status === 429) {
+          rateLimitUntilRef.current = Date.now() + RATE_LIMIT_BACKOFF_MS;
+          throw new Error('Rate limit reached briefly. Pausing auto-refresh for 30s.');
+        }
         if (!res.ok) {
           const errJson = (await res.json().catch(() => ({}))) as { error?: string };
           throw new Error(errJson.error || 'Failed to load X & Google news.');
@@ -167,6 +200,12 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
         const json = (await res.json()) as CoinAndLayer1NewsResponse;
         if (seq !== requestSeqRef.current) return;
         setData(json);
+        setArchivedExtraItems([]);
+        setArchiveTotalMatches(json.allCoinsWire?.totalCollected ?? null);
+        setArchiveHasMore(Boolean(json.allCoinsWire?.hasMore));
+        setArchiveNextOffset(
+          json.allCoinsWire?.nextOffset ?? json.allCoinsWire?.items?.length ?? null
+        );
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
         setError(
@@ -183,15 +222,220 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
     [cleanSymbol, cleanName, queryTarget.mint, queryTarget.chainId]
   );
 
+  const handleLoadMoreArchive = useCallback(
+    async (loadBatchSize = ARCHIVE_PAGE_SIZE, resetOffset = false) => {
+      if ((!resetOffset && loadingMore) || Date.now() < rateLimitUntilRef.current) return;
+      const offsetToUse = resetOffset
+        ? 0
+        : archiveNextOffset ??
+          ((data?.allCoinsWire?.items?.length ?? 0) + archivedExtraItems.length);
+      setLoadingMore(true);
+      try {
+        const params = new URLSearchParams({
+          scope: 'all',
+          offset: String(offsetToUse),
+          limit: String(loadBatchSize),
+        });
+        if (platformFilter !== 'ALL') params.set('platform', platformFilter);
+        if (selectedXCategory !== 'ALL') params.set('category', selectedXCategory);
+        if (selectedXHandle !== 'ALL') params.set('handle', selectedXHandle);
+        if (selectedAllCoinsTicker !== 'ALL') params.set('symbol', selectedAllCoinsTicker);
+        if (articleKeyword.trim()) params.set('q', articleKeyword.trim());
+
+        const res = await fetch(`/api/news/feed?${params.toString()}`);
+        if (res.status === 429) {
+          rateLimitUntilRef.current = Date.now() + RATE_LIMIT_BACKOFF_MS;
+          return;
+        }
+        if (!res.ok) return;
+        const page = (await res.json()) as NewsFeedPageResponse;
+        setArchivedExtraItems((prev) => {
+          const baseList = resetOffset ? [] : [...(data?.allCoinsWire?.items ?? []), ...prev];
+          const seen = new Set<string>(baseList.map((i) => `${i.title}|${i.url}`));
+          const next = resetOffset ? [] : [...prev];
+          for (const it of page.items) {
+            const k = `${it.title}|${it.url}`;
+            if (!seen.has(k)) {
+              seen.add(k);
+              next.push(it);
+            }
+          }
+          return next;
+        });
+        setArchiveTotalMatches(page.total);
+        setArchiveHasMore(page.hasMore);
+        setArchiveNextOffset(page.nextOffset);
+      } catch {
+        // Keep current loaded items intact if pagination request fails transiently
+      } finally {
+        setLoadingMore(false);
+      }
+    },
+    [
+      loadingMore,
+      archiveNextOffset,
+      data?.allCoinsWire?.items,
+      archivedExtraItems.length,
+      platformFilter,
+      selectedXCategory,
+      selectedXHandle,
+      selectedAllCoinsTicker,
+      articleKeyword,
+    ]
+  );
+
+  // Query full archive from offset 0 whenever filters change on All-Coins X Feed
+  useEffect(() => {
+    if (activeTab !== 'allcoins' || !data) return;
+    const hasFilter =
+      platformFilter !== 'ALL' ||
+      selectedXCategory !== 'ALL' ||
+      selectedXHandle !== 'ALL' ||
+      selectedAllCoinsTicker !== 'ALL' ||
+      articleKeyword.trim().length > 0;
+    if (!hasFilter) {
+      setArchivedExtraItems([]);
+      setArchiveTotalMatches(data.allCoinsWire?.totalCollected ?? null);
+      setArchiveHasMore(Boolean(data.allCoinsWire?.hasMore));
+      setArchiveNextOffset(
+        data.allCoinsWire?.nextOffset ?? data.allCoinsWire?.items?.length ?? null
+      );
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void handleLoadMoreArchive(120, true);
+    }, 260);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeTab,
+    platformFilter,
+    selectedXCategory,
+    selectedXHandle,
+    selectedAllCoinsTicker,
+    articleKeyword,
+  ]);
+
+  const handleSyncMoreX = useCallback(async () => {
+    if (syncingX || loading) return;
+    if (Date.now() < rateLimitUntilRef.current) {
+      setSyncNotice('Cooldown active — retry in a few seconds.');
+      return;
+    }
+    setSyncingX(true);
+    setSyncNotice(null);
+    setError(null);
+    try {
+      const res = await fetch('/api/news/sync', { method: 'POST' });
+      if (res.status === 429) {
+        rateLimitUntilRef.current = Date.now() + RATE_LIMIT_BACKOFF_MS;
+        setSyncNotice('Rate limited briefly; pausing sync for 30s.');
+        return;
+      }
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errJson.error || 'Failed to sync X sources.');
+      }
+      const syncJson = (await res.json()) as NewsSyncResponse;
+      setSyncNotice(
+        syncJson.addedCount > 0
+          ? `+${syncJson.addedCount} new X & crypto posts added (Archive: ${syncJson.archiveSize} total)`
+          : `All X sources synced · Archive: ${syncJson.archiveSize} posts`
+      );
+      await fetchNews(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to sync X news right now.');
+    } finally {
+      setSyncingX(false);
+    }
+  }, [syncingX, loading, fetchNews]);
+
   useEffect(() => {
     void fetchNews(false);
     const intervalId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       void fetchNews(false);
-    }, ONE_HOUR_MS);
+    }, FIVE_MIN_MS);
     return () => {
       window.clearInterval(intervalId);
     };
   }, [fetchNews]);
+
+  // Auto-load next archive page when scrolling near bottom of All-Coins X Feed
+  useEffect(() => {
+    if (activeTab !== 'allcoins' || !archiveHasMore || loadingMore || loading) return;
+    const node = loadMoreSentinelRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          void handleLoadMoreArchive(ARCHIVE_PAGE_SIZE);
+        }
+      },
+      { rootMargin: '240px' }
+    );
+    obs.observe(node);
+    return () => obs.disconnect();
+  }, [activeTab, archiveHasMore, loadingMore, loading, handleLoadMoreArchive]);
+
+  // Real-time Server-Sent Events (SSE) subscription for incoming X posts & developer updates
+  useEffect(() => {
+    if (typeof EventSource === 'undefined') return;
+    const params = new URLSearchParams({ scope: 'all', symbol: cleanSymbol });
+    const es = new EventSource(`/api/news/stream?${params.toString()}`);
+
+    const handleInit = (ev: MessageEvent<string>) => {
+      try {
+        const payload = JSON.parse(ev.data) as NewsStreamEventPayload;
+        setStreamConnected(true);
+        setLiveDeltaStats({
+          archiveSize: payload.archiveSize,
+          totalXPosts: payload.totalXPosts,
+          totalDevUpdates: payload.totalDevUpdates,
+          sourcesCount: payload.sourcesCount,
+        });
+      } catch {
+        // Ignore malformed event
+      }
+    };
+
+    const handleDelta = (ev: MessageEvent<string>) => {
+      try {
+        const payload = JSON.parse(ev.data) as NewsStreamEventPayload;
+        setStreamConnected(true);
+        setLiveDeltaStats({
+          archiveSize: payload.archiveSize,
+          totalXPosts: payload.totalXPosts,
+          totalDevUpdates: payload.totalDevUpdates,
+          sourcesCount: payload.sourcesCount,
+        });
+        if (Array.isArray(payload.items) && payload.items.length > 0) {
+          setStreamIncomingItems((prev) => {
+            const seen = new Set(prev.map((i) => `${i.title}|${i.url}`));
+            const merged = [...payload.items!.filter((i) => {
+              const k = `${i.title}|${i.url}`;
+              if (seen.has(k)) return false;
+              seen.add(k);
+              return true;
+            }), ...prev];
+            return merged.slice(0, 120);
+          });
+        }
+      } catch {
+        // Ignore malformed delta
+      }
+    };
+
+    es.addEventListener('stream:init', handleInit as EventListener);
+    es.addEventListener('news:delta', handleDelta as EventListener);
+    es.onopen = () => setStreamConnected(true);
+    es.onerror = () => setStreamConnected(false);
+
+    return () => {
+      es.close();
+      setStreamConnected(false);
+    };
+  }, [cleanSymbol]);
 
   const handleSelectCustomCoin = (symRaw: string, customName?: string) => {
     const clean = symRaw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -244,11 +488,39 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
   );
 
   const allCoinsRawItems = useMemo(() => {
-    if (Array.isArray(data?.allCoinsWire?.items) && data.allCoinsWire.items.length > 0) {
-      return data.allCoinsWire.items;
+    const base =
+      Array.isArray(data?.allCoinsWire?.items) && data.allCoinsWire.items.length > 0
+        ? data.allCoinsWire.items
+        : Array.isArray(data?.layer1?.items)
+        ? data.layer1.items
+        : [];
+    if (archivedExtraItems.length === 0 && streamIncomingItems.length === 0) return base;
+    const seen = new Set<string>();
+    const merged: CoinNewsFeedItem[] = [];
+    for (const it of [...streamIncomingItems, ...base, ...archivedExtraItems]) {
+      const k = `${it.title}|${it.url}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      merged.push(it);
     }
-    return Array.isArray(data?.layer1?.items) ? data.layer1.items : [];
-  }, [data?.allCoinsWire?.items, data?.layer1?.items]);
+    return merged;
+  }, [data?.allCoinsWire?.items, data?.layer1?.items, archivedExtraItems, streamIncomingItems]);
+
+  const platformCounts = useMemo(() => {
+    const source =
+      activeTab === 'coin'
+        ? data?.coin?.items ?? []
+        : activeTab === 'layer1'
+        ? data?.layer1?.items ?? []
+        : allCoinsRawItems;
+    return {
+      all: source.length,
+      x: source.filter((i) => i.platform === 'X (Twitter)').length,
+      dev: source.filter((i) => i.platform === 'Developer Updates').length,
+      media: source.filter((i) => i.platform === 'Crypto Media').length,
+      google: source.filter((i) => i.platform === 'Google News').length,
+    };
+  }, [activeTab, data?.coin?.items, data?.layer1?.items, allCoinsRawItems]);
 
   const allCoinsItems = useMemo(() => {
     return allCoinsRawItems.filter((item) => {
@@ -323,11 +595,11 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
   }, [data?.updatedAt]);
 
   const nextUpdateLabel = useMemo(() => {
-    if (!data?.nextUpdateAt) return 'In 1 hour';
+    if (!data?.nextUpdateAt) return 'In 5m';
     const ts = Date.parse(data.nextUpdateAt);
     return Number.isFinite(ts)
       ? new Date(ts).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })
-      : 'In 1 hour';
+      : 'In 5m';
   }, [data?.nextUpdateAt]);
 
   const coinData = data?.coin;
@@ -457,22 +729,23 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2 font-mono text-[10px] text-slate-400 tabular-nums">
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
             {item.xProfileUrl && item.sourceHandle ? (
               <a
                 href={item.xProfileUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="truncate font-semibold text-sky-300 hover:text-sky-200 hover:underline"
+                className="truncate max-w-[200px] font-semibold text-sky-300 hover:text-sky-200 hover:underline"
                 title={`Open X profile ${item.sourceHandle}`}
               >
                 {item.sourceName}
               </a>
             ) : (
-              <span className="truncate font-medium text-slate-300">{item.sourceName}</span>
+              <span className="truncate max-w-[220px] font-medium text-slate-300">{item.sourceName}</span>
             )}
-            <span className="text-slate-600" aria-hidden="true">·</span>
-            <span className="shrink-0">{formatShortTimestamp(item.publishedAt)}</span>
+            <span className="shrink-0 whitespace-nowrap text-slate-500">
+              {formatShortTimestamp(item.publishedAt)}
+            </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -480,7 +753,7 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
               <button
                 type="button"
                 onClick={() => toggleItemExpanded(item.id)}
-                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#0F1623] px-2 py-0.5 text-[10px] font-medium text-sky-300 hover:border-sky-500/50 hover:text-sky-200 transition-colors"
+                className="inline-flex items-center gap-1 rounded border border-slate-700 bg-[#0F1623] px-2 py-0.5 text-[10px] font-medium text-sky-300 hover:border-sky-500/50 hover:text-sky-200 transition-colors whitespace-nowrap"
               >
                 {isExpanded ? (
                   <>
@@ -499,9 +772,15 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
               href={item.url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#0F1623] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-sky-500/40 hover:text-sky-300 transition-colors"
+              className="inline-flex items-center gap-1 rounded border border-slate-700/80 bg-[#0F1623] px-2 py-0.5 text-[10px] font-medium text-slate-200 hover:border-sky-500/40 hover:text-sky-300 transition-colors whitespace-nowrap"
             >
-              <span>{item.platform === 'X (Twitter)' ? 'Open Post' : 'Source'}</span>
+              <span>
+                {item.platform === 'X (Twitter)'
+                  ? 'Open Post'
+                  : item.platform === 'Developer Updates'
+                  ? 'Release'
+                  : 'Source'}
+              </span>
               <ExternalLink className="h-2.5 w-2.5 shrink-0" />
             </a>
           </div>
@@ -516,51 +795,106 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
         compact ? 'p-3.5 space-y-3' : 'p-5 space-y-4'
       }`}
     >
-      {/* Header */}
-      <div className="flex flex-col gap-3 border-b border-slate-800 pb-3 sm:flex-row sm:flex-wrap sm:items-start sm:justify-between">
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <Newspaper className="h-4 w-4 shrink-0 text-sky-400" />
+      {/* Header — always stacks cleanly in compact sidebars to prevent cramped vertical text */}
+      <div
+        className={`flex flex-col gap-2.5 border-b border-slate-800 pb-3 ${
+          compact ? '' : 'lg:flex-row lg:items-start lg:justify-between'
+        }`}
+      >
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <div className="flex items-start gap-2 min-w-0">
+            <Newspaper className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
             <h3
-              className={`font-display font-semibold text-slate-100 break-words ${
-                compact ? 'text-xs sm:text-sm' : 'text-sm sm:text-base'
+              className={`font-display font-semibold text-slate-100 leading-snug text-balance min-w-0 ${
+                compact ? 'text-[13px]' : 'text-sm sm:text-base'
               }`}
             >
-              Full X News Wire (Crypto Accounts &amp; Communities) · {cleanSymbol} &amp; All Coins
+              Full X News Wire &amp; Dev Updates · {cleanSymbol}
             </h3>
           </div>
-          <p className="inline-flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-400 tabular-nums">
-            <Clock className="h-3 w-3 text-emerald-400 shrink-0" />
-            <span>Auto-updates every 1 hour</span>
-            <span className="text-slate-600" aria-hidden="true">·</span>
-            <span>Updated {updatedLabel}</span>
-            <span className="text-slate-600" aria-hidden="true">·</span>
-            <span>Next {nextUpdateLabel}</span>
-            {typeof data?.allCoinsWire?.totalXPosts === 'number' &&
-              data.allCoinsWire.totalXPosts > 0 && (
-                <>
-                  <span className="text-slate-600" aria-hidden="true">·</span>
-                  <span className="text-sky-300">
-                    {data.allCoinsWire.totalXPosts} curated X posts
-                  </span>
-                </>
-              )}
-          </p>
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px] leading-snug text-slate-400 tabular-nums">
+            <span className="inline-flex items-center gap-1 whitespace-nowrap">
+              <span
+                className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                  streamConnected ? 'bg-emerald-400' : 'bg-amber-400'
+                }`}
+                aria-hidden="true"
+              />
+              <span className={streamConnected ? 'text-emerald-300' : 'text-amber-300'}>
+                {streamConnected ? 'Live' : 'Syncing'}
+              </span>
+            </span>
+            <span className="inline-flex items-center gap-1 whitespace-nowrap">
+              <Clock className="h-3 w-3 text-emerald-400 shrink-0" />
+              <span>5m cache</span>
+            </span>
+            <span className="whitespace-nowrap">Updated {updatedLabel}</span>
+            <span className="whitespace-nowrap">Next {nextUpdateLabel}</span>
+            {((liveDeltaStats?.archiveSize ?? data?.archiveMeta?.archiveSize ?? data?.allCoinsWire?.archiveSize) ?? 0) > 0 && (
+              <span className="whitespace-nowrap text-emerald-300">
+                Archive {liveDeltaStats?.archiveSize ?? data?.archiveMeta?.archiveSize ?? data?.allCoinsWire?.archiveSize}
+              </span>
+            )}
+            {((liveDeltaStats?.totalXPosts ?? data?.archiveMeta?.totalXPosts ?? data?.allCoinsWire?.totalXPosts) ?? 0) > 0 && (
+              <span className="whitespace-nowrap text-sky-300">
+                {liveDeltaStats?.totalXPosts ?? data?.archiveMeta?.totalXPosts ?? data?.allCoinsWire?.totalXPosts} X posts
+              </span>
+            )}
+            {((liveDeltaStats?.totalDevUpdates ?? data?.archiveMeta?.totalDevUpdates ?? data?.allCoinsWire?.totalDevUpdates) ?? 0) > 0 && (
+              <span className="whitespace-nowrap text-violet-300">
+                {liveDeltaStats?.totalDevUpdates ?? data?.archiveMeta?.totalDevUpdates ?? data?.allCoinsWire?.totalDevUpdates} dev updates
+              </span>
+            )}
+            {((liveDeltaStats?.sourcesCount ?? data?.archiveMeta?.sourcesCount ?? data?.allCoinsWire?.sourcesCount) ?? 0) > 0 && (
+              <span className="whitespace-nowrap text-slate-300">
+                {liveDeltaStats?.sourcesCount ?? data?.archiveMeta?.sourcesCount ?? data?.allCoinsWire?.sourcesCount} sources
+              </span>
+            )}
+          </div>
         </div>
 
-        <button
-          type="button"
-          disabled={loading}
-          onClick={() => void fetchNews(true)}
-          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090D16] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 hover:text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-sky-400' : ''}`} />
-          <span>{loading ? 'Loading News...' : 'Refresh News'}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            disabled={syncingX || loading}
+            onClick={() => void handleSyncMoreX()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:border-sky-400/60 hover:bg-sky-500/25 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <AtSign className={`h-3.5 w-3.5 ${syncingX ? 'animate-pulse text-sky-300' : ''}`} />
+            <span>{syncingX ? 'Syncing X...' : 'Sync More X'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={loading || syncingX}
+            onClick={() => void fetchNews(true)}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090D16] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 hover:text-white disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin text-sky-400' : ''}`} />
+            <span>{loading ? 'Loading...' : 'Refresh News'}</span>
+          </button>
+        </div>
       </div>
 
+      {syncNotice && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-[11px] text-sky-200">
+          <span className="min-w-0 flex-1">{syncNotice}</span>
+          <button
+            type="button"
+            onClick={() => setSyncNotice(null)}
+            className="text-sky-300 hover:text-white text-[10px] font-mono shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Quick Any-Coin Lookup Bar */}
-      <div className="flex flex-col gap-2 rounded-lg border border-slate-800/90 bg-[#090D16] p-2.5 sm:flex-row sm:items-center sm:justify-between">
+      <div
+        className={`flex flex-col gap-2 rounded-lg border border-slate-800/90 bg-[#090D16] p-2.5 ${
+          compact ? '' : 'md:flex-row md:items-center md:justify-between'
+        }`}
+      >
         <form onSubmit={handleSearchCoinSubmit} className="flex flex-1 items-center gap-1.5 min-w-0">
           <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
           <input
@@ -644,23 +978,26 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
           <div className="inline-flex max-w-full flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-[#090D16] p-1">
             {(
               [
-                { id: 'ALL', label: 'All' },
-                { id: 'X (Twitter)', label: 'X Only' },
-                { id: 'Crypto Media', label: 'Media' },
-                { id: 'Google News', label: 'Google' },
+                { id: 'ALL', label: 'All', count: platformCounts.all },
+                { id: 'X (Twitter)', label: 'X Only', count: platformCounts.x },
+                { id: 'Developer Updates', label: 'Dev Updates', count: platformCounts.dev },
+                { id: 'Crypto Media', label: 'Media', count: platformCounts.media },
+                { id: 'Google News', label: 'Google', count: platformCounts.google },
               ] as const
             ).map((src) => (
               <button
                 key={src.id}
                 type="button"
                 onClick={() => setPlatformFilter(src.id)}
-                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors tabular-nums whitespace-nowrap ${
                   platformFilter === src.id
-                    ? 'bg-sky-500/20 text-sky-200'
+                    ? src.id === 'Developer Updates'
+                      ? 'bg-violet-500/25 text-violet-200'
+                      : 'bg-sky-500/20 text-sky-200'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {src.label}
+                {src.label} ({src.count})
               </button>
             ))}
           </div>
@@ -895,14 +1232,34 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
               No news matches the current filters for {cleanSymbol}. Adjust your search keywords or open the &ldquo;All-Coins X Feed&rdquo; tab.
             </div>
           ) : (
-            <div
-              className={`grid gap-2.5 ${
-                compact
-                  ? 'grid-cols-1 max-h-[34rem] overflow-y-auto pr-1'
-                  : 'grid-cols-1 md:grid-cols-2'
-              }`}
-            >
-              {coinItems.map((item) => renderNewsCard(item, false))}
+            <div className="space-y-2.5">
+              <div
+                className={`grid gap-2.5 ${
+                  compact
+                    ? 'grid-cols-1 max-h-[34rem] overflow-y-auto pr-1'
+                    : 'grid-cols-1 md:grid-cols-2'
+                }`}
+              >
+                {coinItems.slice(0, coinVisibleCount).map((item) => renderNewsCard(item, false))}
+              </div>
+              {coinItems.length > coinVisibleCount && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setCoinVisibleCount((prev) => prev + 30)}
+                    className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition-colors"
+                  >
+                    Load More ({coinItems.length - coinVisibleCount} remaining)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCoinVisibleCount(coinItems.length)}
+                    className="rounded-lg border border-slate-700 bg-[#090D16] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+                  >
+                    Show All ({coinItems.length})
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1036,8 +1393,12 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
           )}
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs font-medium text-slate-300">
-              Showing {allCoinsItems.length} X news &amp; crypto community posts across all coins
+            <p className="text-xs font-medium text-slate-300 tabular-nums">
+              Showing {allCoinsItems.length}
+              {typeof archiveTotalMatches === 'number' && archiveTotalMatches > allCoinsItems.length
+                ? ` of ${archiveTotalMatches}`
+                : ''}{' '}
+              X news &amp; crypto community posts across all coins
               {selectedXHandle !== 'ALL' ? ` · Account ${selectedXHandle}` : ''}
               {selectedAllCoinsTicker !== 'ALL' ? ` · $${selectedAllCoinsTicker}` : ''}
             </p>
@@ -1060,17 +1421,47 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
 
           {allCoinsItems.length === 0 ? (
             <div className="rounded-lg border border-slate-800 bg-[#090D16] px-4 py-6 text-center text-xs text-slate-400">
-              No X posts match the selected account or coin filters. Click &ldquo;Reset X Filters&rdquo; or &ldquo;Refresh News&rdquo;.
+              No X posts match the selected account or coin filters. Click &ldquo;Reset X Filters&rdquo; or &ldquo;Sync More X&rdquo;.
             </div>
           ) : (
-            <div
-              className={`grid gap-2.5 ${
-                compact
-                  ? 'grid-cols-1 max-h-[36rem] overflow-y-auto pr-1'
-                  : 'grid-cols-1 md:grid-cols-2'
-              }`}
-            >
-              {allCoinsItems.map((item) => renderNewsCard(item, true))}
+            <div className="space-y-2.5">
+              <div
+                className={`grid gap-2.5 ${
+                  compact
+                    ? 'grid-cols-1 max-h-[36rem] overflow-y-auto pr-1'
+                    : 'grid-cols-1 md:grid-cols-2'
+                }`}
+              >
+                {allCoinsItems.map((item) => renderNewsCard(item, true))}
+              </div>
+              {archiveHasMore && (
+                <div
+                  ref={loadMoreSentinelRef}
+                  className="flex flex-wrap items-center justify-center gap-2 pt-1"
+                >
+                  <button
+                    type="button"
+                    disabled={loadingMore}
+                    onClick={() => void handleLoadMoreArchive(ARCHIVE_PAGE_SIZE)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3.5 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 disabled:opacity-50 transition-colors"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loadingMore ? 'animate-spin' : ''}`} />
+                    <span>
+                      {loadingMore
+                        ? 'Loading archive...'
+                        : `Load More from Archive (+${ARCHIVE_PAGE_SIZE})`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loadingMore}
+                    onClick={() => void handleLoadMoreArchive(300)}
+                    className="rounded-lg border border-slate-700 bg-[#090D16] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white disabled:opacity-50 transition-colors"
+                  >
+                    Load +300
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1234,14 +1625,34 @@ export const CoinAndLayer1NewsPanel: React.FC<CoinAndLayer1NewsPanelProps> = ({
               No Layer-1 news for the current filter. Click &ldquo;Refresh News&rdquo; or adjust your keyword filter.
             </div>
           ) : (
-            <div
-              className={`grid gap-2.5 ${
-                compact
-                  ? 'grid-cols-1 max-h-[34rem] overflow-y-auto pr-1'
-                  : 'grid-cols-1 md:grid-cols-2'
-              }`}
-            >
-              {layer1Items.map((item) => renderNewsCard(item, true))}
+            <div className="space-y-2.5">
+              <div
+                className={`grid gap-2.5 ${
+                  compact
+                    ? 'grid-cols-1 max-h-[34rem] overflow-y-auto pr-1'
+                    : 'grid-cols-1 md:grid-cols-2'
+                }`}
+              >
+                {layer1Items.slice(0, l1VisibleCount).map((item) => renderNewsCard(item, true))}
+              </div>
+              {layer1Items.length > l1VisibleCount && (
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setL1VisibleCount((prev) => prev + 40)}
+                    className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-500/20 transition-colors"
+                  >
+                    Load More ({layer1Items.length - l1VisibleCount} remaining)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setL1VisibleCount(layer1Items.length)}
+                    className="rounded-lg border border-slate-700 bg-[#090D16] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+                  >
+                    Show All ({layer1Items.length})
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

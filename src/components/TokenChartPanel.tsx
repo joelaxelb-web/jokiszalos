@@ -115,19 +115,19 @@ export const TokenChartPanel: React.FC<TokenChartPanelProps> = ({
   return (
     <div className="space-y-3 min-w-0">
       {mint && (
-        <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between rounded-lg border border-slate-800 bg-[#0F1623] px-3 py-2.5 min-w-0 overflow-hidden">
-          <div className="flex items-center gap-2 text-[11px] text-slate-300 min-w-0 w-full sm:w-auto sm:flex-1">
-            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:flex-wrap lg:items-center lg:justify-between rounded-lg border border-slate-800 bg-[#0F1623] px-3 py-2.5 min-w-0 overflow-hidden">
+          <div className="flex items-start sm:items-center gap-2 text-[11px] leading-snug text-slate-300 min-w-0 lg:flex-1">
+            <ShieldCheck className="mt-0.5 sm:mt-0 h-3.5 w-3.5 shrink-0 text-emerald-400" />
             <span
               className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold shrink-0 ${chainMeta.badgeClass}`}
             >
               {chainMeta.shortLabel}
             </span>
-            <span className="truncate">
+            <span className="min-w-0 break-words">
               TradingView Chart for <strong className="text-slate-100">{symbol}</strong> · Buy/sell execution remains manual for wallet safety
             </span>
           </div>
-          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto max-w-full min-w-0">
+          <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto max-w-full min-w-0">
             <a
               href={buildChainDexTradeUrl({ action: 'buy', mint, pairAddress, chainId, dexUrl })}
               target="_blank"

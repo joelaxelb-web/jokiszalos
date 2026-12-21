@@ -1214,19 +1214,19 @@ export const CopyTradingView: React.FC<CopyTradingViewProps> = ({
         className="rounded-xl border border-cyan-500/25 bg-[#0F1623] p-5 space-y-4"
       >
         <div className="flex flex-col gap-3 border-b border-slate-800 pb-4 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <div className="flex items-center gap-2">
-              <Calculator className="h-4 w-4 text-cyan-400 shrink-0" />
-              <h2 className="font-display text-base font-semibold text-slate-100">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-start gap-2">
+              <Calculator className="mt-0.5 h-4 w-4 text-cyan-400 shrink-0" />
+              <h2 className="font-display text-base font-semibold leading-snug text-slate-100 text-balance">
                 Expectancy Validation &amp; Notification Gate · E = (Pw × W) − (Pl × L) − C
               </h2>
             </div>
-            <p className="mt-0.5 text-xs text-slate-400">
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
               Every Copy-Trading signal must meet the 25%–50% profit target and yield positive Expectancy (E &gt; 0%) before alerts are pushed to dashboard or Telegram.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums lg:shrink-0">
             <span className="rounded-lg border border-slate-800 bg-[#090D16] px-3 py-1.5 text-slate-300">
               EV+ Passed Strategies:{' '}
               <strong className="text-emerald-400">

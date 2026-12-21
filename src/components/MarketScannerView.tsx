@@ -3527,15 +3527,15 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
       <section className="rounded-xl border border-slate-800 bg-[#0F1623] p-4 sm:p-5 space-y-4">
         <div className="flex flex-col gap-3 border-b border-slate-800 pb-3.5 lg:flex-row lg:items-center lg:justify-between">
           <div className="w-full min-w-0 lg:flex-1">
-            <h3 className="font-display text-sm font-semibold text-slate-100">
+            <h3 className="font-display text-sm font-semibold leading-snug text-slate-100 text-balance">
               Latest Activity · Favorite Watchlist &amp; Portfolio ({coinActivities.length})
             </h3>
-            <p className="mt-0.5 text-xs text-slate-400">
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-400">
               Tracks recent movements (rallies, pullbacks/drops, and consolidation) for all your selected coins, not only during volume spikes
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 lg:shrink-0">
             <button
               type="button"
               onClick={handleExportWatchlistCsv}

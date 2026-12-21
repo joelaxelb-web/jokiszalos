@@ -2021,13 +2021,14 @@ export type XCryptoSourceCategory =
   | 'X News Wire'
   | 'X On-Chain & Whale'
   | 'X Community & Ecosystem'
+  | 'Developer Updates'
   | 'Crypto Media'
   | 'Google News';
 
 export interface XCryptoSourceAccountMeta {
   handle: string;
   label: string;
-  category: Exclude<XCryptoSourceCategory, 'Crypto Media' | 'Google News'>;
+  category: Exclude<XCryptoSourceCategory, 'Crypto Media' | 'Google News' | 'Developer Updates'>;
   description: string;
   xUrl: string;
   postCount?: number;
@@ -2036,7 +2037,7 @@ export interface XCryptoSourceAccountMeta {
 export interface CoinNewsFeedItem {
   id: string;
   coinSymbol: string;
-  platform: 'X (Twitter)' | 'Google News' | 'Crypto Media';
+  platform: 'X (Twitter)' | 'Google News' | 'Crypto Media' | 'Developer Updates';
   sourceName: string;
   sourceHandle?: string;
   sourceCategory?: XCryptoSourceCategory;
@@ -2104,6 +2105,8 @@ export interface CoinAndLayer1NewsResponse {
   layer1: {
     coins: Layer1InterestSummary[];
     items: CoinNewsFeedItem[];
+    totalCollected?: number;
+    hasMore?: boolean;
     fearGreedIndex?: {
       value: number;
       classification: string;
@@ -2114,6 +2117,22 @@ export interface CoinAndLayer1NewsResponse {
     coinsCovered: string[];
     xAccounts: XCryptoSourceAccountMeta[];
     totalXPosts: number;
+    totalDevUpdates?: number;
+    totalCollected?: number;
+    sourcesCount?: number;
+    archiveSize?: number;
+    hasMore?: boolean;
+    nextOffset?: number;
+  };
+  archiveMeta?: {
+    archiveSize: number;
+    archiveVersion?: number;
+    totalXPosts: number;
+    totalDevUpdates?: number;
+    sourcesCount: number;
+    coinArchiveCount: number;
+    newAddedCount?: number;
+    rssRefreshedAt: string;
   };
   groundingSources: Array<{ title: string; url: string }>;
   engine: 'gemini-search-grounding' | 'live-google-x-rss';
@@ -2122,6 +2141,52 @@ export interface CoinAndLayer1NewsResponse {
   nextUpdateAt: string;
   intervalMs: number;
   cached?: boolean;
+}
+
+export interface NewsFeedPageResponse {
+  items: CoinNewsFeedItem[];
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+  archiveSize: number;
+  archiveVersion?: number;
+  totalXPosts: number;
+  totalDevUpdates?: number;
+  sourcesCount: number;
+  countsByPlatform: {
+    all: number;
+    x: number;
+    dev: number;
+    media: number;
+    google: number;
+  };
+  updatedAt: string;
+}
+
+export interface NewsSyncResponse {
+  ok: boolean;
+  addedCount: number;
+  archiveSize: number;
+  archiveVersion?: number;
+  totalXPosts: number;
+  totalDevUpdates?: number;
+  sourcesCount: number;
+  coinsCovered: string[];
+  xAccounts: XCryptoSourceAccountMeta[];
+  updatedAt: string;
+}
+
+export interface NewsStreamEventPayload {
+  archiveVersion: number;
+  archiveSize: number;
+  totalXPosts: number;
+  totalDevUpdates: number;
+  sourcesCount: number;
+  addedCount?: number;
+  items?: CoinNewsFeedItem[];
+  updatedAt: string;
 }
 
 export type WhaleHeatmapWindow = '5m' | '15m' | '1h';

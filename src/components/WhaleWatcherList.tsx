@@ -1016,11 +1016,11 @@ export const WhaleWatcherList: React.FC<WhaleWatcherListProps> = ({
                 key={fw.id}
                 className="px-5 py-4 space-y-3 hover:bg-slate-800/20 transition-colors"
               >
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="space-y-1.5 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+                  <div className="space-y-1.5 min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
                       <span
-                        className={`inline-flex items-center gap-1 font-semibold ${
+                        className={`inline-flex items-center gap-1 font-semibold whitespace-nowrap ${
                           fw.active ? 'text-emerald-400' : 'text-slate-500'
                         }`}
                         title={fw.active ? '24/7 Monitoring Active' : 'Monitoring Paused'}
@@ -1029,42 +1029,31 @@ export const WhaleWatcherList: React.FC<WhaleWatcherListProps> = ({
                         <span>{fw.active ? 'Active' : 'Paused'}</span>
                       </span>
                       <span
-                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${fwChainMeta.badgeClass}`}
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${fwChainMeta.badgeClass}`}
                       >
                         {fwChainMeta.shortLabel}
                       </span>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span className="font-semibold text-slate-100">{fw.label}</span>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span className="font-mono text-slate-300">
+                      <span className="font-semibold text-slate-100 break-words">{fw.label}</span>
+                      <span className="font-mono text-slate-300 whitespace-nowrap">
                         {shortenAddress(fw.walletAddress, 6)}
                       </span>
                       {fw.autoTelegramNotify && (
-                        <>
-                          <span className="text-slate-600" aria-hidden="true">·</span>
-                          <span className="font-mono text-[11px] text-sky-400">
-                            Telegram 24/7 Active
-                          </span>
-                        </>
+                        <span className="font-mono text-[11px] text-sky-400 whitespace-nowrap">
+                          Telegram 24/7 Active
+                        </span>
                       )}
                       {fw.lastCheckedAt && (
-                        <>
-                          <span className="text-slate-600" aria-hidden="true">·</span>
-                          <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-                            Checked {new Date(fw.lastCheckedAt).toLocaleTimeString('en-US')}
-                          </span>
-                        </>
+                        <span className="font-mono text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+                          Checked {new Date(fw.lastCheckedAt).toLocaleTimeString('en-US')}
+                        </span>
                       )}
                       {fw.ownerWalletAddress && fw.ownerWalletAddress !== 'guest' && (
-                        <>
-                          <span className="text-slate-600" aria-hidden="true">·</span>
-                          <span
-                            title={`Saved privately for owner ${fw.ownerWalletAddress}`}
-                            className="font-mono text-[10px] text-emerald-400/90"
-                          >
-                            Owner {shortenAddress(fw.ownerWalletAddress, 4)}
-                          </span>
-                        </>
+                        <span
+                          title={`Saved privately for owner ${fw.ownerWalletAddress}`}
+                          className="font-mono text-[10px] text-emerald-400/90 whitespace-nowrap"
+                        >
+                          Owner {shortenAddress(fw.ownerWalletAddress, 4)}
+                        </span>
                       )}
                     </div>
 
