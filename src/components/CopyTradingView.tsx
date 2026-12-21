@@ -34,7 +34,6 @@ import type {
   WhaleLookupResult,
 } from '../types/solana';
 import {
-  buildJupiterSwapUrl,
   buildPumpFunTradeUrl,
   formatCompactUsd,
   formatPrice,

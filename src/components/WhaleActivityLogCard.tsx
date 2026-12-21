@@ -3,9 +3,12 @@ import {
   Activity,
   ArrowDownRight,
   ArrowUpRight,
+  ChevronDown,
   Clock,
   ExternalLink,
+  Filter,
   RefreshCw,
+  Repeat,
   Users,
   Zap,
 } from 'lucide-react';
@@ -31,7 +34,30 @@ interface WhaleActivityLogCardProps {
   onInspectMint?: (mint: string) => void;
 }
 
-type ActivitySideFilter = 'all' | 'early' | 'buy' | 'sell';
+type ActivitySideFilter = 'all' | 'buy' | 'sell' | 'repeat' | 'early';
+
+const FRESH_TX_HIGHLIGHT_MS = 12_000;
+
+function getActivityKey(tx: Pick<FollowedWhaleLiveActivityItem, 'walletAddress' | 'signature'>): string {
+  return `${tx.walletAddress.toLowerCase()}:${tx.signature}`;
+}
+
+function isRepeatAccumulationTx(item: FollowedWhaleLiveActivityItem): boolean {
+  if (normalizeActionSide(item) !== 'buy') return false;
+  return (
+    (typeof item.coinBuyCount === 'number' && item.coinBuyCount >= 2) ||
+    item.entryStage === 'past_early'
+  );
+}
+
+function isHighValueWhaleTx(item: FollowedWhaleLiveActivityItem): boolean {
+  return (
+    (typeof item.estimatedUsd === 'number' && item.estimatedUsd >= 1_000) ||
+    (typeof item.supplySharePct === 'number' && item.supplySharePct >= 0.5) ||
+    Boolean(item.isSignificantDump) ||
+    (typeof item.soldPortionPct === 'number' && item.soldPortionPct >= 50)
+  );
+}
 
 function normalizeActionSide(
   item: Pick<FollowedWhaleLiveActivityItem, 'tradeSide' | 'actionLabel'>
@@ -122,20 +148,35 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
   const [liveActivities, setLiveActivities] = useState<FollowedWhaleLiveActivityItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [sideFilter, setSideFilter] = useState<ActivitySideFilter>('all');
+  const [chainFilter, setChainFilter] = useState<string>('all');
+  const [freshTxKeys, setFreshTxKeys] = useState<Set<string>>(() => new Set());
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const inFlightRef = useRef(false);
+  const rateLimitUntilRef = useRef(0);
+  const hasInitialLoadRef = useRef(false);
+  const seenTxKeysRef = useRef<Set<string>>(new Set());
+  const freshTimersRef = useRef<Map<string, number>>(new Map());
 
   const fetchActivities = useCallback(async (forceRefresh = false) => {
     if (inFlightRef.current && !forceRefresh) return;
+    if (!forceRefresh && Date.now() < rateLimitUntilRef.current) return;
     inFlightRef.current = true;
-    if (forceRefresh) setLoading(true);
+    if (forceRefresh) {
+      rateLimitUntilRef.current = 0;
+      setLoading(true);
+    }
     try {
       const url = `/api/whales/follow/activity${forceRefresh ? '?refresh=1' : ''}`;
       const res = await fetch(url, {
         credentials: 'same-origin',
         headers: getSessionAuthHeaders(),
       });
+      if (res.status === 429) {
+        rateLimitUntilRef.current = Date.now() + 30_000;
+        return;
+      }
       if (!res.ok) return;
+      rateLimitUntilRef.current = 0;
       const json = (await res.json()) as {
         activities?: FollowedWhaleLiveActivityItem[];
         updatedAt?: string;
@@ -157,15 +198,32 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
   useEffect(() => {
     if (followedWhales.length === 0) {
       setLiveActivities([]);
+      hasInitialLoadRef.current = false;
+      seenTxKeysRef.current.clear();
+      setFreshTxKeys((prev) => (prev.size === 0 ? prev : new Set()));
+      for (const timer of freshTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      freshTimersRef.current.clear();
       return;
     }
     void fetchActivities(false);
     const interval = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void fetchActivities(false);
-    }, 5_000);
+    }, 10_000);
     return () => window.clearInterval(interval);
   }, [fetchActivities, followedWhales.length]);
+
+  useEffect(() => {
+    const timers = freshTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        window.clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
 
   // Combine inline followedWhales.recentActivities with live RPC activities, annotate Early (<=3 buys) vs Past Early (>3), newest first
   const mergedActivities = useMemo<FollowedWhaleLiveActivityItem[]>(() => {
@@ -238,31 +296,110 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
     );
   }, [followedWhales, liveActivities]);
 
-  // Last 10 transactions (optionally filtered by Early / Buy / Sell)
+  // Detect newly arriving live transactions after initial hydration for incoming pulse highlights
+  useEffect(() => {
+    if (mergedActivities.length === 0) return;
+
+    if (!hasInitialLoadRef.current) {
+      hasInitialLoadRef.current = true;
+      for (const item of mergedActivities) {
+        seenTxKeysRef.current.add(getActivityKey(item));
+      }
+      return;
+    }
+
+    const newlyArrived: string[] = [];
+    for (const item of mergedActivities) {
+      const key = getActivityKey(item);
+      if (!seenTxKeysRef.current.has(key)) {
+        seenTxKeysRef.current.add(key);
+        newlyArrived.push(key);
+      }
+    }
+
+    if (newlyArrived.length === 0) return;
+
+    setFreshTxKeys((prev) => {
+      const next = new Set(prev);
+      for (const key of newlyArrived) {
+        next.add(key);
+      }
+      return next;
+    });
+
+    for (const key of newlyArrived) {
+      const existingTimer = freshTimersRef.current.get(key);
+      if (existingTimer) window.clearTimeout(existingTimer);
+      const timer = window.setTimeout(() => {
+        freshTimersRef.current.delete(key);
+        setFreshTxKeys((prev) => {
+          if (!prev.has(key)) return prev;
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
+      }, FRESH_TX_HIGHLIGHT_MS);
+      freshTimersRef.current.set(key, timer);
+    }
+  }, [mergedActivities]);
+
+  const availableChains = useMemo(() => {
+    const chainMap = new Map<string, { id: string; label: string; count: number }>();
+    for (const item of mergedActivities) {
+      const meta = getPumpFunChainMeta(item.chainId, item.coinMint || item.walletAddress);
+      const existing = chainMap.get(meta.id);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        chainMap.set(meta.id, { id: meta.id, label: meta.label, count: 1 });
+      }
+    }
+    return Array.from(chainMap.values()).sort((a, b) => b.count - a.count);
+  }, [mergedActivities]);
+
+  // Reset chainFilter cleanly if its chain disappears from live activities
+  useEffect(() => {
+    if (chainFilter !== 'all' && !availableChains.some((c) => c.id === chainFilter)) {
+      setChainFilter('all');
+    }
+  }, [availableChains, chainFilter]);
+
+  const chainScopedActivities = useMemo(() => {
+    if (chainFilter === 'all') return mergedActivities;
+    return mergedActivities.filter((item) => {
+      const meta = getPumpFunChainMeta(item.chainId, item.coinMint || item.walletAddress);
+      return meta.id === chainFilter;
+    });
+  }, [mergedActivities, chainFilter]);
+
+  // Last 10 transactions filtered by active Chain and Activity Type dropdowns
   const visibleTransactions = useMemo(() => {
-    const filtered = mergedActivities.filter((item) => {
+    const filtered = chainScopedActivities.filter((item) => {
       if (sideFilter === 'all') return true;
       if (sideFilter === 'early') return getBuyEntryInfo(item).isEarly;
+      if (sideFilter === 'repeat') return isRepeatAccumulationTx(item);
       return normalizeActionSide(item) === sideFilter;
     });
     return filtered.slice(0, 10);
-  }, [mergedActivities, sideFilter]);
+  }, [chainScopedActivities, sideFilter]);
 
   const counts = useMemo(() => {
     let early = 0;
     let buy = 0;
     let sell = 0;
-    for (const item of mergedActivities) {
+    let repeat = 0;
+    for (const item of chainScopedActivities) {
       const side = normalizeActionSide(item);
       if (side === 'buy') {
         buy += 1;
         if (getBuyEntryInfo(item).isEarly) early += 1;
+        if (isRepeatAccumulationTx(item)) repeat += 1;
       } else if (side === 'sell') {
         sell += 1;
       }
     }
-    return { total: mergedActivities.length, early, buy, sell };
-  }, [mergedActivities]);
+    return { total: chainScopedActivities.length, early, buy, sell, repeat };
+  }, [chainScopedActivities]);
 
   return (
     <section
@@ -282,7 +419,7 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
             </span>
             <span className="inline-flex items-center gap-1.5 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              <span>LIVE · 5s Auto-RPC</span>
+              <span>LIVE · 10s Auto-RPC</span>
             </span>
           </div>
           <p className="text-xs text-slate-400">
@@ -292,53 +429,43 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Side Filter Tabs */}
-          <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-[#090D16] p-0.5">
-            <button
-              type="button"
-              onClick={() => setSideFilter('all')}
-              className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
-                sideFilter === 'all'
-                  ? 'bg-slate-800 text-slate-100'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
+          {/* Activity Type Filter Dropdown */}
+          <div className="relative inline-flex items-center">
+            <Filter className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-cyan-400" />
+            <select
+              aria-label="Filter whale activity by type"
+              value={sideFilter}
+              onChange={(e) => setSideFilter(e.target.value as ActivitySideFilter)}
+              className="appearance-none rounded-lg border border-slate-700 bg-[#090D16] py-1.5 pl-8 pr-7 font-mono text-[11px] font-medium text-slate-100 transition-colors hover:border-slate-500 focus:border-cyan-500/70 focus:outline-none cursor-pointer"
             >
-              All ({counts.total})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSideFilter('early')}
-              className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
-                sideFilter === 'early'
-                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-400/50'
-                  : 'text-slate-400 hover:text-emerald-300'
-              }`}
-            >
-              Early ≤3 ({counts.early})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSideFilter('buy')}
-              className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
-                sideFilter === 'buy'
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'text-slate-400 hover:text-emerald-300'
-              }`}
-            >
-              Buy ({counts.buy})
-            </button>
-            <button
-              type="button"
-              onClick={() => setSideFilter('sell')}
-              className={`rounded-md px-2.5 py-1 font-mono text-[11px] font-medium transition-colors ${
-                sideFilter === 'sell'
-                  ? 'bg-red-500/20 text-red-300'
-                  : 'text-slate-400 hover:text-red-300'
-              }`}
-            >
-              Sell ({counts.sell})
-            </button>
+              <option value="all">All Activity ({counts.total})</option>
+              <option value="buy">Buy ({counts.buy})</option>
+              <option value="sell">Sell ({counts.sell})</option>
+              <option value="repeat">Repeat Accumulation ({counts.repeat})</option>
+              <option value="early">Early ≤3 Buys ({counts.early})</option>
+            </select>
+            <ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-slate-400" />
           </div>
+
+          {/* Multi-Chain Filter Dropdown */}
+          {availableChains.length > 0 && (
+            <div className="relative inline-flex items-center">
+              <select
+                aria-label="Filter whale activity by chain"
+                value={chainFilter}
+                onChange={(e) => setChainFilter(e.target.value)}
+                className="appearance-none rounded-lg border border-slate-700 bg-[#090D16] py-1.5 pl-3 pr-7 font-mono text-[11px] font-medium text-slate-200 transition-colors hover:border-slate-500 focus:border-cyan-500/70 focus:outline-none cursor-pointer"
+              >
+                <option value="all">All Chains ({mergedActivities.length})</option>
+                {availableChains.map((chain) => (
+                  <option key={chain.id} value={chain.id}>
+                    {chain.label} ({chain.count})
+                  </option>
+                ))}
+              </select>
+              <ChevronDown className="pointer-events-none absolute right-2 h-3.5 w-3.5 text-slate-400" />
+            </div>
+          )}
 
           <button
             type="button"
@@ -383,11 +510,15 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
         </div>
       ) : visibleTransactions.length === 0 ? (
         <div className="rounded-xl border border-slate-800 bg-[#090D16] px-5 py-6 text-center text-xs text-slate-400">
-          {sideFilter === 'all'
+          {sideFilter === 'all' && chainFilter === 'all'
             ? 'Waiting for the latest on-chain transactions from followed whales...'
+            : sideFilter === 'repeat'
+            ? 'No repeat accumulation whale buys (2nd+ buy on the same token) found for the selected filter.'
             : sideFilter === 'early'
-            ? 'No early-stage whale buys (1st–3rd buy on a coin) found in the latest log yet.'
-            : `No ${sideFilter.toUpperCase()} transactions found in the latest log yet.`}
+            ? 'No early-stage whale buys (1st–3rd buy on a coin) found for the selected filter.'
+            : sideFilter === 'all'
+            ? 'No transactions found on the selected chain in the latest log yet.'
+            : `No ${sideFilter.toUpperCase()} transactions found for the selected filter yet.`}
         </div>
       ) : (
         <div className="overflow-x-auto rounded-xl border border-slate-800 bg-[#090D16]">
@@ -411,6 +542,11 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                 const isBuy = side === 'buy';
                 const isSell = side === 'sell';
                 const entryInfo = getBuyEntryInfo(tx);
+                const isRepeat = isRepeatAccumulationTx(tx);
+                const isHighValue = isHighValueWhaleTx(tx);
+                const isFresh = freshTxKeys.has(getActivityKey(tx));
+                const shouldPulseBuy = isBuy && (isFresh || isHighValue);
+                const shouldPulseSell = isSell && (isFresh || isHighValue || Boolean(tx.isSignificantDump));
                 const txChain = getPumpFunChainMeta(tx.chainId, tx.coinMint || tx.walletAddress);
                 const dexLabel = tx.coinMint ? getChainDexLabel(tx.chainId, tx.coinMint) : 'DEX';
                 const timeStr = tx.timestamp
@@ -425,7 +561,11 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                   <tr
                     key={`${tx.walletAddress}-${tx.signature}`}
                     className={`transition-colors ${
-                      entryInfo.isEarly
+                      isFresh && isBuy
+                        ? 'qv-whale-row-incoming-buy'
+                        : isFresh && isSell
+                        ? 'qv-whale-row-incoming-sell'
+                        : entryInfo.isEarly
                         ? 'bg-emerald-500/[0.07] hover:bg-emerald-500/[0.11]'
                         : isSell && tx.isSignificantDump
                         ? 'bg-red-500/[0.07] hover:bg-red-500/[0.11]'
@@ -435,37 +575,102 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                     }`}
                   >
                     <td className="px-4 py-2.5 whitespace-nowrap">
-                      {isBuy ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
-                          <ArrowUpRight className="h-3 w-3" />
-                          <span>Buy</span>
-                        </span>
-                      ) : isSell ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-red-500/40 bg-red-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-red-300">
-                          <ArrowDownRight className="h-3 w-3" />
-                          <span>Sell</span>
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800/70 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-300">
-                          <span>Transfer</span>
-                        </span>
-                      )}
+                      <div className="inline-flex items-center gap-1.5">
+                        {isBuy ? (
+                          <span
+                            className={`inline-flex items-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-emerald-300 ${
+                              isFresh
+                                ? 'qv-whale-pulse-buy-live border-emerald-400/80 bg-emerald-500/25 text-emerald-200'
+                                : shouldPulseBuy
+                                ? 'qv-whale-pulse-buy'
+                                : ''
+                            }`}
+                          >
+                            {shouldPulseBuy && (
+                              <span className="relative flex h-1.5 w-1.5 shrink-0">
+                                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-300" />
+                              </span>
+                            )}
+                            <ArrowUpRight className="h-3 w-3" />
+                            <span>Buy</span>
+                          </span>
+                        ) : isSell ? (
+                          <span
+                            className={`inline-flex items-center gap-1.5 rounded border border-red-500/40 bg-red-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-red-300 ${
+                              isFresh || tx.isSignificantDump
+                                ? 'qv-whale-pulse-sell-live border-red-400/85 bg-red-500/25 text-red-200'
+                                : shouldPulseSell
+                                ? 'qv-whale-pulse-sell'
+                                : ''
+                            }`}
+                          >
+                            {shouldPulseSell && (
+                              <span className="relative flex h-1.5 w-1.5 shrink-0">
+                                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-400 opacity-80" />
+                                <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-red-300" />
+                              </span>
+                            )}
+                            <ArrowDownRight className="h-3 w-3" />
+                            <span>Sell</span>
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800/70 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-300">
+                            <span>Transfer</span>
+                          </span>
+                        )}
+                        {isFresh && (
+                          <span className="rounded border border-cyan-400/60 bg-cyan-500/15 px-1 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wide text-cyan-200 animate-pulse">
+                            Live
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     <td className="px-4 py-2.5 whitespace-nowrap">
                       {entryInfo.isEarly ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-emerald-400/70 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.2)]">
-                          <Zap className="h-3 w-3 text-emerald-300" />
-                          <span>EARLY · #{entryInfo.buyCount ?? 1}/3</span>
-                        </span>
+                        <div className="inline-flex items-center gap-1.5">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded border border-emerald-400/70 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.2)] ${
+                              isFresh ? 'qv-whale-pulse-buy-live' : ''
+                            }`}
+                          >
+                            <Zap className="h-3 w-3 text-emerald-300" />
+                            <span>EARLY · #{entryInfo.buyCount ?? 1}/3</span>
+                          </span>
+                          {isRepeat && (
+                            <span
+                              className={`inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-200 ${
+                                isFresh || isHighValue ? 'qv-whale-pulse-repeat' : ''
+                              }`}
+                            >
+                              <Repeat className="h-2.5 w-2.5" />
+                              <span>Repeat</span>
+                            </span>
+                          )}
+                        </div>
                       ) : entryInfo.isPastEarly ? (
-                        <span className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
-                          <Clock className="h-3 w-3" />
-                          <span>PAST EARLY · #{entryInfo.buyCount ?? 4} (Late)</span>
+                        <span
+                          className={`inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200 ${
+                            isFresh || isHighValue ? 'qv-whale-pulse-repeat' : ''
+                          }`}
+                        >
+                          <Repeat className="h-3 w-3 text-amber-300" />
+                          <span>REPEAT · #{entryInfo.buyCount ?? 4} (Late)</span>
+                        </span>
+                      ) : isRepeat ? (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200 ${
+                            isFresh || isHighValue ? 'qv-whale-pulse-repeat' : ''
+                          }`}
+                        >
+                          <Repeat className="h-3 w-3 text-amber-300" />
+                          <span>REPEAT · #{entryInfo.buyCount ?? 2}</span>
                         </span>
                       ) : isSell ? (
-                        <span className="font-mono text-[10px] text-red-300/85">
-                          Exit / Sell
+                        <span className="inline-flex items-center gap-1 font-mono text-[10px] text-red-300/90">
+                          <Clock className="h-3 w-3 opacity-70" />
+                          <span>{tx.isSignificantDump ? 'Dump / Exit' : 'Exit / Sell'}</span>
                         </span>
                       ) : (
                         <span className="font-mono text-[10px] text-slate-500">--</span>
@@ -648,15 +853,23 @@ export const WhaleActivityLogCard: React.FC<WhaleActivityLogCardProps> = React.m
                         : '--'}
                     </td>
 
-                    <td
-                      className={`px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
-                        tx.solDelta >= 0 ? 'text-emerald-400' : 'text-red-400'
-                      }`}
-                    >
-                      {isValidEvmAddress(tx.walletAddress) && tx.solDelta === 0
-                        ? '--'
-                        : `${tx.solDelta >= 0 ? '+' : ''}${tx.solDelta.toFixed(3)} ${txChain.nativeSymbol}`}
-                    </td>
+                    {(() => {
+                      const solDelta =
+                        typeof tx.solDelta === 'number' && Number.isFinite(tx.solDelta)
+                          ? tx.solDelta
+                          : 0;
+                      return (
+                        <td
+                          className={`px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap ${
+                            solDelta >= 0 ? 'text-emerald-400' : 'text-red-400'
+                          }`}
+                        >
+                          {isValidEvmAddress(tx.walletAddress) && solDelta === 0
+                            ? '--'
+                            : `${solDelta >= 0 ? '+' : ''}${solDelta.toFixed(3)} ${txChain.nativeSymbol}`}
+                        </td>
+                      );
+                    })()}
 
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums text-slate-400 whitespace-nowrap">
                       {timeStr}

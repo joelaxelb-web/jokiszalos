@@ -2211,5 +2211,71 @@ export interface WhaleHeatmapResponse {
   cached?: boolean;
 }
 
+export type WhaleDeepOriginType =
+  | 'repeat_buyer'
+  | 'pre_window_buy'
+  | 'transfer_or_airdrop'
+  | 'window_buy'
+  | 'unknown';
+
+export type WhaleDeepDumpRiskTier =
+  | 'exited'
+  | 'critical'
+  | 'high'
+  | 'moderate'
+  | 'low'
+  | 'unknown';
+
+export interface WhaleDeepPositionItem {
+  walletAddress: string;
+  remainingTokens?: number;
+  remainingUsd?: number;
+  remainingSupplyPct?: number;
+  soldVsHeldPct?: number;
+  totalHistoryBuyCount: number;
+  totalHistorySellCount: number;
+  totalHistoryBuyTokens: number;
+  totalHistorySellTokens: number;
+  totalHistoryBuyUsd: number;
+  totalHistorySellUsd: number;
+  historyIncomingTransfers: number;
+  firstSeenAt?: string;
+  lastSeenAt?: string;
+  effectiveBuyCount: number;
+  isRepeatBuyer: boolean;
+  isSeller: boolean;
+  originType: WhaleDeepOriginType;
+  originLabel: string;
+  sellAllImpactPct: number;
+  estimatedPostDumpPriceUsd?: number;
+  dumpRiskTier: WhaleDeepDumpRiskTier;
+  dataSource: 'blockscout_onchain' | 'evm_rpc' | 'solana_rpc' | 'unavailable';
+}
+
+export interface WhaleDeepPositionsResponse {
+  chainId: string;
+  pairAddress: string;
+  tokenMint: string;
+  spotPriceUsd: number;
+  liquidityUsd: number;
+  totalSupply?: number;
+  positions: WhaleDeepPositionItem[];
+  summary: {
+    analyzedCount: number;
+    sellersWithRemainingCount: number;
+    sellersExitedCount: number;
+    repeatBuyersCount: number;
+    combinedSellerRemainingUsd: number;
+    combinedSellerRemainingSupplyPct: number;
+    combinedSellerSellAllImpactPct: number;
+    combinedRepeatBuyerRemainingUsd: number;
+    combinedRepeatBuyerRemainingSupplyPct: number;
+    combinedRepeatBuyerSellAllImpactPct: number;
+    combinedAllFlaggedRemainingUsd: number;
+    combinedAllFlaggedImpactPct: number;
+  };
+  fetchedAt: string;
+}
+
 
 

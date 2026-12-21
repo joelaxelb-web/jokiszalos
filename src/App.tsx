@@ -43,7 +43,6 @@ import {
   PUMPFUN_CHAIN_LIST,
   buildChainDexTradeUrl,
   buildChainExplorerTxUrl,
-  buildJupiterSwapUrl,
   buildMobileTradeDestinations,
   buildPumpFunTradeUrl,
   connectAndAuthenticateEvmWallet,
@@ -4800,11 +4799,6 @@ export default function App() {
 
   const dailyUnreadCount = useMemo(
     () => alerts.filter((a) => !a.read && a.alertKind !== 'swing_fib_oversold').length,
-    [alerts]
-  );
-
-  const swingAlertsCount = useMemo(
-    () => alerts.filter((a) => a.alertKind === 'swing_fib_oversold').length,
     [alerts]
   );
 

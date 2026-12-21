@@ -69,7 +69,6 @@ import type {
   WhaleClusterGraphNode,
   WhaleClusterLinkedWallet,
   WhaleClusterTxItem,
-  WhaleClusterWalletRole,
   WhaleDetectedEntityCluster,
   WhaleEarlyEntryConfig,
   WhaleEarlySafeCandidate,
@@ -4799,7 +4798,6 @@ function deriveRealWhaleMetricsFromTrades(input: {
   trackRecordLabel: 'Verified Smart Money' | 'Active Whale' | 'Large Trader';
 } {
   const buys = Math.max(0, input.buyCount);
-  const sells = Math.max(0, input.sellCount);
   const totalVol = Math.max(1, input.totalBuyUsd + input.totalSellUsd);
   const buyRatio = input.totalBuyUsd / totalVol;
   const repeatBonus = buys >= 3 ? 9 : buys >= 2 ? 5 : 0;
@@ -6999,6 +6997,261 @@ async function dispatchStaticApiFallback(
         (w) => !w.isNoiseEntity && (w.totalSellUsd >= whaleThresholdUsd || (w.sellCount > 0 && w.netBuyUsd < 0))
       ).length,
       updatedAt: new Date().toISOString(),
+    });
+  }
+
+  if (path === '/api/whales/deep-positions') {
+    let body: {
+      chainId?: string;
+      pairAddress?: string;
+      tokenMint?: string;
+      wallets?: Array<{
+        walletAddress?: string;
+        buyCount?: number;
+        sellCount?: number;
+        totalBuyUsd?: number;
+        totalSellUsd?: number;
+        isRoutineAccumulator?: boolean;
+      }>;
+    } = {};
+    try {
+      body = init?.body ? (JSON.parse(String(init.body)) as typeof body) : {};
+    } catch {
+      body = {};
+    }
+    const pairAddress = body.pairAddress?.trim() || '';
+    const rawChain = normalizeChainId(body.chainId || 'solana');
+    const rawTokenMint = body.tokenMint?.trim() || '';
+    const pairMeta = pairAddress
+      ? await resolveStaticDexPairMeta(pairAddress, rawChain).catch(() => null)
+      : null;
+    const chain = rawChain;
+    const tokenMint = rawTokenMint || pairMeta?.baseMint || '';
+    const spotPriceUsd = pairMeta?.priceUsd ?? 0;
+    const liquidityUsd = pairMeta?.liquidityUsd ?? 0;
+    const fdvEst = pairMeta?.fdv || pairMeta?.marketCap || 0;
+    let totalSupply: number | undefined =
+      fdvEst > 0 && spotPriceUsd > 0 ? fdvEst / spotPriceUsd : undefined;
+    const calcImpact = (sellUsd: number, liqUsd: number) => {
+      if (sellUsd <= 0 || liqUsd <= 0) return 0;
+      const pct = (sellUsd / (liqUsd / 2 + sellUsd)) * 100;
+      return Number(Math.min(99.9, pct).toFixed(pct < 1 ? 2 : 1));
+    };
+    const calcSupPct = (amt?: number, sup?: number) => {
+      if (typeof amt !== 'number' || typeof sup !== 'number' || sup <= 0 || amt < 0) return undefined;
+      const pct = Math.min(100, (amt / sup) * 100);
+      return Number(pct.toFixed(pct < 0.01 ? 6 : pct < 1 ? 4 : 3));
+    };
+
+    const isSol = chain === 'solana' || (tokenMint && isValidSolAddr(tokenMint));
+    const evmCfg = !isSol ? EVM_CHAIN_CONFIG[chain] : undefined;
+    const bsHosts: Record<string, string> = {
+      ethereum: 'https://eth.blockscout.com/api/v2',
+      base: 'https://base.blockscout.com/api/v2',
+      arbitrum: 'https://arbitrum.blockscout.com/api/v2',
+      polygon: 'https://polygon.blockscout.com/api/v2',
+      optimism: 'https://optimism.blockscout.com/api/v2',
+      elysium: 'https://blockscout.l1.elysiumchain.tech/api/v2',
+      ink: 'https://explorer.inkonchain.com/api/v2',
+    };
+    const bsBase = !isSol ? bsHosts[chain] || '' : '';
+    const targets = (body.wallets ?? []).filter((w) => w?.walletAddress).slice(0, 12);
+
+    const positions = await runWithConcurrency(targets, 3, async (w) => {
+      const addr = w.walletAddress!.trim();
+      const lowerAddr = addr.startsWith('0x') ? addr.toLowerCase() : addr;
+      let remainingTokens: number | undefined;
+      let historyBuyCount = 0;
+      let historySellCount = 0;
+      let historyBuyTokens = 0;
+      let historySellTokens = 0;
+      let historyIncomingTransfers = 0;
+      let dataSource: 'blockscout_onchain' | 'evm_rpc' | 'solana_rpc' | 'unavailable' = 'unavailable';
+      const sellCount = Number(w.sellCount ?? 0) || 0;
+      const buyCount = Number(w.buyCount ?? 0) || 0;
+      const totalSellUsd = Number(w.totalSellUsd ?? 0) || 0;
+      const isRoutine = Boolean(w.isRoutineAccumulator);
+
+      if (isSol && tokenMint && isValidSolAddr(tokenMint) && isValidSolAddr(addr)) {
+        try {
+          const r = await callSolanaPublicRpc<{
+            value?: Array<{ account?: { data?: { parsed?: { info?: { tokenAmount?: { uiAmount?: number | null; uiAmountString?: string } } } } } }>;
+          }>('getTokenAccountsByOwner', [addr, { mint: tokenMint }, { encoding: 'jsonParsed' }]);
+          let bal = 0;
+          for (const row of r.result?.value ?? []) {
+            const ta = row.account?.data?.parsed?.info?.tokenAmount;
+            bal += typeof ta?.uiAmount === 'number' ? ta.uiAmount : Number(ta?.uiAmountString ?? 0) || 0;
+          }
+          remainingTokens = Math.max(0, bal);
+          dataSource = 'solana_rpc';
+        } catch {
+          // ignore
+        }
+      } else if (!isSol && tokenMint && isValidEvmAddr(tokenMint) && isValidEvmAddr(addr)) {
+        const decCall = evmCfg?.rpcUrls?.[0]
+          ? baseFetch(evmCfg.rpcUrls[0], {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to: tokenMint, data: '0x313ce567' }, 'latest'] }),
+            }, 3000)
+              .then(async (r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+        const balCall = evmCfg?.rpcUrls?.[0]
+          ? baseFetch(evmCfg.rpcUrls[0], {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                jsonrpc: '2.0',
+                id: 2,
+                method: 'eth_call',
+                params: [{ to: tokenMint, data: `0x70a08231${lowerAddr.replace(/^0x/, '').padStart(64, '0')}` }, 'latest'],
+              }),
+            }, 3000)
+              .then(async (r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+        const bsCall = bsBase
+          ? baseFetch(`${bsBase}/addresses/${encodeURIComponent(addr)}/token-transfers?token=${encodeURIComponent(tokenMint)}&type=ERC-20`, undefined, 4000)
+              .then(async (r) => (r.ok ? r.json() : null))
+              .catch(() => null)
+          : Promise.resolve(null);
+        const [decJ, balJ, bsJ] = await Promise.all([decCall, balCall, bsCall]);
+        const decHex = (decJ as { result?: string } | null)?.result;
+        const dec = decHex && decHex.length >= 66 ? Number(BigInt(decHex.slice(0, 66))) : 18;
+        const div = Math.pow(10, Number.isFinite(dec) && dec >= 0 && dec <= 36 ? dec : 18);
+        const balHex = (balJ as { result?: string } | null)?.result;
+        if (balHex && balHex.length >= 66) {
+          remainingTokens = Math.max(0, Number(BigInt(balHex.slice(0, 66))) / div);
+          dataSource = 'evm_rpc';
+        }
+        const items = ((bsJ as { items?: Array<{ tx_hash?: string; from?: { hash?: string; is_contract?: boolean }; to?: { hash?: string; is_contract?: boolean }; total?: { value?: string; decimals?: string } }> } | null)?.items ?? []).slice(0, 40);
+        if (items.length > 0) {
+          dataSource = 'blockscout_onchain';
+          const buys = new Set<string>();
+          const sells = new Set<string>();
+          const xfers = new Set<string>();
+          const lp = pairAddress.toLowerCase();
+          for (const tr of items) {
+            const fL = (tr.from?.hash ?? '').toLowerCase();
+            const tL = (tr.to?.hash ?? '').toLowerCase();
+            const amt = Number(tr.total?.value ?? 0) / Math.pow(10, Number(tr.total?.decimals ?? dec));
+            const h = (tr.tx_hash || '').toLowerCase();
+            if (tL === lowerAddr && amt > 0) {
+              if (fL === lp || tr.from?.is_contract) {
+                historyBuyTokens += amt;
+                if (h) buys.add(h);
+              } else if (h) {
+                xfers.add(h);
+              }
+            } else if (fL === lowerAddr && amt > 0 && (tL === lp || tr.to?.is_contract)) {
+              historySellTokens += amt;
+              if (h) sells.add(h);
+            }
+          }
+          historyBuyCount = buys.size;
+          historySellCount = sells.size;
+          historyIncomingTransfers = xfers.size;
+        }
+      }
+
+      const remainingUsd = typeof remainingTokens === 'number' && spotPriceUsd > 0 ? Number((remainingTokens * spotPriceUsd).toFixed(2)) : undefined;
+      const remainingSupplyPct = calcSupPct(remainingTokens, totalSupply);
+      const effectiveBuyCount = Math.max(buyCount, historyBuyCount);
+      const isRepeatBuyer = effectiveBuyCount >= 2 || isRoutine;
+      const isSeller = sellCount > 0 || historySellCount > 0;
+      const sellAllImpactPct = typeof remainingUsd === 'number' ? calcImpact(remainingUsd, liquidityUsd) : 0;
+      const originType =
+        isRepeatBuyer && effectiveBuyCount >= 2
+          ? 'repeat_buyer'
+          : buyCount === 0 && historyBuyCount > 0
+          ? 'pre_window_buy'
+          : buyCount === 0 && historyIncomingTransfers > 0
+          ? 'transfer_or_airdrop'
+          : buyCount > 0
+          ? 'window_buy'
+          : 'unknown';
+      const originLabel =
+        originType === 'repeat_buyer'
+          ? `Repeat Buyer (${effectiveBuyCount}x Buy)`
+          : originType === 'pre_window_buy'
+          ? `Pre-Window Buy (${historyBuyCount}x)`
+          : originType === 'transfer_or_airdrop'
+          ? `Transfer / Airdrop (${historyIncomingTransfers}x In · No DEX Buy)`
+          : originType === 'window_buy'
+          ? `Window Buy (${buyCount}x)`
+          : 'History Unverified';
+      const dumpRiskTier =
+        typeof remainingTokens !== 'number'
+          ? 'unknown'
+          : remainingTokens <= 0.000001 || ((remainingUsd ?? 0) < 5 && isSeller)
+          ? 'exited'
+          : sellAllImpactPct >= 8 || (remainingSupplyPct ?? 0) >= 1.5 || (isSeller && sellAllImpactPct >= 3)
+          ? 'critical'
+          : sellAllImpactPct >= 3 || (remainingSupplyPct ?? 0) >= 0.5 || (isRepeatBuyer && (remainingUsd ?? 0) >= 500) || isSeller
+          ? 'high'
+          : (remainingUsd ?? 0) >= 100
+          ? 'moderate'
+          : 'low';
+      const totalHistorySellUsd = Number((historySellTokens * spotPriceUsd).toFixed(2));
+      const totalSoldRefUsd = Math.max(totalSellUsd, totalHistorySellUsd);
+      return {
+        walletAddress: lowerAddr,
+        remainingTokens,
+        remainingUsd,
+        remainingSupplyPct,
+        soldVsHeldPct:
+          typeof remainingUsd === 'number' && totalSoldRefUsd + remainingUsd > 0
+            ? Number(Math.min(100, (totalSoldRefUsd / (totalSoldRefUsd + remainingUsd)) * 100).toFixed(1))
+            : undefined,
+        totalHistoryBuyCount: historyBuyCount,
+        totalHistorySellCount: historySellCount,
+        totalHistoryBuyTokens: historyBuyTokens,
+        totalHistorySellTokens: historySellTokens,
+        totalHistoryBuyUsd: Number((historyBuyTokens * spotPriceUsd).toFixed(2)),
+        totalHistorySellUsd,
+        historyIncomingTransfers,
+        effectiveBuyCount,
+        isRepeatBuyer,
+        isSeller,
+        originType,
+        originLabel,
+        sellAllImpactPct,
+        estimatedPostDumpPriceUsd: spotPriceUsd > 0 && sellAllImpactPct > 0 ? spotPriceUsd * (1 - sellAllImpactPct / 100) : undefined,
+        dumpRiskTier,
+        dataSource,
+      };
+    });
+
+    const sellersRem = positions.filter((p) => p.isSeller && (p.remainingUsd ?? 0) >= 5 && p.dumpRiskTier !== 'exited');
+    const sellersExit = positions.filter((p) => p.isSeller && p.dumpRiskTier === 'exited');
+    const reps = positions.filter((p) => p.isRepeatBuyer && (p.remainingUsd ?? 0) >= 5 && p.dumpRiskTier !== 'exited');
+    const flagged = positions.filter((p) => (p.isSeller || p.isRepeatBuyer) && (p.remainingUsd ?? 0) >= 5 && p.dumpRiskTier !== 'exited');
+    const sumU = (a: typeof positions) => Number(a.reduce((s, x) => s + (x.remainingUsd ?? 0), 0).toFixed(2));
+    const sumP = (a: typeof positions) => Number(a.reduce((s, x) => s + (x.remainingSupplyPct ?? 0), 0).toFixed(3));
+    return jsonResponse({
+      chainId: chain,
+      pairAddress,
+      tokenMint,
+      spotPriceUsd,
+      liquidityUsd,
+      totalSupply,
+      positions,
+      summary: {
+        analyzedCount: positions.length,
+        sellersWithRemainingCount: sellersRem.length,
+        sellersExitedCount: sellersExit.length,
+        repeatBuyersCount: reps.length,
+        combinedSellerRemainingUsd: sumU(sellersRem),
+        combinedSellerRemainingSupplyPct: sumP(sellersRem),
+        combinedSellerSellAllImpactPct: calcImpact(sumU(sellersRem), liquidityUsd),
+        combinedRepeatBuyerRemainingUsd: sumU(reps),
+        combinedRepeatBuyerRemainingSupplyPct: sumP(reps),
+        combinedRepeatBuyerSellAllImpactPct: calcImpact(sumU(reps), liquidityUsd),
+        combinedAllFlaggedRemainingUsd: sumU(flagged),
+        combinedAllFlaggedImpactPct: calcImpact(sumU(flagged), liquidityUsd),
+      },
+      fetchedAt: new Date().toISOString(),
     });
   }
 

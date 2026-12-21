@@ -1,6 +1,4 @@
 import bs58 from 'bs58';
-import nacl from 'tweetnacl';
-import { verifyMessage, verifyTypedData } from 'ethers';
 import type { Transaction } from '@solana/web3.js';
 import {
   classifyEip6963WalletKind,

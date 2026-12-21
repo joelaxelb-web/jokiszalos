@@ -3,6 +3,55 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (function () {
+        function isMetaMaskExtError(message, stackOrFile) {
+          var msg = String(message || '');
+          var src = String(stackOrFile || '');
+          var isExt =
+            src.indexOf('chrome-extension://') !== -1 ||
+            src.indexOf('moz-extension://') !== -1 ||
+            src.indexOf('safari-extension://') !== -1 ||
+            src.indexOf('scripts/inpage.js') !== -1;
+          return isExt && /failed to connect to metamask/i.test(msg);
+        }
+        window.addEventListener(
+          'unhandledrejection',
+          function (event) {
+            var reason = event && event.reason;
+            var msg =
+              typeof reason === 'string'
+                ? reason
+                : reason && typeof reason.message === 'string'
+                ? reason.message
+                : String(reason || '');
+            var stack = reason && typeof reason.stack === 'string' ? reason.stack : '';
+            if (isMetaMaskExtError(msg, stack)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+        window.addEventListener(
+          'error',
+          function (event) {
+            var err = event && event.error;
+            var msg =
+              (event && event.message) ||
+              (err && typeof err.message === 'string' ? err.message : '');
+            var src =
+              (event && event.filename) ||
+              (err && typeof err.stack === 'string' ? err.stack : '');
+            if (isMetaMaskExtError(msg, src)) {
+              event.preventDefault();
+              event.stopImmediatePropagation();
+            }
+          },
+          true
+        );
+      })();
+    </script>
     <title>Quenvora — Multi-Chain Altcoin Analytics &amp; Real-Time Whale Radar</title>
     <meta name="description" content="Real-time multi-chain altcoin analytics, AI market sentiment, whale activity radar, Fibonacci swing setups, and Phantom plus EVM wallet authentication." />
     <meta property="og:title" content="Quenvora — Multi-Chain Altcoin Analytics & Whale Radar" />

@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
-  ArrowDownRight,
   ArrowUpRight,
   BarChart2,
   Bell,
@@ -342,17 +341,25 @@ export const WhaleWatcherList: React.FC<WhaleWatcherListProps> = ({
   }, [allAssignedTags, selectedTagFilter]);
 
   const lastActivitySigRef = useRef<string>('');
+  const activityRateLimitUntilRef = useRef(0);
 
   const fetchFollowActivity = useCallback(async (forceRefresh = false, silent = false) => {
     if (inFlightRef.current && !forceRefresh) return;
+    if (!forceRefresh && Date.now() < activityRateLimitUntilRef.current) return;
     inFlightRef.current = true;
+    if (forceRefresh) activityRateLimitUntilRef.current = 0;
     if (!silent) setLoadingActivity(true);
     try {
       const res = await fetch(
         `/api/whales/follow/activity${forceRefresh ? '?refresh=1' : ''}`,
         { credentials: 'same-origin', headers: getSessionAuthHeaders() }
       );
+      if (res.status === 429) {
+        activityRateLimitUntilRef.current = Date.now() + 30_000;
+        return;
+      }
       if (!res.ok) return;
+      activityRateLimitUntilRef.current = 0;
       const data = (await res.json()) as {
         activities?: FollowedWhaleLiveActivityItem[];
         updatedAt?: string;
@@ -406,7 +413,7 @@ export const WhaleWatcherList: React.FC<WhaleWatcherListProps> = ({
     const interval = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void fetchFollowActivity(false, true);
-    }, 5_000);
+    }, 10_000);
     return () => window.clearInterval(interval);
   }, [fetchFollowActivity, followedWhalesKey]);
 

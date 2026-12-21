@@ -183,7 +183,6 @@ const DEFAULT_SMART_ORDER_ROUTING: SmartOrderRoutingConfig = {
 
 export const TopWhales24hChartPanel: React.FC<TopWhales24hChartPanelProps> = React.memo(({
   selectedChain = 'all',
-  onSelectChain,
   followedWhales,
   copyStrategies,
   walletSolBalance = 0,

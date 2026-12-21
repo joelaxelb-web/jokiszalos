@@ -24,6 +24,42 @@
   "deliveryLogs": [],
   "recentServerAlerts": [
     {
+      "id": "srv-whale-6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN-1797746622673",
+      "mint": "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN",
+      "pairAddress": "3C5YE97HADPDxZehYq9Cis8AXr9aNyrUsczKzE1nDbW9",
+      "symbol": "TRUMP",
+      "name": "OFFICIAL TRUMP",
+      "dexId": "meteora",
+      "priceUsd": 0.7612,
+      "priceChange5m": 0,
+      "volume5m": 0,
+      "avg5mBaseline": 306.2775,
+      "spikeMultiplier": 1.5,
+      "buyRatio": 56.4,
+      "timestamp": "2026-12-20T06:03:42.673Z",
+      "read": false,
+      "alertKind": "whale_repeat_buy",
+      "note": "Whale MfDu...GVWa (Active Whale · WR 74%, 109x buys) · Buy Pressure 56% · Target +25%..+50%"
+    },
+    {
+      "id": "srv-whale-38M2z4UCfZEkUHFzD48vhKQhFhNyRGto8pZbLjNipump-1797746533903",
+      "mint": "38M2z4UCfZEkUHFzD48vhKQhFhNyRGto8pZbLjNipump",
+      "pairAddress": "FnHWfV49ywCtGCDTyf34AVN8BiXxcgXUKqLctkrkP1gQ",
+      "symbol": "JIMMY",
+      "name": "Jimmy Rustles",
+      "dexId": "pumpswap",
+      "priceUsd": 0.000197,
+      "priceChange5m": 0.62,
+      "volume5m": 694.96,
+      "avg5mBaseline": 623.6708333333333,
+      "spikeMultiplier": 1.5,
+      "buyRatio": 56.3,
+      "timestamp": "2026-12-20T06:02:13.903Z",
+      "read": false,
+      "alertKind": "whale_repeat_buy",
+      "note": "Whale DtVW...KeWx (Active Whale · WR 79%, 4x buys) · Buy Pressure 56% · Target +25%..+50%"
+    },
+    {
       "id": "srv-whale-7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr-1797735788826",
       "mint": "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
       "pairAddress": "FRhB8L7Y9Qq41qZXYLtC2nw8An1RJfLLxRF2x9RwLLMo",
@@ -436,43 +472,7 @@
       "read": false,
       "alertKind": "whale_early_safe",
       "note": "Pool 11h ago · Anti-Dump 94/100 · Whale WR 79% · Accumulated +$1,739 (34x buys) · E=+23.24% (TP +25%..+50%)"
-    },
-    {
-      "id": "srv-whale-44oR3fN9iKuuYVoDoTSsPm9wWDFGZ1BfmsnT7bAhpump-1797568489837",
-      "mint": "44oR3fN9iKuuYVoDoTSsPm9wWDFGZ1BfmsnT7bAhpump",
-      "pairAddress": "BHdg5uGFq8TknjxffQ2DQG2ZZH1Gz68txb7brVyZSwGe",
-      "symbol": "BITCAT",
-      "name": "Bitcoin Cat",
-      "dexId": "pumpswap",
-      "priceUsd": 0.0001824,
-      "priceChange5m": 1.33,
-      "volume5m": 560.35,
-      "avg5mBaseline": 686.4725,
-      "spikeMultiplier": 1.5,
-      "buyRatio": 60.6,
-      "timestamp": "2026-12-18T04:34:49.837Z",
-      "read": false,
-      "alertKind": "whale_repeat_buy",
-      "note": "Whale F7p3...gmNe (Active Whale · WR 79%, 27x buys) · Buy Pressure 61% · Target +25%..+50%"
-    },
-    {
-      "id": "srv-whale-6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN-1797568427122",
-      "mint": "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN",
-      "pairAddress": "Ckp1kwZqosaLU1h3zWtuaMBubyWM7LX3cxYezRVin7p2",
-      "symbol": "TRUMP",
-      "name": "OFFICIAL TRUMP",
-      "dexId": "orca",
-      "priceUsd": 0.7627,
-      "priceChange5m": 0.22,
-      "volume5m": 184.78,
-      "avg5mBaseline": 530.5475,
-      "spikeMultiplier": 1.5,
-      "buyRatio": 57.9,
-      "timestamp": "2026-12-18T04:33:47.122Z",
-      "read": false,
-      "alertKind": "whale_repeat_buy",
-      "note": "Whale 4CXY...BKQr (Active Whale · WR 75%, 22x buys) · Buy Pressure 58% · Target +25%..+50%"
     }
   ],
-  "lastTickAt": "2026-12-20T03:02:58.484Z"
+  "lastTickAt": "2026-12-20T06:03:36.631Z"
 }

@@ -17,7 +17,6 @@ import {
   formatMultiCalendarToday,
   getEventsTouchingCalendarMonth,
   getOfficialHolidaysForYear,
-  toLocalDateKey,
   type HolidayDesignPreference,
   type HolidayEventThemeId,
   type HolidayThemeId,
