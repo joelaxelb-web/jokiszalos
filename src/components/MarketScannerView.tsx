@@ -1637,7 +1637,7 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
           <div className="w-full min-w-0 space-y-1 xl:flex-1">
             <div className="flex items-start sm:items-center gap-2 text-xs font-semibold text-cyan-300">
               <Target className="h-4 w-4 shrink-0 mt-0.5 sm:mt-0" />
-              <span>
+              <span className="min-w-0 leading-snug text-balance">
                 Smart Entry Criteria · Oversold Coins (RSI &lt; 30) &amp; At Support/Demand (&le;2%)
               </span>
             </div>

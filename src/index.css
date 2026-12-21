@@ -94,6 +94,57 @@
     flex-wrap: wrap;
     row-gap: 0.25rem;
   }
+
+  /* Automatic UI typography & layout self-repair system */
+  main h1,
+  main h2,
+  main h3,
+  main h4,
+  main p {
+    word-break: normal;
+    overflow-wrap: break-word;
+  }
+
+  [data-qv-auto-stack='true'] {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    flex-wrap: nowrap !important;
+    gap: 0.625rem !important;
+  }
+
+  [data-qv-auto-stack='true'] > * {
+    max-width: 100% !important;
+    flex: 0 0 auto !important;
+    min-width: 0 !important;
+    margin-left: 0 !important;
+  }
+
+  [data-qv-auto-stack='true'] > :is(div, section, article, form, p, h1, h2, h3, h4, ul, ol) {
+    width: 100% !important;
+  }
+
+  [data-qv-auto-stack='true'] > :is(button, a, span) {
+    width: fit-content !important;
+    align-self: flex-start !important;
+  }
+
+  [data-qv-auto-stack='true'] .whitespace-nowrap:not(button):not(a),
+  [data-qv-auto-unwrap='true'] {
+    white-space: normal !important;
+    word-break: normal !important;
+    overflow-wrap: break-word !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+  }
+
+  [data-qv-auto-unwrap='true'] {
+    display: block !important;
+    width: 100% !important;
+  }
+
+  [data-qv-hide-dot='true'] {
+    display: none !important;
+  }
 }
 
 .btn-primary {

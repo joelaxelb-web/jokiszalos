@@ -1193,7 +1193,7 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => onOpenFullChart(activeCandidate)}
@@ -1231,7 +1231,7 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
                       type="button"
                       disabled={analyzingAi}
                       onClick={handleAnalyzeWhale2x}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 sm:ml-auto"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 xl:ml-auto"
                     >
                       {analyzingAi ? (
                         <RefreshCw className="h-3.5 w-3.5 animate-spin shrink-0" />

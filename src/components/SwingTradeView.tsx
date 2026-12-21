@@ -3297,10 +3297,10 @@ export const SwingTradeView: React.FC<SwingTradeViewProps> = ({
       <section className="rounded-xl border border-slate-800 bg-[#0F1623] p-4 sm:p-5 space-y-4">
         <div className="flex flex-col gap-3.5 border-b border-slate-800/80 pb-3.5 xl:flex-row xl:items-start xl:justify-between">
           <div className="space-y-1 w-full min-w-0 xl:flex-1">
-            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-100">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold leading-snug text-slate-100">
               <Target className="h-4 w-4 text-emerald-400 shrink-0" />
-              <span>Two-Way Swing Fib (Long &amp; Short) · Auto Trend Detection</span>
-              <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+              <span className="text-balance">Two-Way Swing Fib (Long &amp; Short) · Auto Trend Detection</span>
+              <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-cyan-300 whitespace-nowrap">
                 Bullish Low→High · Bearish High→Low
               </span>
             </div>
@@ -3715,14 +3715,14 @@ export const SwingTradeView: React.FC<SwingTradeViewProps> = ({
           >
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
               <div className="space-y-0.5 w-full min-w-0 lg:flex-1">
-                <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-100">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-semibold leading-snug text-slate-100">
                   <Zap className="h-4 w-4 text-yellow-400 shrink-0" />
-                  <span>Golden Pocket Detector (Fib 0.618 + Volume Surge)</span>
-                  <span className="rounded border border-yellow-500/40 bg-yellow-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-yellow-200 tabular-nums">
+                  <span className="text-balance">Golden Pocket Detector (Fib 0.618 + Volume Surge)</span>
+                  <span className="rounded border border-yellow-500/40 bg-yellow-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-yellow-200 tabular-nums whitespace-nowrap">
                     {goldenPocketAlerts.length} Signals Detected
                   </span>
                 </div>
-                <p className="text-xs text-slate-400">
+                <p className="text-xs leading-relaxed text-slate-400">
                   Monitors bounces directly at <strong className="text-yellow-300">Fibonacci 0.618</strong> with volume surges, distinguishing healthy bounces vs{' '}
                   <strong className="text-amber-300">massive sell volume (trend break or fakeout risk)</strong> via staged AI analysis <strong className="text-cyan-300">1D → 4H → 30m → 15m → 5m → 1m</strong>.
                 </p>
@@ -3732,7 +3732,7 @@ export const SwingTradeView: React.FC<SwingTradeViewProps> = ({
                   type="button"
                   onClick={() => void runGoldenPocketAiAnalysis(selectedCandidate.symbol)}
                   disabled={gpAiLoading}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-1.5 self-start lg:self-auto rounded-lg border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <Cpu className={`h-3.5 w-3.5 ${gpAiLoading ? 'animate-spin' : ''}`} />
                   <span>

@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import bs58 from 'bs58';
 import nacl from 'tweetnacl';
 import { verifyMessage, verifyTypedData } from 'ethers';
@@ -15841,12 +15840,19 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
 
   let whaleEarlyConfig: StoredWhaleEarlyConfig = loadWhaleEarlyConfig();
 
-  function atomicWriteJsonFile(filePath: string, payload: unknown): void {
+  function atomicWriteJsonFile(
+    filePath: string,
+    payload: unknown,
+    options?: { compact?: boolean }
+  ): void {
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     try {
-      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o644 });
+      const serialized = options?.compact
+        ? JSON.stringify(payload)
+        : JSON.stringify(payload, null, 2);
+      fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o644 });
       fs.renameSync(tmpPath, filePath);
       try {
         fs.chmodSync(filePath, 0o644);
@@ -28087,11 +28093,15 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         const sorted = Array.from(xNewsArchiveMap.values())
           .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
           .slice(0, NEWS_ARCHIVE_MAX_ITEMS);
-        atomicWriteJsonFile(NEWS_ARCHIVE_FILE_PATH, {
-          updatedAt: new Date(lastNewsRssRefreshedAt || Date.now()).toISOString(),
-          archiveSize: sorted.length,
-          items: sorted,
-        });
+        atomicWriteJsonFile(
+          NEWS_ARCHIVE_FILE_PATH,
+          {
+            updatedAt: new Date(lastNewsRssRefreshedAt || Date.now()).toISOString(),
+            archiveSize: sorted.length,
+            items: sorted,
+          },
+          { compact: true }
+        );
       } catch {
         // Ignore non-writable filesystem errors
       }
@@ -31736,11 +31746,21 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
     void fetchXCryptoWirePool(true).catch(() => null);
   }, 10 * 60_000);
 
-  // Start persistent 24/7 background monitor loop (3-second fast price/volume alerts + 15s heavy RPC scans)
+  // Start persistent 24/7 background monitor loop (3s when Telegram alerts are active, 20s idle)
+  let lastIdleMonitorTickAt = 0;
   setTimeout(() => {
+    lastIdleMonitorTickAt = Date.now();
     void runTelegramMonitorTick();
-  }, 4000);
+  }, 10_000);
   setInterval(() => {
+    const hasActiveTelegram = Boolean(
+      getTelegramBotToken() && telegramSubscription.enabled && telegramSubscription.chatId.trim()
+    );
+    const now = Date.now();
+    if (!hasActiveTelegram && now - lastIdleMonitorTickAt < 20_000) {
+      return;
+    }
+    lastIdleMonitorTickAt = now;
     void runTelegramMonitorTick();
   }, 3_000);
 
@@ -31792,6 +31812,7 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
       }
       next();
     });
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

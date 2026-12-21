@@ -647,11 +647,11 @@ export const WalletPortfolioView: React.FC<WalletPortfolioViewProps> = ({
         {refreshError && !refreshing && (
           <div
             role="alert"
-            className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-100"
+            className="mt-4 flex flex-col gap-3 rounded-lg border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 md:flex-row md:items-center md:justify-between"
           >
-            <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <div className="flex items-start gap-2.5 min-w-0 md:flex-1">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-              <div className="space-y-0.5">
+              <div className="min-w-0 space-y-0.5">
                 <p className="font-semibold text-amber-200">
                   {/(phantom|solflare|bitget|extension|signature|iframe|ekstensi|tanda tangan)/i.test(refreshError)
                     ? 'Extension Wallet Connection Issue'
@@ -660,7 +660,7 @@ export const WalletPortfolioView: React.FC<WalletPortfolioViewProps> = ({
                 <p className="leading-relaxed text-amber-100/90">{refreshError}</p>
               </div>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 md:shrink-0">
               {getWalletEnvironmentDiagnostics().inIframe &&
                 /(phantom|solflare|bitget|extension|iframe|ekstensi)/i.test(refreshError) && (
                   <a

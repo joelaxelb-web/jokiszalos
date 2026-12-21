@@ -115,44 +115,44 @@ export const TokenChartPanel: React.FC<TokenChartPanelProps> = ({
   return (
     <div className="space-y-3 min-w-0">
       {mint && (
-        <div className="flex flex-col gap-2.5 lg:flex-row lg:flex-wrap lg:items-center lg:justify-between rounded-lg border border-slate-800 bg-[#0F1623] px-3 py-2.5 min-w-0 overflow-hidden">
-          <div className="flex items-start sm:items-center gap-2 text-[11px] leading-snug text-slate-300 min-w-0 lg:flex-1">
-            <ShieldCheck className="mt-0.5 sm:mt-0 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+        <div className="flex flex-col gap-2.5 rounded-lg border border-slate-800 bg-[#0F1623] px-3.5 py-2.5 min-w-0">
+          <div className="flex items-start gap-2 text-[11px] leading-snug text-slate-300 min-w-0 w-full">
+            <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
             <span
-              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold shrink-0 ${chainMeta.badgeClass}`}
+              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold shrink-0 whitespace-nowrap ${chainMeta.badgeClass}`}
             >
               {chainMeta.shortLabel}
             </span>
-            <span className="min-w-0 break-words">
+            <span className="min-w-0 flex-1 text-balance">
               TradingView Chart for <strong className="text-slate-100">{symbol}</strong> · Buy/sell execution remains manual for wallet safety
             </span>
           </div>
-          <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto max-w-full min-w-0">
+          <div className="flex flex-wrap items-center gap-2 w-full min-w-0">
             <a
               href={buildChainDexTradeUrl({ action: 'buy', mint, pairAddress, chainId, dexUrl })}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors max-w-full min-w-0"
+              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap shrink-0"
             >
-              <span className="truncate">Buy {symbol} on {dexLabel}</span>
+              <span>Buy {symbol} on {dexLabel}</span>
               <ExternalLink className="h-3 w-3 shrink-0" />
             </a>
             <a
               href={buildChainDexTradeUrl({ action: 'sell', mint, pairAddress, chainId, dexUrl })}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-[11px] font-semibold text-red-300 hover:bg-red-500/25 transition-colors max-w-full min-w-0"
+              className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-[11px] font-semibold text-red-300 hover:bg-red-500/25 transition-colors whitespace-nowrap shrink-0"
             >
-              <span className="truncate">Sell {symbol} on {dexLabel}</span>
+              <span>Sell {symbol} on {dexLabel}</span>
               <ExternalLink className="h-3 w-3 shrink-0" />
             </a>
             <a
               href={buildPumpFunTradeUrl(mint, chainId)}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors max-w-full min-w-0"
+              className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors whitespace-nowrap shrink-0"
             >
-              <span className="truncate">Trade {symbol} on Pump.fun</span>
+              <span>Trade {symbol} on Pump.fun</span>
               <ExternalLink className="h-3 w-3 shrink-0" />
             </a>
             {dexUrl && (

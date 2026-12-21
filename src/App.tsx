@@ -97,6 +97,7 @@ import {
   writeStoredHolidayPreference,
   type HolidayDesignPreference,
 } from './utils/festiveTheme';
+import { installAutoLayoutGuard } from './utils/autoLayoutGuard';
 import type { ChartFibonacciOverlayLevels } from './components/LightweightTokenChart';
 
 const WalletAuthView = React.lazy(() =>
@@ -780,6 +781,8 @@ export default function App() {
   useEffect(() => {
     applyHolidayThemeToDocument(holidayTheme);
   }, [holidayTheme]);
+
+  useEffect(() => installAutoLayoutGuard(), []);
 
   const handleToggleHolidayPreference = useCallback((nextPref: HolidayDesignPreference) => {
     setHolidayPreference(nextPref);

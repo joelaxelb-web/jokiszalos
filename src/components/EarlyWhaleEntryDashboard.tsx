@@ -1150,16 +1150,16 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
 
             {/* Dedicated Newly Released Coins Section (Strict Selection + 25%–50% Upside) */}
             <div className="space-y-3 border-t border-slate-800/80 pt-4">
-              <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
-                <div className="w-full min-w-0 sm:flex-1">
-                  <h3 className="font-display text-sm font-semibold text-slate-100">
+              <div className="flex flex-col gap-1.5 lg:flex-row lg:items-center lg:justify-between">
+                <div className="w-full min-w-0 lg:flex-1">
+                  <h3 className="font-display text-sm font-semibold leading-snug text-slate-100 text-balance">
                     Newly Released Tokens · +25%–50% Upside Potential (Strict Selection)
                   </h3>
-                  <p className="text-[11px] text-slate-400">
+                  <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
                     Real-time pool scan (&le;72h, Liq &ge;$10K, Cap &le;$2.5M) requiring rising 5m momentum (+0.8%..+32%, Buy &ge;52%), Jupiter routable (&le;3% impact), WR &ge;70%, Anti-Rug &ge;72, PF &ge;1.5x, &amp; EV &ge;+10% (+25%–50% target)
                   </p>
                 </div>
-                <span className="font-mono text-xs text-emerald-300 tabular-nums shrink-0">
+                <span className="font-mono text-xs text-emerald-300 tabular-nums lg:shrink-0 whitespace-nowrap">
                   {visibleNewlyReleasedEntries.length} passed strict filter
                 </span>
               </div>
