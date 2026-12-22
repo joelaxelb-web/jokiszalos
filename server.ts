@@ -15840,10 +15840,110 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
 
   let whaleEarlyConfig: StoredWhaleEarlyConfig = loadWhaleEarlyConfig();
 
+  function stripCdataAndHtmlText(raw: string): string {
+    return raw
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function safeIsoTimestamp(raw: unknown, fallbackIso?: string): { value: string; repaired: boolean } {
+    const fallback = fallbackIso ?? new Date().toISOString();
+    if (typeof raw !== 'string' || !raw.trim()) {
+      return { value: fallback, repaired: true };
+    }
+    const parsed = Date.parse(raw);
+    if (!Number.isFinite(parsed)) {
+      return { value: fallback, repaired: true };
+    }
+    const now = Date.now();
+    const clamped = parsed > now + 15 * 60_000 ? now : parsed;
+    return {
+      value: new Date(clamped).toISOString(),
+      repaired: clamped !== parsed,
+    };
+  }
+
+  function safeReadJsonWithRepair<T>(
+    filePath: string
+  ): { data: T | null; repaired: boolean; source: 'primary' | 'backup' | 'missing' | 'corrupt' } {
+    const tryParse = (rawInput: string): { ok: true; data: T; cleaned: boolean } | { ok: false } => {
+      let text = rawInput;
+      let cleaned = false;
+      if (text.charCodeAt(0) === 0xfeff) {
+        text = text.slice(1);
+        cleaned = true;
+      }
+      if (text.includes('\0')) {
+        text = text.replace(/\0/g, '');
+        cleaned = true;
+      }
+      text = text.trim();
+      if (!text) return { ok: false };
+      try {
+        return { ok: true, data: JSON.parse(text) as T, cleaned };
+      } catch {
+        // Attempt structural salvage if trailing/leading garbage exists
+        const firstObj = text.indexOf('{');
+        const firstArr = text.indexOf('[');
+        const start =
+          firstObj === -1 ? firstArr : firstArr === -1 ? firstObj : Math.min(firstObj, firstArr);
+        const lastObj = text.lastIndexOf('}');
+        const lastArr = text.lastIndexOf(']');
+        const end = Math.max(lastObj, lastArr);
+        if (start >= 0 && end > start) {
+          try {
+            return {
+              ok: true,
+              data: JSON.parse(text.slice(start, end + 1)) as T,
+              cleaned: true,
+            };
+          } catch {
+            return { ok: false };
+          }
+        }
+        return { ok: false };
+      }
+    };
+
+    const backupPath = `${filePath}.bak`;
+    const primaryExists = fs.existsSync(filePath);
+    if (primaryExists) {
+      try {
+        const raw = fs.readFileSync(filePath, 'utf8');
+        const res = tryParse(raw);
+        if (res.ok) {
+          return { data: res.data, repaired: res.cleaned, source: 'primary' };
+        }
+      } catch {
+        // Fall through to backup recovery
+      }
+    }
+
+    if (fs.existsSync(backupPath)) {
+      try {
+        const rawBak = fs.readFileSync(backupPath, 'utf8');
+        const resBak = tryParse(rawBak);
+        if (resBak.ok) {
+          return { data: resBak.data, repaired: true, source: 'backup' };
+        }
+      } catch {
+        // Ignore corrupt backup
+      }
+    }
+
+    return {
+      data: null,
+      repaired: primaryExists,
+      source: primaryExists ? 'corrupt' : 'missing',
+    };
+  }
+
   function atomicWriteJsonFile(
     filePath: string,
     payload: unknown,
-    options?: { compact?: boolean }
+    options?: { compact?: boolean; backup?: boolean }
   ): void {
     const dir = path.dirname(filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
@@ -15852,7 +15952,28 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       const serialized = options?.compact
         ? JSON.stringify(payload)
         : JSON.stringify(payload, null, 2);
+      // Verify serialized string is valid JSON before replacing live file
+      if (!serialized || (serialized[0] !== '{' && serialized[0] !== '[')) {
+        throw new Error('Refusing to write non-container JSON payload.');
+      }
       fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o644 });
+      if (options?.backup && fs.existsSync(filePath)) {
+        try {
+          const existingRaw = fs.readFileSync(filePath, 'utf8').trim();
+          if (existingRaw) {
+            JSON.parse(existingRaw);
+            const bakPath = `${filePath}.bak`;
+            fs.copyFileSync(filePath, bakPath);
+            try {
+              fs.chmodSync(bakPath, 0o644);
+            } catch {
+              // Ignore chmod failure on unsupported fs
+            }
+          }
+        } catch {
+          // Do not overwrite backup with corrupt primary file
+        }
+      }
       fs.renameSync(tmpPath, filePath);
       try {
         fs.chmodSync(filePath, 0o644);
@@ -16534,28 +16655,40 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       'test',
     ]);
     const out: StoredTelegramLog[] = [];
+    const seenIds = new Set<string>();
     for (const item of raw) {
       if (!item || typeof item !== 'object') continue;
       const log = item as Partial<StoredTelegramLog>;
       if (typeof log.id !== 'string' || !log.id.trim()) continue;
+      const cleanId = log.id.trim().slice(0, 64);
+      if (seenIds.has(cleanId)) continue;
+      seenIds.add(cleanId);
       const kind =
         typeof log.kind === 'string' && allowedKinds.has(log.kind)
           ? (log.kind as StoredTelegramLog['kind'])
           : 'test';
+      const sentAtCheck = safeIsoTimestamp(log.sentAt);
       out.push({
-        id: log.id.trim().slice(0, 64),
+        id: cleanId,
         kind,
-        symbol: typeof log.symbol === 'string' ? log.symbol.trim().slice(0, 32) : 'TOKEN',
+        symbol:
+          typeof log.symbol === 'string'
+            ? stripCdataAndHtmlText(log.symbol).slice(0, 32) || 'TOKEN'
+            : 'TOKEN',
         messagePreview:
           typeof log.messagePreview === 'string'
-            ? log.messagePreview.replace(/bot\d+:[A-Za-z0-9_-]+/g, '[redacted]').trim().slice(0, 180)
+            ? stripCdataAndHtmlText(log.messagePreview)
+                .replace(/bot\d+:[A-Za-z0-9_-]+/g, '[redacted]')
+                .slice(0, 180)
             : '',
         status: log.status === 'failed' ? 'failed' : 'sent',
         error:
           typeof log.error === 'string' && log.error.trim()
-            ? log.error.replace(/bot\d+:[A-Za-z0-9_-]+/g, '[redacted]').trim().slice(0, 140)
+            ? stripCdataAndHtmlText(log.error)
+                .replace(/bot\d+:[A-Za-z0-9_-]+/g, '[redacted]')
+                .slice(0, 140)
             : undefined,
-        sentAt: typeof log.sentAt === 'string' ? log.sentAt : new Date().toISOString(),
+        sentAt: sentAtCheck.value,
       });
       if (out.length >= 15) break;
     }
@@ -16580,12 +16713,16 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       'swing_fib_oversold',
     ]);
     const out: StoredServerAlert[] = [];
+    const seenIds = new Set<string>();
     for (const item of raw) {
       if (!item || typeof item !== 'object') continue;
       const a = item as Partial<StoredServerAlert>;
       if (typeof a.id !== 'string' || !a.id.trim() || typeof a.mint !== 'string' || !a.mint.trim()) {
         continue;
       }
+      const cleanId = a.id.trim().slice(0, 96);
+      if (seenIds.has(cleanId)) continue;
+      seenIds.add(cleanId);
       const alertKind =
         typeof a.alertKind === 'string' && allowedKinds.has(a.alertKind)
           ? (a.alertKind as StoredServerAlert['alertKind'])
@@ -16596,12 +16733,15 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           alertKind === 'followed_whale_activity' ||
           alertKind === 'early_whale_entry' ||
           alertKind === 'copy_trade_signal');
-      const rawDexId = typeof a.dexId === 'string' ? a.dexId.trim().slice(0, 32) : 'dex';
+      const rawDexId =
+        typeof a.dexId === 'string'
+          ? stripCdataAndHtmlText(a.dexId).slice(0, 32) || 'dex'
+          : 'dex';
       const dexLower = rawDexId.toLowerCase();
       const rawMint = a.mint.trim().slice(0, 64);
       const inferredChainId =
         typeof a.chainId === 'string' && a.chainId.trim()
-          ? a.chainId.trim().toLowerCase().slice(0, 24)
+          ? a.chainId.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 24) || 'solana'
           : dexLower.includes('pancake')
           ? 'bsc'
           : dexLower.includes('aerodrome') || dexLower.includes('baseswap')
@@ -16621,23 +16761,26 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           : 'solana';
       const sanitizedNote =
         typeof a.note === 'string'
-          ? (stripWalletPii
-              ? a.note.replace(/\bWhale\s+[A-Za-z0-9]{3,8}\.\.\.[A-Za-z0-9]{3,8}\b/gi, 'Tracked Whale')
-              : a.note
-            )
-              .trim()
-              .slice(0, 220)
+          ? stripCdataAndHtmlText(
+              stripWalletPii
+                ? a.note.replace(/\bWhale\s+[A-Za-z0-9]{3,8}\.\.\.[A-Za-z0-9]{3,8}\b/gi, 'Tracked Whale')
+                : a.note
+            ).slice(0, 220)
           : undefined;
+      const tsCheck = safeIsoTimestamp(a.timestamp);
       out.push({
-        id: a.id.trim().slice(0, 96),
+        id: cleanId,
         chainId: inferredChainId,
         mint: rawMint,
-        pairAddress: typeof a.pairAddress === 'string' ? a.pairAddress.slice(0, 64) : undefined,
-        symbol: typeof a.symbol === 'string' ? a.symbol.trim().slice(0, 24) : 'TOKEN',
+        pairAddress: typeof a.pairAddress === 'string' ? a.pairAddress.trim().slice(0, 64) : undefined,
+        symbol:
+          typeof a.symbol === 'string'
+            ? stripCdataAndHtmlText(a.symbol).slice(0, 24) || 'TOKEN'
+            : 'TOKEN',
         name: hasPrivateWhaleDetails
           ? 'Tracked Wallet Activity'
           : typeof a.name === 'string'
-          ? a.name.trim().slice(0, 64)
+          ? stripCdataAndHtmlText(a.name).slice(0, 64) || 'Token Alert'
           : 'Token Alert',
         dexId: rawDexId,
         priceUsd: typeof a.priceUsd === 'number' && Number.isFinite(a.priceUsd) ? a.priceUsd : 0,
@@ -16646,13 +16789,13 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         avg5mBaseline: typeof a.avg5mBaseline === 'number' && Number.isFinite(a.avg5mBaseline) ? a.avg5mBaseline : 0,
         spikeMultiplier: typeof a.spikeMultiplier === 'number' && Number.isFinite(a.spikeMultiplier) ? a.spikeMultiplier : 1,
         buyRatio: typeof a.buyRatio === 'number' && Number.isFinite(a.buyRatio) ? a.buyRatio : 50,
-        timestamp: typeof a.timestamp === 'string' ? a.timestamp : new Date().toISOString(),
+        timestamp: tsCheck.value,
         read: Boolean(a.read),
         alertKind,
         note: hasPrivateWhaleDetails ? 'Protected activity alert' : sanitizedNote,
         tradeSide: a.tradeSide === 'buy' || a.tradeSide === 'sell' || a.tradeSide === 'transfer' ? a.tradeSide : undefined,
         walletAddress: stripWalletPii ? undefined : typeof a.walletAddress === 'string' ? a.walletAddress.trim().slice(0, 64) : undefined,
-        walletLabel: stripWalletPii ? undefined : typeof a.walletLabel === 'string' ? a.walletLabel.trim().slice(0, 48) : undefined,
+        walletLabel: stripWalletPii ? undefined : typeof a.walletLabel === 'string' ? stripCdataAndHtmlText(a.walletLabel).slice(0, 48) : undefined,
         whaleEstimatedUsd:
           typeof a.whaleEstimatedUsd === 'number' && Number.isFinite(a.whaleEstimatedUsd)
             ? a.whaleEstimatedUsd
@@ -16706,12 +16849,16 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       lastTickAt: null,
     };
 
+    let repairedTelegramOnLoad = false;
     try {
-      if (fs.existsSync(TELEGRAM_STORE_PATH)) {
-        const raw = fs.readFileSync(TELEGRAM_STORE_PATH, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<StoredTelegramSubscription> & {
-          encryptedVault?: unknown;
-        };
+      const readRes = safeReadJsonWithRepair<
+        Partial<StoredTelegramSubscription> & { encryptedVault?: unknown }
+      >(TELEGRAM_STORE_PATH);
+      if (readRes.repaired || readRes.source === 'backup' || readRes.source === 'corrupt') {
+        repairedTelegramOnLoad = true;
+      }
+      if (readRes.data && typeof readRes.data === 'object' && !Array.isArray(readRes.data)) {
+        const parsed = readRes.data;
         const vaultData = parsed.encryptedVault
           ? decryptVaultJson<{ chatId?: string; ownerWalletKey?: string }>(parsed.encryptedVault)
           : null;
@@ -16731,8 +16878,38 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
               isValidSupportedTokenAddress(parsed.ownerWalletKey)
             ? normalizeProfileWalletKey(parsed.ownerWalletKey)
             : undefined;
+        const rawAlertsLen = Array.isArray(parsed.recentServerAlerts)
+          ? parsed.recentServerAlerts.length
+          : 0;
+        const cleanAlerts = sanitizeStoredServerAlertsForPersistence(
+          parsed.recentServerAlerts,
+          false
+        );
+        const cleanLogs = sanitizeTelegramDeliveryLogs(parsed.deliveryLogs);
+        if (
+          rawAlertsLen !== cleanAlerts.length ||
+          (Array.isArray(parsed.deliveryLogs) && parsed.deliveryLogs.length !== cleanLogs.length) ||
+          (parsed.lastTickAt !== null &&
+            parsed.lastTickAt !== undefined &&
+            !Number.isFinite(Date.parse(String(parsed.lastTickAt)))) ||
+          (Array.isArray(parsed.recentServerAlerts) &&
+            parsed.recentServerAlerts.some(
+              (a) =>
+                !a ||
+                typeof a !== 'object' ||
+                typeof (a as { chainId?: unknown }).chainId !== 'string' ||
+                !(a as { chainId?: string }).chainId?.trim() ||
+                /CDATA|<[^>]+>/i.test(String((a as { note?: unknown }).note ?? ''))
+            ))
+        ) {
+          repairedTelegramOnLoad = true;
+        }
+        const safeLastTick =
+          typeof parsed.lastTickAt === 'string' && Number.isFinite(Date.parse(parsed.lastTickAt))
+            ? new Date(Date.parse(parsed.lastTickAt)).toISOString()
+            : null;
 
-        return {
+        const hydrated: StoredTelegramSubscription = {
           ...defaultState,
           ownerWalletKey: resolvedOwner,
           enabled: Boolean(parsed.enabled) && Boolean(resolvedChatId),
@@ -16791,19 +16968,26 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           trackedMints: sanitizeMintArray(parsed.trackedMints, 30),
           watchlistMints: sanitizeMintArray(parsed.watchlistMints, 25),
           portfolioMints: sanitizeMintArray(parsed.portfolioMints, 25),
-          deliveryLogs: sanitizeTelegramDeliveryLogs(parsed.deliveryLogs),
-          recentServerAlerts: sanitizeStoredServerAlertsForPersistence(parsed.recentServerAlerts, false),
-          lastTickAt: typeof parsed.lastTickAt === 'string' ? parsed.lastTickAt : null,
+          deliveryLogs: cleanLogs,
+          recentServerAlerts: cleanAlerts,
+          lastTickAt: safeLastTick,
         };
+        if (repairedTelegramOnLoad) {
+          telegramNeedsImmediateRepairSave = true;
+        }
+        return hydrated;
+      } else if (readRes.source === 'corrupt') {
+        telegramNeedsImmediateRepairSave = true;
       }
     } catch {
-      // Fallback to defaults if disk state is unavailable
+      telegramNeedsImmediateRepairSave = true;
     }
     return defaultState;
   }
 
   let lastSwingTelegramMonitorAt = 0;
   let telegramStateDirty = false;
+  let telegramNeedsImmediateRepairSave = false;
   let lastTelegramDiskFlushAt = Date.now();
 
   let telegramSubscription = loadTelegramSubscription();
@@ -16849,12 +17033,17 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         ),
         lastTickAt: telegramSubscription.lastTickAt,
       };
-      atomicWriteJsonFile(TELEGRAM_STORE_PATH, diskPayload);
+      atomicWriteJsonFile(TELEGRAM_STORE_PATH, diskPayload, { backup: true });
       telegramStateDirty = false;
+      telegramNeedsImmediateRepairSave = false;
       lastTelegramDiskFlushAt = Date.now();
     } catch {
       // Keep running with in-memory subscription if filesystem is read-only
     }
+  }
+
+  if (telegramNeedsImmediateRepairSave) {
+    saveTelegramSubscription();
   }
 
   function flushTelegramSubscriptionIfNeeded(): void {
@@ -27903,7 +28092,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
   const NEWS_ARCHIVE_MAX_ITEMS = 2500;
   const NEWS_ARCHIVE_MAX_AGE_MS = 14 * 86_400_000; // Keep 14 days of rolling unique news
   const MAX_COIN_NEWS_CACHE_ENTRIES = 120;
-  const NEWS_ARCHIVE_FILE_PATH = path.join(process.cwd(), 'data', 'x-news-archive.json');
+  const NEWS_ARCHIVE_FILE_PATH = path.resolve(__dirname, 'data', 'x-news-archive.json');
   const rssHostCooldownUntil = new Map<string, number>();
   const xNewsArchiveMap = new Map<string, InternalXWireItem>();
   const coinNewsArchiveMap = new Map<string, Map<string, InternalXWireItem>>();
@@ -28087,53 +28276,231 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     return `nw-${slug}-${hash}`;
   }
 
+  function cleanNewsTextField(raw: unknown): string {
+    if (typeof raw !== 'string') return '';
+    return decodeXmlEntities(stripCdataAndHtmlText(raw)).replace(/\s+/g, ' ').trim();
+  }
+
+  function isSafeNewsWireId(id: unknown): id is string {
+    return typeof id === 'string' && /^[A-Za-z0-9_.:/-]{6,128}$/.test(id) && !id.includes(' ');
+  }
+
+  function sanitizeNewsWireItem(
+    raw: unknown,
+    seenIds: Set<string>
+  ): { item: InternalXWireItem | null; repaired: boolean } {
+    if (!raw || typeof raw !== 'object') return { item: null, repaired: true };
+    const it = raw as Partial<InternalXWireItem>;
+    let repaired = false;
+
+    const rawUrl = typeof it.url === 'string' ? it.url : '';
+    const cleanedUrl = cleanRssLinkUrl(rawUrl);
+    if (!cleanedUrl) return { item: null, repaired: true };
+    if (cleanedUrl !== rawUrl) repaired = true;
+
+    const rawTitle = typeof it.title === 'string' ? it.title : '';
+    const cleanTitle = cleanNewsTextField(rawTitle);
+    // Reject empty or emoji-only noise items that have fewer than 3 alphanumeric characters
+    if (cleanTitle.length < 3 || cleanTitle.replace(/[^a-zA-Z0-9]/g, '').length < 3) {
+      return { item: null, repaired: true };
+    }
+    if (cleanTitle !== rawTitle) repaired = true;
+
+    const allowedPlatforms = new Set<InternalXWireItem['platform']>([
+      'X (Twitter)',
+      'Google News',
+      'Crypto Media',
+      'Developer Updates',
+    ]);
+    const platform: InternalXWireItem['platform'] =
+      typeof it.platform === 'string' &&
+      allowedPlatforms.has(it.platform as InternalXWireItem['platform'])
+        ? (it.platform as InternalXWireItem['platform'])
+        : 'Crypto Media';
+    if (platform !== it.platform) repaired = true;
+
+    const allowedCategories = new Set<InternalXWireItem['sourceCategory']>([
+      'X News Wire',
+      'X On-Chain & Whale',
+      'X Community & Ecosystem',
+      'Developer Updates',
+      'Crypto Media',
+      'Google News',
+    ]);
+    const sourceCategory: InternalXWireItem['sourceCategory'] =
+      typeof it.sourceCategory === 'string' &&
+      allowedCategories.has(it.sourceCategory as InternalXWireItem['sourceCategory'])
+        ? (it.sourceCategory as InternalXWireItem['sourceCategory'])
+        : platform === 'X (Twitter)'
+        ? 'X News Wire'
+        : platform === 'Developer Updates'
+        ? 'Developer Updates'
+        : platform === 'Google News'
+        ? 'Google News'
+        : 'Crypto Media';
+    if (sourceCategory !== it.sourceCategory) repaired = true;
+
+    const allowedSentiments = new Set<InternalXWireItem['sentiment']>([
+      'Bullish',
+      'Bearish',
+      'Neutral',
+    ]);
+    const sentiment: InternalXWireItem['sentiment'] =
+      typeof it.sentiment === 'string' &&
+      allowedSentiments.has(it.sentiment as InternalXWireItem['sentiment'])
+        ? (it.sentiment as InternalXWireItem['sentiment'])
+        : 'Neutral';
+    if (sentiment !== it.sentiment) repaired = true;
+
+    const tsCheck = safeIsoTimestamp(it.publishedAt);
+    if (tsCheck.repaired) repaired = true;
+
+    const coinSymbol =
+      typeof it.coinSymbol === 'string' && it.coinSymbol.trim()
+        ? it.coinSymbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16) || 'CRYPTO'
+        : 'CRYPTO';
+    if (coinSymbol !== it.coinSymbol) repaired = true;
+
+    const matchedCoins = Array.isArray(it.matchedCoins)
+      ? Array.from(
+          new Set(
+            it.matchedCoins
+              .filter((c): c is string => typeof c === 'string')
+              .map((c) => c.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 16))
+              .filter(Boolean)
+          )
+        ).slice(0, 12)
+      : [];
+
+    const cleanSummary = cleanNewsTextField(it.summary) || cleanTitle;
+    if (typeof it.summary !== 'string' || cleanSummary !== it.summary) repaired = true;
+
+    const cleanFullSummary =
+      typeof it.fullSummary === 'string' && it.fullSummary.trim()
+        ? cleanNewsTextField(it.fullSummary)
+        : undefined;
+    const cleanKeyPoints = Array.isArray(it.keyPoints)
+      ? it.keyPoints
+          .filter((kp): kp is string => typeof kp === 'string')
+          .map((kp) => cleanNewsTextField(kp))
+          .filter((kp) => kp.length >= 3)
+          .slice(0, 6)
+      : undefined;
+    const cleanPriceImpact =
+      typeof it.priceImpactNote === 'string' && it.priceImpactNote.trim()
+        ? cleanNewsTextField(it.priceImpactNote)
+        : undefined;
+    const cleanProfileUrl =
+      typeof it.xProfileUrl === 'string' && it.xProfileUrl.trim()
+        ? cleanRssLinkUrl(it.xProfileUrl) || undefined
+        : undefined;
+    if (it.xProfileUrl && !cleanProfileUrl) repaired = true;
+
+    let id = it.id;
+    if (!isSafeNewsWireId(id) || seenIds.has(id)) {
+      id = makeUniqueNewsWireId(platform, cleanedUrl, cleanTitle);
+      if (seenIds.has(id)) {
+        id = makeUniqueNewsWireId(platform, cleanedUrl, `${cleanTitle}|${seenIds.size}`);
+      }
+      repaired = true;
+    }
+    seenIds.add(id);
+
+    const sanitized: InternalXWireItem = {
+      id,
+      coinSymbol,
+      matchedCoins,
+      platform,
+      sourceName: cleanNewsTextField(it.sourceName) || platform,
+      ...(typeof it.sourceHandle === 'string' && it.sourceHandle.trim()
+        ? { sourceHandle: cleanNewsTextField(it.sourceHandle).slice(0, 48) }
+        : {}),
+      sourceCategory,
+      ...(cleanProfileUrl ? { xProfileUrl: cleanProfileUrl } : {}),
+      title: cleanTitle,
+      summary: cleanSummary,
+      ...(cleanFullSummary ? { fullSummary: cleanFullSummary } : {}),
+      ...(cleanKeyPoints && cleanKeyPoints.length > 0 ? { keyPoints: cleanKeyPoints } : {}),
+      ...(cleanPriceImpact ? { priceImpactNote: cleanPriceImpact } : {}),
+      hasRichBody: Boolean(it.hasRichBody),
+      sentiment,
+      publishedAt: tsCheck.value,
+      url: cleanedUrl,
+    };
+    return { item: sanitized, repaired };
+  }
+
   function loadNewsArchiveFromDisk(): void {
     try {
-      if (!fs.existsSync(NEWS_ARCHIVE_FILE_PATH)) return;
-      const raw = fs.readFileSync(NEWS_ARCHIVE_FILE_PATH, 'utf8');
-      const parsed = JSON.parse(raw) as { items?: InternalXWireItem[]; updatedAt?: string };
-      if (!Array.isArray(parsed.items)) return;
+      const readRes = safeReadJsonWithRepair<{
+        items?: unknown[];
+        updatedAt?: string;
+        archiveSize?: number;
+      }>(NEWS_ARCHIVE_FILE_PATH);
+      if (readRes.source === 'missing') return;
+      if (!readRes.data || !Array.isArray(readRes.data.items)) {
+        scheduleSaveNewsArchiveToDisk();
+        return;
+      }
+      const parsed = readRes.data;
+      const items = parsed.items ?? [];
       const cutoff = Date.now() - NEWS_ARCHIVE_MAX_AGE_MS;
       const seenIds = new Set<string>();
-      let repairedOnLoad = false;
-      for (const it of parsed.items) {
-        if (!it || typeof it.title !== 'string' || typeof it.url !== 'string') {
+      let repairedOnLoad = readRes.repaired || readRes.source === 'backup' || parsed.archiveSize !== items.length;
+      for (const rawItem of items) {
+        const { item: nextItem, repaired } = sanitizeNewsWireItem(rawItem, seenIds);
+        if (repaired) repairedOnLoad = true;
+        if (!nextItem) continue;
+        const ts = Date.parse(nextItem.publishedAt);
+        if (Number.isFinite(ts) && ts < cutoff) {
           repairedOnLoad = true;
           continue;
         }
-        const cleanedUrl = cleanRssLinkUrl(it.url);
-        if (!cleanedUrl) {
-          repairedOnLoad = true;
-          continue;
-        }
-        const ts = Date.parse(it.publishedAt);
-        if (Number.isFinite(ts) && ts < cutoff) continue;
-        let nextItem: InternalXWireItem = cleanedUrl !== it.url ? { ...it, url: cleanedUrl } : it;
-        if (cleanedUrl !== it.url) repairedOnLoad = true;
-        if (!nextItem.id || seenIds.has(nextItem.id)) {
-          nextItem = {
-            ...nextItem,
-            id: makeUniqueNewsWireId(nextItem.platform, cleanedUrl, nextItem.title),
-          };
-          repairedOnLoad = true;
-        }
-        seenIds.add(nextItem.id);
         const key = makeNewsArchiveKey(nextItem);
-        if (!key) continue;
+        if (!key) {
+          repairedOnLoad = true;
+          continue;
+        }
         const prev = xNewsArchiveMap.get(key);
         if (!prev || scoreNewsWireItem(nextItem) > scoreNewsWireItem(prev)) {
+          if (prev) repairedOnLoad = true;
           xNewsArchiveMap.set(key, nextItem);
+        } else {
+          repairedOnLoad = true;
         }
       }
       if (parsed.updatedAt) {
         const parsedTs = Date.parse(parsed.updatedAt);
         if (Number.isFinite(parsedTs)) lastNewsRssRefreshedAt = parsedTs;
+        else repairedOnLoad = true;
+      } else {
+        repairedOnLoad = true;
       }
       if (repairedOnLoad) {
-        scheduleSaveNewsArchiveToDisk();
+        flushNewsArchiveToDiskNow();
       }
     } catch {
-      // Ignore corrupt/missing archive file and rebuild from live feeds
+      // Rewrite clean archive on next sync if corrupt/unreadable
+      scheduleSaveNewsArchiveToDisk();
+    }
+  }
+
+  function flushNewsArchiveToDiskNow(): void {
+    try {
+      const sorted = Array.from(xNewsArchiveMap.values())
+        .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
+        .slice(0, NEWS_ARCHIVE_MAX_ITEMS);
+      atomicWriteJsonFile(
+        NEWS_ARCHIVE_FILE_PATH,
+        {
+          updatedAt: new Date(lastNewsRssRefreshedAt || Date.now()).toISOString(),
+          archiveSize: sorted.length,
+          items: sorted,
+        },
+        { compact: true, backup: true }
+      );
+    } catch {
+      // Ignore non-writable filesystem errors
     }
   }
 
@@ -28141,22 +28508,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     if (newsArchiveSaveTimer) return;
     newsArchiveSaveTimer = setTimeout(() => {
       newsArchiveSaveTimer = null;
-      try {
-        const sorted = Array.from(xNewsArchiveMap.values())
-          .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
-          .slice(0, NEWS_ARCHIVE_MAX_ITEMS);
-        atomicWriteJsonFile(
-          NEWS_ARCHIVE_FILE_PATH,
-          {
-            updatedAt: new Date(lastNewsRssRefreshedAt || Date.now()).toISOString(),
-            archiveSize: sorted.length,
-            items: sorted,
-          },
-          { compact: true }
-        );
-      } catch {
-        // Ignore non-writable filesystem errors
-      }
+      flushNewsArchiveToDiskNow();
     }, 3_000);
   }
 
@@ -28167,9 +28519,14 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     options?: { broadcastOnGlobal?: boolean }
   ): number {
     const cutoff = Date.now() - NEWS_ARCHIVE_MAX_AGE_MS;
+    const seenIds = new Set<string>();
+    for (const existing of targetMap.values()) {
+      seenIds.add(existing.id);
+    }
     const newlyInserted: InternalXWireItem[] = [];
-    for (const item of incoming) {
-      if (!item.title || !item.url) continue;
+    for (const rawItem of incoming) {
+      const { item } = sanitizeNewsWireItem(rawItem, seenIds);
+      if (!item) continue;
       const ts = Date.parse(item.publishedAt);
       if (Number.isFinite(ts) && ts < cutoff) continue;
       const k = makeNewsArchiveKey(item);
@@ -28203,7 +28560,60 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     return newlyInserted.length;
   }
 
+  function runDataFilesHealthCheckAndRepair(): void {
+    // 1. Validate & auto-repair data/telegram-alerts.json
+    const tgRead = safeReadJsonWithRepair<{
+      recentServerAlerts?: unknown[];
+      lastTickAt?: string | null;
+    }>(TELEGRAM_STORE_PATH);
+    if (
+      tgRead.source !== 'primary' ||
+      tgRead.repaired ||
+      !tgRead.data ||
+      !Array.isArray(tgRead.data.recentServerAlerts)
+    ) {
+      saveTelegramSubscription();
+    }
+
+    // 2. Validate & auto-repair data/x-news-archive.json
+    const newsRead = safeReadJsonWithRepair<{
+      archiveSize?: number;
+      items?: unknown[];
+    }>(NEWS_ARCHIVE_FILE_PATH);
+    const items = newsRead.data?.items;
+    const needsNewsRepair =
+      newsRead.source !== 'primary' ||
+      newsRead.repaired ||
+      !Array.isArray(items) ||
+      newsRead.data?.archiveSize !== items.length ||
+      items.some((raw) => {
+        if (!raw || typeof raw !== 'object') return true;
+        const r = raw as { id?: unknown; url?: unknown; title?: unknown };
+        const t = typeof r.title === 'string' ? r.title : '';
+        const u = typeof r.url === 'string' ? r.url : '';
+        return (
+          !isSafeNewsWireId(r.id) ||
+          /CDATA|[<>]/i.test(u) ||
+          !/^https?:\/\//i.test(u) ||
+          t.replace(/[^a-zA-Z0-9]/g, '').length < 3
+        );
+      });
+    if (needsNewsRepair && xNewsArchiveMap.size > 0) {
+      const seenIds = new Set<string>();
+      const cleaned = new Map<string, InternalXWireItem>();
+      for (const [k, v] of xNewsArchiveMap.entries()) {
+        const { item } = sanitizeNewsWireItem(v, seenIds);
+        if (item) cleaned.set(k, item);
+      }
+      xNewsArchiveMap.clear();
+      for (const [k, v] of cleaned.entries()) xNewsArchiveMap.set(k, v);
+      flushNewsArchiveToDiskNow();
+    }
+  }
+
   loadNewsArchiveFromDisk();
+  setTimeout(() => runDataFilesHealthCheckAndRepair(), 25_000);
+  setInterval(() => runDataFilesHealthCheckAndRepair(), 30 * 60_000);
 
   async function runWithConcurrency<T>(
     tasks: Array<() => Promise<T>>,
@@ -31835,6 +32245,45 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
       return next(err);
     }
   );
+
+  // Dedicated static SEO endpoints (works identically with or without trailing slash in dev & prod)
+  const resolvePublicAsset = (relPath: string): string => {
+    const distCandidate = path.resolve(__dirname, 'dist', relPath);
+    if (process.env.NODE_ENV === 'production' && fs.existsSync(distCandidate)) {
+      return distCandidate;
+    }
+    return path.resolve(__dirname, 'public', relPath);
+  };
+  const staticSeoRoutes: Array<{ paths: string[]; file: string; contentType: string }> = [
+    { paths: ['/sitemap.xml'], file: 'sitemap.xml', contentType: 'application/xml; charset=utf-8' },
+    { paths: ['/robots.txt'], file: 'robots.txt', contentType: 'text/plain; charset=utf-8' },
+    {
+      paths: ['/alternatives/nansen', '/alternatives/nansen/', '/alternatives/nansen/index.html'],
+      file: path.join('alternatives', 'nansen', 'index.html'),
+      contentType: 'text/html; charset=utf-8',
+    },
+    {
+      paths: ['/alternatives/arkham', '/alternatives/arkham/', '/alternatives/arkham/index.html'],
+      file: path.join('alternatives', 'arkham', 'index.html'),
+      contentType: 'text/html; charset=utf-8',
+    },
+    {
+      paths: ['/whale-radar', '/whale-radar/', '/whale-radar/index.html'],
+      file: path.join('whale-radar', 'index.html'),
+      contentType: 'text/html; charset=utf-8',
+    },
+  ];
+  for (const route of staticSeoRoutes) {
+    for (const p of route.paths) {
+      app.get(p, (_req, res, next) => {
+        const target = resolvePublicAsset(route.file);
+        if (!fs.existsSync(target)) return next();
+        res.setHeader('Content-Type', route.contentType);
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        return res.sendFile(target);
+      });
+    }
+  }
 
   if (process.env.NODE_ENV !== 'production') {
     app.use((req, res, next) => {

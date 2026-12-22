@@ -6400,6 +6400,38 @@ export default function App() {
             </a>
           </div>
         </div>
+        <div
+          className={`border-t transition-colors duration-300 ${
+            holidayTheme === 'moonlit_night' ? 'border-indigo-200/15' : 'border-white/[0.06]'
+          }`}
+        >
+          <nav
+            aria-label="Analytics Guides & Comparisons"
+            className="mx-auto flex w-full max-w-[1440px] flex-wrap items-center gap-x-5 gap-y-2 px-4 sm:px-6 py-2.5 text-[11px] text-slate-400"
+          >
+            <span className="font-medium uppercase tracking-wider text-slate-500 shrink-0">
+              Resources
+            </span>
+            <a
+              href="/alternatives/nansen"
+              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap"
+            >
+              Nansen Alternative
+            </a>
+            <a
+              href="/alternatives/arkham"
+              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap"
+            >
+              Arkham Alternative
+            </a>
+            <a
+              href="/whale-radar"
+              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap"
+            >
+              Whale Radar
+            </a>
+          </nav>
+        </div>
       </footer>
 
       {/* Global Specific Coin Candlestick Chart Modal */}
