@@ -4940,7 +4940,8 @@ async function auditStaticPoolWithRealOnChain(
     txSignature?: string;
     explorerUrl?: string;
     isFollowed: boolean;
-  }
+  },
+  ultraStrict = false
 ): Promise<{
   entry: EarlyWhaleEntryCoin;
   whales: WhaleTradeSummary[];
@@ -4971,16 +4972,25 @@ async function auditStaticPoolWithRealOnChain(
   const dexEstBuyVol1h = Math.round(tok.volume1h * (tok.buyRatio1h / 100));
   const hasVerifiedPoolBuyFlow =
     source === 'newly_released_strict' &&
-    tok.priceChange5m >= 1.0 &&
-    tok.priceChange5m <= 24 &&
-    buyRatio5mPre >= 54 &&
-    buyRatio5mPre <= 86 &&
-    tok.txns5mBuys >= 6 &&
-    tok.txns5mBuys > tok.txns5mSells &&
-    tok.volume5m >= 1_000 &&
-    dexEstBuyVol1h >= 6_000 &&
-    tok.txns1hBuys >= 30 &&
-    tok.txns1hSells >= 5;
+    (ultraStrict
+      ? tok.priceChange5m >= 1.0 &&
+        tok.priceChange5m <= 24 &&
+        buyRatio5mPre >= 54 &&
+        buyRatio5mPre <= 86 &&
+        tok.txns5mBuys >= 6 &&
+        tok.txns5mBuys > tok.txns5mSells &&
+        tok.volume5m >= 1_000 &&
+        dexEstBuyVol1h >= 6_000 &&
+        tok.txns1hBuys >= 30 &&
+        tok.txns1hSells >= 5
+      : tok.priceChange5m >= 0.8 &&
+        tok.priceChange5m <= 32 &&
+        buyRatio5mPre >= 52 &&
+        tok.txns5mBuys >= 4 &&
+        tok.txns5mBuys > tok.txns5mSells &&
+        tok.volume5m >= 500 &&
+        ((dexEstBuyVol1h >= 2_500 && tok.txns1hBuys >= 12 && (buyRatio5mPre >= 52 || tok.buyRatio1h * 100 >= 52)) ||
+          (buyRatio5mPre >= 55 && tok.volume5m >= 1_000 && tok.txns5mBuys >= 6)));
 
   if (!forcedWhale && !realBuyWhale && !hasVerifiedPoolBuyFlow) {
     return null;
@@ -5011,16 +5021,17 @@ async function auditStaticPoolWithRealOnChain(
     (maxSingleSell >= 2000 && totalRecent > 0 && maxSingleSell / totalRecent >= 0.4) ||
     (tok.priceChange5m <= -12 && recentSellUsd > recentBuyUsd * 2);
 
-  const isNewStrictEarly = source === 'newly_released_strict';
-  // Never assume mint/freeze authority is safe on Solana when RPC security verification failed
+  const useUltraStrict = source === 'newly_released_strict' && ultraStrict;
+  // Ultra-Strict (Swing Fib) strictly requires verified Solana RPC mint/freeze/top-10 checks;
+  // Default Newly Released Tokens restores previous resilient fallback on public RPC hiccups.
   const mintRenounced = sec
     ? sec.mintAuthorityRenounced
-    : isSolChain && isNewStrictEarly
+    : isSolChain && useUltraStrict
     ? false
-    : tok.liquidityUsd >= 15_000;
+    : tok.liquidityUsd >= 5_000;
   const freezeDisabled = sec
     ? sec.freezeAuthorityDisabled
-    : isSolChain && isNewStrictEarly
+    : isSolChain && useUltraStrict
     ? false
     : true;
   const top10HoldersPct =
@@ -5042,10 +5053,10 @@ async function auditStaticPoolWithRealOnChain(
   }
   if (top10HoldersPct !== null) {
     if (top10HoldersPct <= 38) safetyScore += 20;
-    else if (top10HoldersPct <= 55) safetyScore += 10;
-    else if (top10HoldersPct <= 70) safetyScore += 4;
+    else if (top10HoldersPct <= 55) safetyScore += useUltraStrict ? 10 : 14;
+    else if (top10HoldersPct <= 70) safetyScore += useUltraStrict ? 4 : 6;
     safetyNotes.push(`Top-10 Holders ${top10HoldersPct}%`);
-  } else if (!isSolChain) {
+  } else if (!isSolChain || !useUltraStrict) {
     safetyScore += 10;
   } else {
     safetyNotes.push('Top-10 Holders Unverified');
@@ -5154,8 +5165,9 @@ async function auditStaticPoolWithRealOnChain(
   });
 
   const isNewStrict = source === 'newly_released_strict';
-  const minWrReq = isNewStrict ? 72 : 70;
-  const minAccumReq = isNewStrict ? 2000 : 1000;
+  const isUltra = isNewStrict && ultraStrict;
+  const minWrReq = isUltra ? 72 : 70;
+  const minAccumReq = isUltra ? 2000 : 1000;
   const strictFailures: string[] = [];
   if (whaleMetrics.winRatePct < minWrReq) {
     strictFailures.push(`Whale win-rate ${whaleMetrics.winRatePct}% < ${minWrReq}%`);
@@ -5166,19 +5178,19 @@ async function auditStaticPoolWithRealOnChain(
   if (!mintRenounced) strictFailures.push('Mint unverified or still active');
   if (!freezeDisabled) strictFailures.push('Freeze unverified or still active');
   if (devDumpDetected) strictFailures.push('Dump pressure detected');
-  const minSafetyScore = isNewStrict ? 80 : 72;
+  const minSafetyScore = isUltra ? 80 : 72;
   if (clampedScore < minSafetyScore) strictFailures.push(`Safety score ${clampedScore} < ${minSafetyScore}`);
-  const maxTop10 = isNewStrict ? 38 : 45;
+  const maxTop10 = isUltra ? 38 : 45;
   if (top10HoldersPct !== null && top10HoldersPct > maxTop10) {
     strictFailures.push(`Top-10 holders ${top10HoldersPct}% > ${maxTop10}%`);
   }
-  if (isNewStrict && isSolChain && top10HoldersPct === null) {
+  if (isUltra && isSolChain && top10HoldersPct === null) {
     strictFailures.push('Top-10 holders unverified');
   }
-  if (tok.liquidityUsd < (isNewStrict ? 20_000 : 4_000)) {
-    strictFailures.push(`Liquidity < $${isNewStrict ? '20K' : '4K'}`);
+  if (tok.liquidityUsd < (isUltra ? 20_000 : isNewStrict ? 10_000 : 4_000)) {
+    strictFailures.push(`Liquidity < $${isUltra ? '20K' : isNewStrict ? '10K' : '4K'}`);
   }
-  if (isNewStrict) {
+  if (isUltra) {
     if (tok.marketCap < 25_000 || tok.marketCap > 2_500_000) {
       strictFailures.push('Market cap outside $25K–$2.5M safe range');
     }
@@ -5194,15 +5206,23 @@ async function auditStaticPoolWithRealOnChain(
     if (tok.txns1hSells < 5 || (tok.txns1hBuys >= 25 && tok.txns1hSells <= 2)) {
       strictFailures.push('Honeypot risk: insufficient sell activity');
     }
+  } else if (isNewStrict) {
+    if (tok.volume1h < 3_000 && tok.txns1hBuys < 20) {
+      strictFailures.push('1h traction too thin');
+    }
+    if (tok.marketCap > 2_500_000) {
+      strictFailures.push('Market cap > $2.5M');
+    }
   }
+  const maxJupImp = isUltra ? 2.0 : 3.0;
   if (isNewStrict && isSolChain) {
     if (!jupiterCheck || !jupiterCheck.routable) {
       strictFailures.push('Jupiter swap route unavailable');
-    } else if (jupiterCheck.singleSideImpactPct > 2.0) {
-      strictFailures.push(`Jupiter impact ${jupiterCheck.singleSideImpactPct}% > 2.0%`);
+    } else if (jupiterCheck.singleSideImpactPct > maxJupImp) {
+      strictFailures.push(`Jupiter impact ${jupiterCheck.singleSideImpactPct}% > ${maxJupImp.toFixed(1)}%`);
     }
   }
-  if (isNewStrict) {
+  if (isUltra) {
     if (tok.priceChange5m < 1.0 || tok.priceChange5m > 24) {
       strictFailures.push('5m momentum outside safe +1%..+24%');
     }
@@ -5222,16 +5242,27 @@ async function auditStaticPoolWithRealOnChain(
     if (tok.volumeSpikeRatio < 0.9 && !(buyRatio5m >= 56 && tok.volume5m >= 2_000)) {
       strictFailures.push('5m volume acceleration too weak');
     }
+  } else if (isNewStrict) {
+    if (tok.priceChange5m < 0.8 || tok.priceChange5m > 32) {
+      strictFailures.push('5m momentum outside +0.8%..+32%');
+    }
+    if (buyRatio5m < 52 || tok.txns5mBuys < 4 || tok.txns5mBuys <= tok.txns5mSells || tok.volume5m < 500) {
+      strictFailures.push('5m buyer dominance too weak');
+    }
+    if (tok.priceChange1h < -2 || tok.priceChange1h > 75) {
+      strictFailures.push('1h move outside -2%..+75%');
+    }
   } else {
     if (tok.priceChange5m <= -8) strictFailures.push('5m pullback <= -8%');
     if (tok.priceChange1h < -12 || tok.priceChange1h > 95) strictFailures.push('1h move outside -12%..+95%');
   }
-  if ((pairAgeHours === null || pairAgeHours > 24) && tok.priceChange24h > 150) {
+  const max24hCh = isUltra ? 150 : 180;
+  if ((pairAgeHours === null || pairAgeHours > 24) && tok.priceChange24h > max24hCh) {
     strictFailures.push('24h move already extended');
   }
-  const minEvPct = isNewStrict ? 12 : 10;
-  const minPf = isNewStrict ? 1.8 : 1.5;
-  const minTrust = isNewStrict ? 76 : 70;
+  const minEvPct = isUltra ? 12 : 10;
+  const minPf = isUltra ? 1.8 : 1.5;
+  const minTrust = isUltra ? 76 : 70;
   if (expectancy.expectedPct < minEvPct) strictFailures.push(`Expectancy E=${expectancy.expectedPct}% < +${minEvPct}%`);
   if (expectancy.profitFactor < minPf) strictFailures.push(`Profit Factor ${expectancy.profitFactor.toFixed(2)}x < ${minPf.toFixed(2)}x`);
   if (trust.score < minTrust) strictFailures.push(`Whale Trust Score ${trust.score}/100 < ${minTrust}`);
@@ -10427,9 +10458,10 @@ async function dispatchStaticApiFallback(
 
   if (path === '/api/whales/followed-early-entries') {
     const chain = urlObj.searchParams.get('chain') || 'all';
+    const isUltraStrict = urlObj.searchParams.get('mode') === 'ultra_strict';
     const forceRefresh = urlObj.searchParams.get('refresh') === '1';
     const walletKey = getStaticWalletKey(init);
-    const cacheKey = `static-followed-early:${walletKey}:${chain}`;
+    const cacheKey = `static-followed-early:${walletKey}:${chain}:${isUltraStrict ? 'ultra' : 'std'}`;
     if (!forceRefresh) {
       const cached = getCached<EarlyWhaleEntryResponse>(cacheKey, 2_500);
       if (cached) return jsonResponse({ ...cached, cached: true });
@@ -10583,31 +10615,43 @@ async function dispatchStaticApiFallback(
     const newReleaseAddrSet = new Set(freshNewReleaseAddrs.map((a) => a.toLowerCase()));
     const candidatePools = tokens
       .filter((t) => {
-        if (t.priceUsd <= 0 || t.liquidityUsd < 20_000 || t.liquidityUsd > 250_000) return false;
-        if (t.marketCap < 25_000 || t.marketCap > 2_500_000) return false;
-        if (t.marketCap > 0 && t.liquidityUsd > t.marketCap * 1.4) return false;
         const ageHours = t.pairCreatedAt ? (nowMs - t.pairCreatedAt) / 3_600_000 : null;
-        if (ageHours !== null && ageHours * 60 < 15) return false;
-        if (t.volume1h < 10_000 || t.txns1hBuys < 30 || t.txns1hSells < 5) return false;
-        if (t.txns1hBuys >= 25 && t.txns1hSells <= 2) return false;
         const br5 = (t.txns5mBuys + t.txns5mSells) > 0
           ? (t.txns5mBuys / (t.txns5mBuys + t.txns5mSells)) * 100
           : t.buyRatio1h * 100;
-        if (t.priceChange5m < 1.0 || t.priceChange5m > 24) return false;
-        if (
-          br5 < 54 ||
-          br5 > 86 ||
-          t.txns5mBuys < 6 ||
-          t.txns5mBuys <= t.txns5mSells ||
-          (t.txns5mSells < 1 && t.txns1hSells < 10)
-        ) {
-          return false;
+        if (isUltraStrict) {
+          if (t.priceUsd <= 0 || t.liquidityUsd < 20_000 || t.liquidityUsd > 250_000) return false;
+          if (t.marketCap < 25_000 || t.marketCap > 2_500_000) return false;
+          if (t.marketCap > 0 && t.liquidityUsd > t.marketCap * 1.4) return false;
+          if (ageHours !== null && ageHours * 60 < 15) return false;
+          if (t.volume1h < 10_000 || t.txns1hBuys < 30 || t.txns1hSells < 5) return false;
+          if (t.txns1hBuys >= 25 && t.txns1hSells <= 2) return false;
+          if (t.priceChange5m < 1.0 || t.priceChange5m > 24) return false;
+          if (
+            br5 < 54 ||
+            br5 > 86 ||
+            t.txns5mBuys < 6 ||
+            t.txns5mBuys <= t.txns5mSells ||
+            (t.txns5mSells < 1 && t.txns1hSells < 10)
+          ) {
+            return false;
+          }
+          if (t.volume5m < 1_000) return false;
+          const has1hSetup = t.priceChange1h >= 1.5 || (t.priceChange5m >= 3.0 && br5 >= 55);
+          if (t.priceChange1h < 0 || t.priceChange1h > 65 || !has1hSetup) return false;
+          if ((ageHours === null || ageHours > 24) && t.priceChange24h > 150) return false;
+          return t.volumeSpikeRatio >= 0.9 || (br5 >= 56 && t.volume5m >= 2_000);
         }
-        if (t.volume5m < 1_000) return false;
-        const has1hSetup = t.priceChange1h >= 1.5 || (t.priceChange5m >= 3.0 && br5 >= 55);
-        if (t.priceChange1h < 0 || t.priceChange1h > 65 || !has1hSetup) return false;
-        if ((ageHours === null || ageHours > 24) && t.priceChange24h > 150) return false;
-        return t.volumeSpikeRatio >= 0.9 || (br5 >= 56 && t.volume5m >= 2_000);
+        if (t.priceUsd <= 0 || t.liquidityUsd < 10_000 || t.liquidityUsd > 250_000) return false;
+        if (t.marketCap > 2_500_000) return false;
+        if (t.volume1h < 3_000 && t.txns1hBuys < 20) return false;
+        if (t.priceChange5m < 0.8 || t.priceChange5m > 32) return false;
+        if (br5 < 52 || t.txns5mBuys < 4 || t.txns5mBuys <= t.txns5mSells) return false;
+        if (t.volume5m < 500) return false;
+        const has1hSetup = t.priceChange1h >= 1.0 || (t.priceChange5m >= 3.0 && br5 >= 54);
+        if (t.priceChange1h < -2 || t.priceChange1h > 75 || !has1hSetup) return false;
+        if ((ageHours === null || ageHours > 24) && t.priceChange24h > 180) return false;
+        return t.volumeSpikeRatio >= 0.85 || (br5 >= 56 && t.volume5m >= 1_200);
       })
       .sort((a, b) => {
         const getAgeTier = (tok: SolanaTokenMarket) => {
@@ -10636,11 +10680,15 @@ async function dispatchStaticApiFallback(
     const suggestedEntries: EarlyWhaleEntryCoin[] = [];
     const newlyReleasedEntries: EarlyWhaleEntryCoin[] = [];
 
-    // Audit ALL candidate pools concurrently (max 3) against the FULL strict selection ruleset
+    // Audit ALL candidate pools concurrently (max 3) against either standard strict or ultra-strict (Swing Fib) ruleset
     const auditedBatch = await runWithConcurrency(candidatePools, 3, async (tok) => {
-      return auditStaticPoolWithRealOnChain(tok, 'newly_released_strict').catch(() => null);
+      return auditStaticPoolWithRealOnChain(tok, 'newly_released_strict', undefined, isUltraStrict).catch(() => null);
     });
 
+    const minEvOut = isUltraStrict ? 12 : 10;
+    const minPfOut = isUltraStrict ? 1.8 : 1.5;
+    const minTrustOut = isUltraStrict ? 76 : 70;
+    const minSafetyOut = isUltraStrict ? 80 : 72;
     const seenStrictMints = new Set<string>();
     const seenSuggestedMints = new Set<string>();
     for (const audited of auditedBatch) {
@@ -10653,13 +10701,13 @@ async function dispatchStaticApiFallback(
         entry.source === 'newly_released_strict' &&
         entry.strictFilterPassed &&
         entry.riskLevel === 'Low' &&
-        entry.rugSafetyScore >= 80 &&
-        (entry.whaleTrustScore ?? 0) >= 76 &&
+        entry.rugSafetyScore >= minSafetyOut &&
+        (entry.whaleTrustScore ?? 0) >= minTrustOut &&
         entry.expectancy &&
         entry.expectancy.tpOptimalPct >= 25 &&
         entry.expectancy.tpOptimalPct <= 50 &&
-        entry.expectancy.expectedPct >= 12 &&
-        entry.expectancy.profitFactor >= 1.8 &&
+        entry.expectancy.expectedPct >= minEvOut &&
+        entry.expectancy.profitFactor >= minPfOut &&
         !seenStrictMints.has(entry.mint)
       ) {
         seenStrictMints.add(entry.mint);

@@ -1,0 +1,378 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BarChart2,
+  ExternalLink,
+  RefreshCw,
+  ShieldCheck,
+} from 'lucide-react';
+import type { EarlyWhaleEntryCoin, EarlyWhaleEntryResponse } from '../types/solana';
+import {
+  buildChainDexTradeUrl,
+  buildPumpFunTradeUrl,
+  formatCompactUsd,
+  formatPrice,
+  formatSignedPct,
+  getChainDexLabel,
+  getPumpFunChainMeta,
+  getSessionAuthHeaders,
+  isPumpFunToken,
+} from '../utils/solanaWallet';
+
+interface SwingUltraStrictPanelProps {
+  refreshRateSec?: number;
+  isAutoRefreshPaused?: boolean;
+  onInspectFibSymbol: (symbolOrMint: string) => void;
+}
+
+const UltraStrictTokenLogo: React.FC<{
+  logoUri?: string;
+  symbol: string;
+  mint: string;
+  chainId?: string;
+}> = React.memo(({ logoUri, symbol, mint, chainId }) => {
+  const candidates = useMemo(() => {
+    const chainSlug = (chainId || 'solana').toLowerCase();
+    const dexCdn = `https://dd.dexscreener.com/ds-data/tokens/${encodeURIComponent(
+      chainSlug
+    )}/${encodeURIComponent(mint)}.png`;
+    const list: string[] = [];
+    if (logoUri && /^https?:\/\//i.test(logoUri)) list.push(logoUri);
+    if (!list.includes(dexCdn)) list.push(dexCdn);
+    return list;
+  }, [logoUri, mint, chainId]);
+
+  const [idx, setIdx] = useState(0);
+
+  useEffect(() => {
+    setIdx(0);
+  }, [logoUri, mint, chainId]);
+
+  const src = candidates[idx];
+  if (!src) {
+    return (
+      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-slate-700/80 bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 font-mono text-xs font-bold text-slate-100">
+        {symbol.slice(0, 2).toUpperCase()}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={symbol}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setIdx((prev) => prev + 1)}
+      className="h-10 w-10 shrink-0 rounded-full border border-slate-700/70 bg-slate-800 object-cover"
+    />
+  );
+});
+
+export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React.memo(
+  ({ refreshRateSec = 5, isAutoRefreshPaused = false, onInspectFibSymbol }) => {
+    const intervalSec = Math.max(5, Math.min(20, Math.round(refreshRateSec)));
+    const [data, setData] = useState<EarlyWhaleEntryResponse | null>(null);
+    const [loading, setLoading] = useState(true);
+    const [refreshing, setRefreshing] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const [countdownSec, setCountdownSec] = useState(intervalSec);
+
+    const inFlightRef = useRef(false);
+    const pendingRef = useRef(false);
+    const remainingRef = useRef(intervalSec);
+
+    const fetchUltraStrict = useCallback(async (forceRefresh = true, silent = false) => {
+      if (inFlightRef.current) {
+        if (forceRefresh) pendingRef.current = true;
+        return;
+      }
+      inFlightRef.current = true;
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      } else {
+        setRefreshing(true);
+      }
+      try {
+        const params = new URLSearchParams({ chain: 'all', mode: 'ultra_strict' });
+        if (forceRefresh) params.set('refresh', '1');
+        const res = await fetch(`/api/whales/followed-early-entries?${params.toString()}`, {
+          headers: getSessionAuthHeaders(),
+        });
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(err.error || 'Failed to run Ultra-Strict real-time scan.');
+        }
+        const json = (await res.json()) as EarlyWhaleEntryResponse;
+        setData(json);
+        setError(null);
+        remainingRef.current = intervalSec;
+        setCountdownSec(intervalSec);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Failed to load Ultra-Strict scan.');
+        }
+      } finally {
+        inFlightRef.current = false;
+        setLoading(false);
+        setRefreshing(false);
+        if (pendingRef.current) {
+          pendingRef.current = false;
+          window.setTimeout(() => {
+            void fetchUltraStrict(true, true);
+          }, 150);
+        }
+      }
+    }, [intervalSec]);
+
+    useEffect(() => {
+      void fetchUltraStrict(true, false);
+    }, [fetchUltraStrict]);
+
+    useEffect(() => {
+      if (isAutoRefreshPaused) return;
+      remainingRef.current = intervalSec;
+      setCountdownSec(intervalSec);
+      const id = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (remainingRef.current <= 1) {
+          remainingRef.current = intervalSec;
+          setCountdownSec(intervalSec);
+          void fetchUltraStrict(true, true);
+        } else {
+          remainingRef.current -= 1;
+          setCountdownSec(remainingRef.current);
+        }
+      }, 1000);
+      return () => window.clearInterval(id);
+    }, [fetchUltraStrict, intervalSec, isAutoRefreshPaused]);
+
+    const entries = useMemo<EarlyWhaleEntryCoin[]>(() => {
+      const list = data?.newlyReleasedEntries ?? [];
+      const nowMs = Date.now();
+      const getTier = (item: EarlyWhaleEntryCoin) => {
+        const ageH =
+          item.pairAgeHours ??
+          (item.pairCreatedAt ? (nowMs - item.pairCreatedAt) / 3_600_000 : null);
+        if (ageH !== null && ageH <= 1) return 4;
+        if (ageH !== null && ageH <= 6) return 3;
+        if (ageH !== null && ageH <= 24) return 2;
+        if (ageH !== null && ageH <= 72) return 1;
+        return 0;
+      };
+      return [...list].sort(
+        (a, b) => getTier(b) - getTier(a) || (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
+      );
+    }, [data?.newlyReleasedEntries]);
+
+    return (
+      <section className="rounded-xl border border-slate-800 bg-[#0F1623] p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col gap-3 border-b border-slate-800/80 pb-3.5 lg:flex-row lg:items-start lg:justify-between">
+          <div className="space-y-1 min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-100">
+              <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
+              <span className="text-balance">Ultra-Strict Real-Time Scan (Swing Fib Safety Gate)</span>
+              <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300 whitespace-nowrap">
+                {entries.length} Safe Match
+              </span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-400 max-w-4xl">
+              Ultra-strict real-time scan (newest launches 15m–60m &rarr; &le;6h &rarr; &le;24h &rarr; &le;72h prioritized first). Requires Liq &ge;$20K, MCap $25K–$2.5M, LP/MCap &le;1.4x, 1h Vol &ge;$10K (&ge;30B/&ge;5S anti-honeypot), 5m +1%..+24% (Buy 54%–86%), Jupiter &le;2% impact, Anti-Rug &ge;80, Top-10 &le;38% verified, WR &ge;72%, Accum &ge;$2K, PF &ge;1.8x, EV &ge;+12%, &amp; Trust &ge;76.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-mono text-xs text-emerald-300 whitespace-nowrap tabular-nums">
+              <RefreshCw className={`h-3 w-3 ${refreshing || loading ? 'animate-spin' : ''}`} />
+              <span>
+                {isAutoRefreshPaused
+                  ? 'PAUSED'
+                  : refreshing || loading
+                  ? 'LIVE...'
+                  : `Auto: ${countdownSec}s`}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void fetchUltraStrict(true, false)}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+              <span>Scan Now</span>
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+            {error}
+          </div>
+        )}
+
+        {loading && !data ? (
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+            {[1, 2].map((n) => (
+              <div
+                key={n}
+                className="h-36 animate-pulse rounded-xl border border-slate-800 bg-[#090D16]"
+              />
+            ))}
+          </div>
+        ) : entries.length === 0 ? (
+          <div className="rounded-lg border border-slate-800 bg-[#090D16] px-4 py-4 text-xs text-slate-400">
+            No tokens currently pass all Swing Fib ultra-strict safety &amp; momentum checks (Anti-Rug &ge;80, Top-10 &le;38% verified, Liq &ge;$20K, MCap $25K–$2.5M, LP/MCap &le;1.4x, anti-honeypot sell check, Jupiter &le;2% impact, WR &ge;72%, Accum &ge;$2K, PF &ge;1.8x, EV &ge;+12%, Trust &ge;76). Scanning every {intervalSec}s so only genuinely safe setups appear.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+            {entries.slice(0, 6).map((coin) => {
+              const chainMeta = getPumpFunChainMeta(coin.chainId, coin.mint);
+              const dexLabel = getChainDexLabel(coin.chainId, coin.mint);
+              const isPumpCoin = isPumpFunToken({
+                mint: coin.mint,
+                dexId: coin.dexId,
+                url: coin.url,
+                chainId: coin.chainId,
+              });
+              const ageH =
+                coin.pairAgeHours ??
+                (coin.pairCreatedAt ? (Date.now() - coin.pairCreatedAt) / 3_600_000 : null);
+              const tierLabel =
+                ageH !== null && ageH <= 1
+                  ? '15m–60m Launch'
+                  : ageH !== null && ageH <= 6
+                  ? 'Early Launch ≤6h'
+                  : ageH !== null && ageH <= 24
+                  ? 'Fresh Launch ≤24h'
+                  : ageH !== null && ageH <= 72
+                  ? 'Newly Listed ≤72h'
+                  : 'Ultra-Strict Verified';
+
+              return (
+                <article
+                  key={`${coin.chainId}-${coin.mint}`}
+                  className="rounded-xl border border-slate-800 bg-[#090D16] p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <UltraStrictTokenLogo
+                        logoUri={coin.logoUri}
+                        symbol={coin.symbol}
+                        mint={coin.mint}
+                        chainId={coin.chainId}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <h3 className="font-display text-sm font-bold text-slate-50 truncate">
+                            {coin.symbol}
+                          </h3>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${chainMeta.badgeClass}`}
+                          >
+                            {chainMeta.shortLabel}
+                          </span>
+                          <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                            {tierLabel}
+                          </span>
+                        </div>
+                        <p className="font-mono text-[11px] text-slate-400 tabular-nums">
+                          Age {coin.pairAgeLabel} · Liq{' '}
+                          <strong className="text-cyan-300">{formatCompactUsd(coin.liquidityUsd)}</strong> · Cap{' '}
+                          {formatCompactUsd(coin.marketCap)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="text-right font-mono tabular-nums shrink-0">
+                      <div className="text-xs font-semibold text-emerald-300">
+                        Safety {coin.rugSafetyScore}/100
+                      </div>
+                      <div className="text-[11px] text-slate-400">
+                        Trust {coin.whaleTrustScore ?? 0}/100
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-lg border border-slate-800/80 bg-[#0F1623] p-2.5 font-mono text-[11px] tabular-nums">
+                    <div>
+                      <span className="text-slate-500 block">Price</span>
+                      <span className="text-slate-100">{formatPrice(coin.priceUsd)}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">5m Move</span>
+                      <span className="text-emerald-300">{formatSignedPct(coin.priceChange5m)}</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">EV / PF</span>
+                      <span className="text-cyan-300">
+                        {formatSignedPct(coin.expectancy?.expectedPct ?? 0)} /{' '}
+                        {(coin.expectancy?.profitFactor ?? 0).toFixed(2)}x
+                      </span>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 block">Top-10 / Buy5m</span>
+                      <span className="text-slate-200">
+                        {coin.top10HoldersPct !== null && coin.top10HoldersPct !== undefined
+                          ? `${coin.top10HoldersPct}%`
+                          : 'N/A'}{' '}
+                        · {(coin.buyRatio5m ?? 0).toFixed(0)}%
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => onInspectFibSymbol(coin.mint || coin.symbol)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 max-w-full min-w-0"
+                    >
+                      <BarChart2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>Open Fib Chart</span>
+                    </button>
+
+                    <a
+                      href={buildChainDexTradeUrl({
+                        action: 'buy',
+                        mint: coin.mint,
+                        pairAddress: coin.pairAddress,
+                        chainId: coin.chainId,
+                        dexUrl: coin.url,
+                      })}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      data-mobile-direct-app="1"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 max-w-full min-w-0"
+                    >
+                      <span className="truncate">{dexLabel}</span>
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                    </a>
+
+                    {isPumpCoin && (
+                      <a
+                        href={buildPumpFunTradeUrl(coin.mint, coin.chainId)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-mobile-direct-app="1"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 max-w-full min-w-0"
+                      >
+                        <span>Pump.fun</span>
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </a>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        {data?.updatedAt && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-mono tabular-nums">
+            <span>Verified anti-honeypot &amp; multi-chain ultra-strict safety gate</span>
+            <span>Updated: {new Date(data.updatedAt).toLocaleTimeString('en-US')}</span>
+          </div>
+        )}
+      </section>
+    );
+  }
+);

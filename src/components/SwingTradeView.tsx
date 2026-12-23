@@ -71,6 +71,7 @@ import type {
 } from '../types/solana';
 import { computeShortTermTrendlines } from '../utils/chartTrendlines';
 import { formatCompactUsd, formatPrice, formatSignedPct, getSessionAuthHeaders } from '../utils/solanaWallet';
+import { SwingUltraStrictPanel } from './SwingUltraStrictPanel';
 
 interface SwingTradeViewProps {
   refreshRateSec?: 3 | 5 | 10 | 20;
@@ -97,7 +98,7 @@ interface SwingTradeViewProps {
   onOpenTokenChartModal?: (candidate: SwingTradeCandidate) => void;
 }
 
-type SwingSubTab = 'screener' | 'backtest' | 'telegram';
+type SwingSubTab = 'screener' | 'ultra_strict' | 'backtest' | 'telegram';
 type SwingFilterMode = 'all' | 'fib_618_786_oversold' | 'oversold' | 'pullback_intact';
 type SwingPlatformFilter = 'all' | 'cex_hl' | 'coingecko' | 'dex_verified';
 type SwingSortMode = 'score' | 'oversold' | 'volume' | 'platforms';
@@ -3390,6 +3391,18 @@ export const SwingTradeView: React.FC<SwingTradeViewProps> = ({
             </button>
             <button
               type="button"
+              onClick={() => setSubTab('ultra_strict')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                subTab === 'ultra_strict'
+                  ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/45'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              <span>Ultra-Strict Scan</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setSubTab('backtest')}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 subTab === 'backtest'
@@ -5976,6 +5989,18 @@ export const SwingTradeView: React.FC<SwingTradeViewProps> = ({
             </div>
           </div>
         </section>
+      )}
+
+      {subTab === 'ultra_strict' && (
+        <SwingUltraStrictPanel
+          refreshRateSec={refreshRateSec}
+          isAutoRefreshPaused={isAutoRefreshPaused}
+          onInspectFibSymbol={(symOrMint) => {
+            setSubTab('screener');
+            setSearchInput(symOrMint);
+            handleSelectCoin(symOrMint, true);
+          }}
+        />
       )}
 
       <SwingChartModal
