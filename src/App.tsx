@@ -6321,7 +6321,7 @@ export default function App() {
               </span>
             </div>
             <p className="text-[11px] leading-relaxed text-slate-400/90">
-              Quenvora (quenvora.web.id) is a multi-chain altcoin analytics and real-time whale radar platform. Official social channels for feature updates, market research, and community news.
+              Quenvora (quenvora.web.id) is read-only multi-chain altcoin analytics and real-time whale radar software — not a broker, exchange, or custodial service. Official social channels for feature updates, market research, and community news.
             </p>
           </div>
 
@@ -6429,6 +6429,12 @@ export default function App() {
               className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap shrink-0"
             >
               Whale Radar
+            </a>
+            <a
+              href="/disclaimer"
+              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap shrink-0"
+            >
+              Disclaimer
             </a>
           </nav>
         </div>

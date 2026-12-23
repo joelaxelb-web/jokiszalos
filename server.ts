@@ -32272,6 +32272,11 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
       file: path.join('whale-radar', 'index.html'),
       contentType: 'text/html; charset=utf-8',
     },
+    {
+      paths: ['/disclaimer', '/disclaimer/', '/disclaimer/index.html'],
+      file: path.join('disclaimer', 'index.html'),
+      contentType: 'text/html; charset=utf-8',
+    },
   ];
   for (const route of staticSeoRoutes) {
     for (const p of route.paths) {
