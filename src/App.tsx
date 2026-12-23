@@ -6243,12 +6243,12 @@ export default function App() {
             : 'border-white/[0.08] bg-[#080E1A]/90'
         }`}
       >
-        <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-3 px-4 sm:px-6 py-4 lg:flex-row lg:items-center lg:justify-between lg:gap-6 min-w-0">
-          <div className="space-y-1 min-w-0 lg:flex-1 lg:max-w-md">
-            <div className="flex flex-wrap items-center gap-3">
-              <div translate="no" className="notranslate inline-flex flex-col items-center shrink-0">
-                <span className="inline-flex items-center gap-2">
-                  <svg aria-hidden="true" viewBox="0 0 38 36" className="h-5 w-auto shrink-0" fill="none">
+        <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-3 px-3.5 sm:px-6 py-3.5 sm:py-4 lg:flex-row lg:items-center lg:justify-between lg:gap-6 min-w-0">
+          <div className="space-y-1.5 min-w-0 lg:flex-1 lg:max-w-md">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 sm:gap-x-3">
+              <div translate="no" className="notranslate inline-flex flex-col items-start shrink-0">
+                <span className="inline-flex items-center gap-1.5 sm:gap-2">
+                  <svg aria-hidden="true" viewBox="0 0 38 36" className="h-[18px] sm:h-5 w-auto shrink-0" fill="none">
                     <path
                       d="M24.6 19.5 A10.2 10.2 0 1 0 17.5 25.9"
                       stroke={
@@ -6294,7 +6294,7 @@ export default function App() {
                     />
                   </svg>
                   <span
-                    className={`block h-[16px] aspect-[1006/148] overflow-hidden shrink-0 ${
+                    className={`block h-[14px] sm:h-[16px] aspect-[1006/148] overflow-hidden shrink-0 ${
                       holidayTheme === 'moonlit_night'
                         ? 'drop-shadow-[0_1px_8px_rgba(199,210,254,0.28)]'
                         : ''
@@ -6308,25 +6308,25 @@ export default function App() {
                   </span>
                 </span>
                 <span
-                  className={`mt-0.5 text-center text-[8px] font-medium tracking-[0.015em] leading-none select-none ${
+                  className={`mt-0.5 text-[7.5px] sm:text-[8px] font-medium tracking-[0.015em] leading-none select-none ${
                     holidayTheme === 'moonlit_night' ? 'text-indigo-100/90' : 'text-[#B4CFC7]'
                   }`}
                 >
                   Hear the whales before the chart does.
                 </span>
               </div>
-              <span className="text-slate-600" aria-hidden="true">·</span>
-              <span className="text-xs text-slate-400">
+              <span className="hidden sm:inline text-slate-600" aria-hidden="true">·</span>
+              <span className="text-[11px] sm:text-xs text-slate-400 leading-snug">
                 Multi-Chain On-Chain Intelligence &amp; Whale Radar
               </span>
             </div>
-            <p className="text-[11px] text-slate-500">
+            <p className="text-[11px] leading-relaxed text-slate-400/90">
               Quenvora (quenvora.web.id) is a multi-chain altcoin analytics and real-time whale radar platform. Official social channels for feature updates, market research, and community news.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 max-w-full min-w-0 pb-0.5 lg:pb-0">
-            <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400 shrink-0">
+          <div className="flex flex-nowrap sm:flex-wrap items-center gap-2 sm:gap-2.5 max-w-full min-w-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden pb-0.5 lg:pb-0">
+            <span className="text-[10.5px] sm:text-[11px] font-medium uppercase tracking-wider text-slate-400 shrink-0 whitespace-nowrap">
               Official Socials
             </span>
             <a
@@ -6334,7 +6334,7 @@ export default function App() {
               target="_blank"
               rel="noopener noreferrer"
               aria-label="Visit official Quenvora X account at https://x.com/quenvora"
-              className={`group inline-flex min-h-[38px] sm:min-h-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold text-slate-100 hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+              className={`group inline-flex min-h-[34px] sm:min-h-0 items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold text-slate-100 hover:text-white transition-colors whitespace-nowrap shrink-0 ${
                 holidayTheme === 'moonlit_night'
                   ? 'border-indigo-200/25 bg-[#1B224D]/90 hover:border-amber-200/55 hover:bg-[#242D64]'
                   : 'border-white/15 bg-[#10192B] hover:border-[#2DE2B1]/60 hover:bg-[#15223B]'
@@ -6357,7 +6357,7 @@ export default function App() {
               target="_blank"
               rel="noopener noreferrer"
               aria-label="Visit official Quenvora TikTok account at https://www.tiktok.com/@quenvora.chainlabs"
-              className={`group inline-flex min-h-[38px] sm:min-h-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold text-slate-100 hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+              className={`group inline-flex min-h-[34px] sm:min-h-0 items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold text-slate-100 hover:text-white transition-colors whitespace-nowrap shrink-0 ${
                 holidayTheme === 'moonlit_night'
                   ? 'border-indigo-200/25 bg-[#1B224D]/90 hover:border-amber-200/55 hover:bg-[#242D64]'
                   : 'border-white/15 bg-[#10192B] hover:border-[#2DE2B1]/60 hover:bg-[#15223B]'
@@ -6380,7 +6380,7 @@ export default function App() {
               target="_blank"
               rel="noopener noreferrer"
               aria-label="Visit official Quenvora Instagram account at https://www.instagram.com/quenvora.chainlabs/"
-              className={`group inline-flex min-h-[38px] sm:min-h-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold text-slate-100 hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+              className={`group inline-flex min-h-[34px] sm:min-h-0 items-center gap-1.5 rounded-lg border px-2.5 sm:px-3 py-1.5 text-[11px] sm:text-xs font-semibold text-slate-100 hover:text-white transition-colors whitespace-nowrap shrink-0 ${
                 holidayTheme === 'moonlit_night'
                   ? 'border-indigo-200/25 bg-[#1B224D]/90 hover:border-amber-200/55 hover:bg-[#242D64]'
                   : 'border-white/15 bg-[#10192B] hover:border-[#2DE2B1]/60 hover:bg-[#15223B]'
@@ -6407,26 +6407,26 @@ export default function App() {
         >
           <nav
             aria-label="Analytics Guides & Comparisons"
-            className="mx-auto flex w-full max-w-[1440px] flex-wrap items-center gap-x-5 gap-y-2 px-4 sm:px-6 py-2.5 text-[11px] text-slate-400"
+            className="mx-auto flex w-full max-w-[1440px] flex-nowrap sm:flex-wrap items-center gap-x-4 sm:gap-x-5 gap-y-2 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden px-3.5 sm:px-6 py-2.5 text-[11px] text-slate-400"
           >
-            <span className="font-medium uppercase tracking-wider text-slate-500 shrink-0">
+            <span className="font-medium uppercase tracking-wider text-slate-500 shrink-0 whitespace-nowrap">
               Resources
             </span>
             <a
               href="/alternatives/nansen"
-              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap"
+              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap shrink-0"
             >
               Nansen Alternative
             </a>
             <a
               href="/alternatives/arkham"
-              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap"
+              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap shrink-0"
             >
               Arkham Alternative
             </a>
             <a
               href="/whale-radar"
-              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap"
+              className="hover:text-[#2DE2B1] transition-colors whitespace-nowrap shrink-0"
             >
               Whale Radar
             </a>

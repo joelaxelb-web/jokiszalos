@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client';
+import { installDomTranslateGuard } from './utils/domTranslateGuard';
 import App from './App.tsx';
 import './index.css';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
@@ -8,6 +9,8 @@ import {
   readStoredHolidayPreference,
   resolveScheduledHolidayForDate,
 } from './utils/festiveTheme';
+
+installDomTranslateGuard();
 
 const initialHolidayResolution = resolveScheduledHolidayForDate(
   new Date(),
