@@ -951,7 +951,7 @@ async function fetchDexScreenerMarkets(
   maxAgeMs = 12_000
 ): Promise<SolanaTokenMarket[]> {
   const targetChain = normalizeChainId(chainParam || 'all');
-  const cacheKey = `dex-markets:${targetChain}:${customMints.slice(0, 8).join(',')}`;
+  const cacheKey = `dex-markets:${targetChain}:${customMints.length}:${customMints.slice(0, 6).join(',')}`;
   const cached = getCached<SolanaTokenMarket[]>(cacheKey, maxAgeMs);
   if (cached && cached.length > 0) return cached;
 
@@ -964,7 +964,7 @@ async function fetchDexScreenerMarkets(
 
     if (customMints.length > 0) {
       const chunks: string[][] = [];
-      for (let i = 0; i < customMints.length && chunks.length < 2; i += 25) {
+      for (let i = 0; i < customMints.length && chunks.length < 3; i += 25) {
         chunks.push(customMints.slice(i, i + 25));
       }
       for (const ch of chunks) {
@@ -1094,12 +1094,12 @@ async function fetchDexScreenerMarkets(
       (a, b) => b.volume24h - a.volume24h || b.liquidityUsd - a.liquidityUsd
     );
     const mergedMap = new Map<string, SolanaTokenMarket>();
-    for (const m of [...freshMarkets.slice(0, 50), ...topVolMarkets]) {
+    for (const m of [...freshMarkets.slice(0, 70), ...topVolMarkets]) {
       const key = `${m.chainId || 'solana'}:${m.mint.toLowerCase()}`;
       if (!mergedMap.has(key)) {
         mergedMap.set(key, m);
       }
-      if (mergedMap.size >= 120) break;
+      if (mergedMap.size >= 140) break;
     }
 
     const result = Array.from(mergedMap.values());
@@ -1115,6 +1115,7 @@ async function fetchDexScreenerMarkets(
 
 let geckoOhlcvCooldownUntilMs = 0;
 let geckoTradesCooldownUntilMs = 0;
+let geckoNewPoolsCooldownUntilMs = 0;
 const inflightOhlcvRequests = new Map<string, Promise<OhlcvCandle[]>>();
 const inflightTradeRequests = new Map<string, Promise<{ trades: PoolRecentTrade[]; spotPriceUsd: number }>>();
 
@@ -10425,38 +10426,103 @@ async function dispatchStaticApiFallback(
       }
     }
 
-    // 2. Scan REAL newly released & micro-cap pools across target chains (matching server.ts discovery)
+    // 2. Scan REAL per-minute newly released & micro-cap pools across target chains
+    // Combine GeckoTerminal new_pools (minute-level on-chain launches) FIRST + DexScreener profiles/boosts
+    let geckoNewPoolAddrs: string[] = [];
     let freshNewReleaseAddrs: string[] = [];
+    const wantAll = !chain || chain === 'all' || chain === 'all_pumpfun';
+    const normReqChain = normalizeChainId(chain || 'all');
+    const geckoNetMap: Record<string, string> = {
+      solana: 'solana',
+      ethereum: 'eth',
+      base: 'base',
+      bsc: 'bsc',
+      arbitrum: 'arbitrum',
+      polygon: 'polygon_pos',
+      avalanche: 'avax',
+      optimism: 'optimism',
+      sui: 'sui-network',
+      ton: 'ton',
+    };
+    const activeGeckoNets = wantAll
+      ? ['solana', 'eth', 'base']
+      : geckoNetMap[normReqChain]
+      ? [geckoNetMap[normReqChain]]
+      : [];
+
+    const geckoTask =
+      Date.now() >= geckoNewPoolsCooldownUntilMs && activeGeckoNets.length > 0
+        ? Promise.allSettled(
+            activeGeckoNets.flatMap((net) => {
+              const pages = net === 'solana' ? [1, 2] : [1];
+              return pages.map((page) =>
+                baseFetch(
+                  `https://api.geckoterminal.com/api/v2/networks/${encodeURIComponent(net)}/new_pools?page=${page}`,
+                  { headers: { Accept: 'application/json' } },
+                  4500
+                ).then(async (resp) => {
+                  if (resp.status === 429) {
+                    geckoNewPoolsCooldownUntilMs = Date.now() + 25_000;
+                    return [] as string[];
+                  }
+                  if (!resp.ok) return [] as string[];
+                  const json = (await resp.json().catch(() => ({}))) as {
+                    data?: Array<{
+                      relationships?: { base_token?: { data?: { id?: string } } };
+                    }>;
+                  };
+                  const prefix = `${net}_`;
+                  return (json.data ?? [])
+                    .map((pool) => {
+                      const rawId = pool.relationships?.base_token?.data?.id ?? '';
+                      return rawId.startsWith(prefix) ? rawId.slice(prefix.length) : rawId;
+                    })
+                    .filter((addr) => Boolean(addr) && addr !== 'So11111111111111111111111111111111111111112');
+                })
+              );
+            })
+          )
+        : Promise.resolve([] as PromiseSettledResult<string[]>[]);
+
     try {
-      const [profResp, boostResp] = await Promise.all([
+      const [profResp, boostResp, geckoResults] = await Promise.all([
         baseFetch('https://api.dexscreener.com/token-profiles/latest/v1', { headers: { Accept: 'application/json' } }, 4500).catch(() => null),
         baseFetch('https://api.dexscreener.com/token-boosts/latest/v1', { headers: { Accept: 'application/json' } }, 4500).catch(() => null),
+        geckoTask,
       ]);
+      const gAddrs = new Set<string>();
+      for (const gr of geckoResults) {
+        if (gr.status === 'fulfilled') {
+          for (const a of gr.value) {
+            gAddrs.add(a);
+            if (gAddrs.size >= 45) break;
+          }
+        }
+        if (gAddrs.size >= 45) break;
+      }
+      geckoNewPoolAddrs = Array.from(gAddrs);
+
       const rawProfiles = profResp?.ok ? ((await profResp.json().catch(() => [])) as Array<{ chainId?: string; tokenAddress?: string }>) : [];
       const rawBoosts = boostResp?.ok ? ((await boostResp.json().catch(() => [])) as Array<{ chainId?: string; tokenAddress?: string }>) : [];
-      const wantAll = !chain || chain === 'all' || chain === 'all_pumpfun';
-      freshNewReleaseAddrs = Array.from(
-        new Set(
-          [...(Array.isArray(rawProfiles) ? rawProfiles : []), ...(Array.isArray(rawBoosts) ? rawBoosts : [])]
-            .filter((x) => Boolean(x?.tokenAddress) && (wantAll || normalizeChainId(x.chainId || '') === normalizeChainId(chain)))
-            .map((x) => x.tokenAddress!.trim())
-            .slice(0, 40)
-        )
-      );
+      const dexAddrs = [...(Array.isArray(rawProfiles) ? rawProfiles : []), ...(Array.isArray(rawBoosts) ? rawBoosts : [])]
+        .filter((x) => Boolean(x?.tokenAddress) && (wantAll || normalizeChainId(x.chainId || '') === normReqChain))
+        .map((x) => x.tokenAddress!.trim())
+        .slice(0, 35);
+      freshNewReleaseAddrs = Array.from(new Set([...geckoNewPoolAddrs, ...dexAddrs])).slice(0, 75);
     } catch {
-      freshNewReleaseAddrs = [];
+      freshNewReleaseAddrs = geckoNewPoolAddrs;
     }
 
     const tokens = await fetchDexScreenerMarkets(
       chain,
       Array.from(new Set([...freshNewReleaseAddrs, ...followedMintsChecked])),
-      forceRefresh ? 0 : 4_000
+      forceRefresh ? 0 : 3_000
     );
     const nowMs = Date.now();
     const followedSet = new Set(activeFollowed.map((w) => w.walletAddress.toLowerCase()));
 
     // Include ALL on-chain & multi-wallet tokens (both newly released <=72h and older >72h)
-    // as long as they satisfy ALL exact strict selection rules, while prioritizing earliest launches first.
+    // as long as they satisfy ALL exact strict selection rules, prioritizing brand-new per-minute launches FIRST.
     const newReleaseAddrSet = new Set(freshNewReleaseAddrs.map((a) => a.toLowerCase()));
     const candidatePools = tokens
       .filter((t) => {
@@ -10478,14 +10544,16 @@ async function dispatchStaticApiFallback(
       .sort((a, b) => {
         const getAgeTier = (tok: SolanaTokenMarket) => {
           const ageH = tok.pairCreatedAt ? (nowMs - tok.pairCreatedAt) / 3_600_000 : null;
-          if (ageH !== null && ageH <= 24) return 2; // Earliest launches first
-          if ((ageH !== null && ageH <= 72) || newReleaseAddrSet.has(tok.mint.toLowerCase())) return 1; // <=72h second
-          return 0; // Older coins passing strict rules third
+          if (ageH !== null && ageH <= 1) return 4; // Per-minute / <60m brand-new launches FIRST
+          if (ageH !== null && ageH <= 6) return 3; // Early launches <=6h
+          if (ageH !== null && ageH <= 24) return 2; // Fresh launches <=24h
+          if ((ageH !== null && ageH <= 72) || newReleaseAddrSet.has(tok.mint.toLowerCase())) return 1; // <=72h
+          return 0; // Older coins passing strict rules
         };
         const tierDiff = getAgeTier(b) - getAgeTier(a);
         if (tierDiff !== 0) return tierDiff;
         const freshBonus = (tok: SolanaTokenMarket) =>
-          tok.pairCreatedAt ? Math.max(0, 12 - (nowMs - tok.pairCreatedAt) / 3_600_000) : 0;
+          tok.pairCreatedAt ? Math.max(0, 24 - (nowMs - tok.pairCreatedAt) / 3_600_000) : 0;
         const followedBonus = (tok: SolanaTokenMarket) => (followedMintsChecked.has(tok.mint) ? 10 : 0);
         return (
           freshBonus(b) +
@@ -10495,7 +10563,7 @@ async function dispatchStaticApiFallback(
           (freshBonus(a) + followedBonus(a) + a.priceChange5m * 3 + a.volumeSpikeRatio * 3.5)
         );
       })
-      .slice(0, 20);
+      .slice(0, 24);
 
     const suggestedEntries: EarlyWhaleEntryCoin[] = [];
     const newlyReleasedEntries: EarlyWhaleEntryCoin[] = [];
@@ -10539,6 +10607,8 @@ async function dispatchStaticApiFallback(
 
     const getReleasePriorityTier = (item: EarlyWhaleEntryCoin) => {
       const ageH = item.pairAgeHours ?? (item.pairCreatedAt ? (nowMs - item.pairCreatedAt) / 3_600_000 : null);
+      if (ageH !== null && ageH <= 1) return 4;
+      if (ageH !== null && ageH <= 6) return 3;
       if (ageH !== null && ageH <= 24) return 2;
       if (ageH !== null && ageH <= 72) return 1;
       return 0;
@@ -10554,9 +10624,9 @@ async function dispatchStaticApiFallback(
       arr.sort(
         (a, b) =>
           getReleasePriorityTier(b) - getReleasePriorityTier(a) ||
+          (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0) ||
           (b.whaleTrustScore ?? 0) - (a.whaleTrustScore ?? 0) ||
-          (b.expectancy?.profitFactor ?? 0) - (a.expectancy?.profitFactor ?? 0) ||
-          (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
+          (b.expectancy?.profitFactor ?? 0) - (a.expectancy?.profitFactor ?? 0)
       );
     sortByTrust(followedEntries);
     sortByTrust(suggestedEntries);

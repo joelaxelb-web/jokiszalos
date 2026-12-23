@@ -729,7 +729,7 @@ async function fetchMultiChainPumpFunPairs(targetChains: Set<string>, forceRefre
 
   const cacheKey = isAllMode ? 'all-multi' : nonSolanaChains.slice().sort().join(',');
   const cached = multiChainDiscoveryCache.get(cacheKey);
-  const ttlMs = forceRefresh ? 4_000 : 8_000;
+  const ttlMs = forceRefresh ? 3_000 : 6_000;
   if (cached && cached.pairs.length > 0 && Date.now() - cached.timestamp < ttlMs) {
     return cached.pairs;
   }
@@ -997,7 +997,7 @@ let newReleasesMintsCache: { mints: string[]; timestamp: number } | null = null;
 let newReleasesMintsInFlight: Promise<string[]> | null = null;
 
 async function fetchNewlyReleasedSolanaMints(forceRefresh = false): Promise<string[]> {
-  const ttlMs = forceRefresh ? 3_500 : 7_000;
+  const ttlMs = forceRefresh ? 2_500 : 5_000;
   if (newReleasesMintsCache && newReleasesMintsCache.mints.length > 0 && Date.now() - newReleasesMintsCache.timestamp < ttlMs) {
     return newReleasesMintsCache.mints;
   }
@@ -21840,12 +21840,12 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       ]);
       const mergedScanMints = Array.from(
         new Set([
-          ...activeTrackedMintMap.keys(),
           ...newlyReleasedMints,
-          ...discoveryMints,
+          ...activeTrackedMintMap.keys(),
           ...followedMintsSet,
+          ...discoveryMints,
         ])
-      ).slice(0, 120);
+      ).slice(0, 150);
       const discPairs =
         mergedScanMints.length > 0 ? await fetchDexPairsByMints(mergedScanMints) : [];
       const bestDisc = selectBestPairPerMint([...discPairs, ...multiChainPairs], targetChains);
@@ -21883,17 +21883,18 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         .sort((a, b) => {
           const getAgeTier = (t: NormalizedTokenMarket) => {
             const ageH = t.pairCreatedAt ? (nowMs - t.pairCreatedAt) / 3_600_000 : null;
-            if (ageH !== null && ageH <= 24) return 2; // Earliest launches first
-            if ((ageH !== null && ageH <= 72) || newReleaseMintSet.has(t.mint)) return 1; // Newly released <=72h second
-            return 0; // Older established coins passing strict rules third
+            if (ageH !== null && ageH <= 1) return 4; // Per-minute / <60m brand-new launches FIRST
+            if (ageH !== null && ageH <= 6) return 3; // Early launches <=6h
+            if (ageH !== null && ageH <= 24) return 2; // Fresh launches <=24h
+            if ((ageH !== null && ageH <= 72) || newReleaseMintSet.has(t.mint)) return 1; // Newly released <=72h
+            return 0; // Older established coins passing strict rules
           };
           const tierDiff = getAgeTier(b) - getAgeTier(a);
           if (tierDiff !== 0) return tierDiff;
           const scorePool = (t: NormalizedTokenMarket) => {
             const br5 = computeBuyRatio5m(t);
-            const freshnessBonus = t.pairCreatedAt
-              ? Math.max(0, 12 - (nowMs - t.pairCreatedAt) / 3_600_000)
-              : 0;
+            const ageH = t.pairCreatedAt ? (nowMs - t.pairCreatedAt) / 3_600_000 : null;
+            const freshnessBonus = ageH !== null ? Math.max(0, 24 - ageH) : 0;
             return (
               (newReleaseMintSet.has(t.mint) ? 14 : 0) +
               (followedMintsSet.has(t.mint) ? 10 : 0) +
@@ -21905,7 +21906,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           };
           return scorePool(b) - scorePool(a);
         })
-        .slice(0, 20);
+        .slice(0, 24);
 
       const candidatePools = [...trackedPoolsToReaudit, ...freshCandidatePools];
 
@@ -22197,10 +22198,12 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         }
       }
 
-      // Prioritize newly released coins FIRST (<=24h -> 24h-72h -> older >72h),
+      // Prioritize brand-new per-minute launches FIRST (<=1h -> <=6h -> <=24h -> <=72h -> older >72h),
       // while requiring EVERY displayed entry to pass ALL strict selection filters.
       const getReleasePriorityTier = (item: (typeof followedEntries)[number]) => {
         const ageH = item.pairAgeHours ?? (item.pairCreatedAt ? (nowMs - item.pairCreatedAt) / 3_600_000 : null);
+        if (ageH !== null && ageH <= 1) return 4;
+        if (ageH !== null && ageH <= 6) return 3;
         if (ageH !== null && ageH <= 24) return 2;
         if (ageH !== null && ageH <= 72) return 1;
         return 0;
@@ -22217,10 +22220,10 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         arr.sort(
           (a, b) =>
             getReleasePriorityTier(b) - getReleasePriorityTier(a) ||
+            (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0) ||
             b.whaleTrustScore - a.whaleTrustScore ||
             b.expectancy.profitFactor - a.expectancy.profitFactor ||
-            b.expectancy.expectedPct - a.expectancy.expectedPct ||
-            (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
+            b.expectancy.expectedPct - a.expectancy.expectedPct
         );
       sortStrictEntries(suggestedEntries);
       sortPrioritizedNewlyReleased(newlyReleasedEntries);

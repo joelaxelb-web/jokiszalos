@@ -91,11 +91,12 @@ type EarlySortMode = 'trust_score' | 'profit_factor' | 'expectancy' | 'newest';
 const AutoRefreshChip: React.FC<{
   autoRefreshEnabled: boolean;
   isAutoRefreshPaused: boolean;
+  isRefreshing: boolean;
   intervalSec: number;
   resetNonce: number;
   onToggle: () => void;
   onTickDue: () => void;
-}> = React.memo(({ autoRefreshEnabled, isAutoRefreshPaused, intervalSec, resetNonce, onToggle, onTickDue }) => {
+}> = React.memo(({ autoRefreshEnabled, isAutoRefreshPaused, isRefreshing, intervalSec, resetNonce, onToggle, onTickDue }) => {
   const [countdownSec, setCountdownSec] = useState(intervalSec);
   const remainingRef = useRef(intervalSec);
   const onTickDueRef = useRef(onTickDue);
@@ -144,10 +145,16 @@ const AutoRefreshChip: React.FC<{
           : 'border-slate-700 bg-slate-800/80 text-slate-400 hover:text-slate-200'
       }`}
     >
-      <RefreshCw className="h-3 w-3" />
+      <RefreshCw className={`h-3 w-3 ${isRefreshing ? 'animate-spin' : ''}`} />
       <span>
         Auto-Refresh:{' '}
-        {isAutoRefreshPaused ? 'PAUSED' : autoRefreshEnabled ? `${countdownSec}s` : 'OFF'}
+        {isAutoRefreshPaused
+          ? 'PAUSED'
+          : !autoRefreshEnabled
+          ? 'OFF'
+          : isRefreshing
+          ? 'LIVE...'
+          : `${countdownSec}s`}
       </span>
     </button>
   );
@@ -199,7 +206,9 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
   const dismissedMintSetRef = useRef(dismissedMintSet);
   dismissedMintSetRef.current = dismissedMintSet;
 
+  const [isSilentRefreshing, setIsSilentRefreshing] = useState(false);
   const inFlightRef = useRef(false);
+  const pendingRefreshRef = useRef(false);
   const lastPayloadSigRef = useRef<string>('');
   const lastChainRef = useRef<PumpFunChainId>(selectedChain);
   const seenFollowedKeysRef = useRef<Set<string>>(new Set());
@@ -217,12 +226,17 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
 
   const fetchEntries = useCallback(
     async (forceRefresh = false, options?: { silent?: boolean }) => {
-      if (inFlightRef.current) return;
+      if (inFlightRef.current) {
+        if (forceRefresh) pendingRefreshRef.current = true;
+        return;
+      }
       inFlightRef.current = true;
       const showSpinner = forceRefresh && !options?.silent;
       if (showSpinner) {
         setLoading(true);
         setError(null);
+      } else {
+        setIsSilentRefreshing(true);
       }
       try {
         const params = new URLSearchParams();
@@ -300,14 +314,21 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         }
       } finally {
         inFlightRef.current = false;
+        setIsSilentRefreshing(false);
         setLoading(false);
+        if (pendingRefreshRef.current) {
+          pendingRefreshRef.current = false;
+          window.setTimeout(() => {
+            void fetchEntries(true, { silent: true });
+          }, 150);
+        }
       }
     },
     [selectedChain, effectiveRefreshIntervalSec]
   );
 
   useEffect(() => {
-    void fetchEntries(false);
+    void fetchEntries(true);
   }, [fetchEntries, followedWhales.length, selectedChain]);
 
   useEffect(() => {
@@ -467,11 +488,17 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     const getReleaseTier = (item: EarlyWhaleEntryCoin) => {
       const ageH =
         item.pairAgeHours ?? (item.pairCreatedAt ? (nowMs - item.pairCreatedAt) / 3_600_000 : null);
+      if (ageH !== null && ageH <= 1) return 4;
+      if (ageH !== null && ageH <= 6) return 3;
       if (ageH !== null && ageH <= 24) return 2;
       if (ageH !== null && ageH <= 72) return 1;
       return 0;
     };
-    return sortCoins(filtered).sort((a, b) => getReleaseTier(b) - getReleaseTier(a));
+    return sortCoins(filtered).sort(
+      (a, b) =>
+        getReleaseTier(b) - getReleaseTier(a) ||
+        (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
+    );
   }, [data?.newlyReleasedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins]);
 
   const additionalSuggestedEntries = useMemo(() => {
@@ -566,10 +593,24 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                     const ageH =
                       coin.pairAgeHours ??
                       (coin.pairCreatedAt ? (Date.now() - coin.pairCreatedAt) / 3_600_000 : null);
+                    if (ageH !== null && ageH <= 1) {
+                      return (
+                        <span className="rounded border border-emerald-400/50 bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                          Just Launched · &lt;60m
+                        </span>
+                      );
+                    }
+                    if (ageH !== null && ageH <= 6) {
+                      return (
+                        <span className="rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                          Early Launch · &le;6h
+                        </span>
+                      );
+                    }
                     if (ageH !== null && ageH <= 24) {
                       return (
                         <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-                          Early Launch · +25%–50% Upside
+                          Fresh Launch · &le;24h
                         </span>
                       );
                     }
@@ -936,6 +977,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
             <AutoRefreshChip
               autoRefreshEnabled={autoRefreshEnabled}
               isAutoRefreshPaused={isAutoRefreshPaused}
+              isRefreshing={isSilentRefreshing || loading}
               intervalSec={effectiveRefreshIntervalSec}
               resetNonce={timerResetNonce}
               onToggle={handleToggleAutoRefresh}
@@ -1194,7 +1236,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                     Newly Released Tokens · +25%–50% Upside Potential (Strict Selection)
                   </h3>
                   <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
-                    Real-time multi-chain &amp; multi-wallet scan (all token ages; new launches &le;72h prioritized first). Requires Liq &ge;$10K, Cap &le;$2.5M, rising 5m momentum (+0.8%..+32%, Buy &ge;52%), Jupiter routable (&le;3% impact), WR &ge;70%, Anti-Rug &ge;72, PF &ge;1.5x, &amp; EV &ge;+10% (+25%–50% target)
+                    Real-time per-minute on-chain scan (newest launches &lt;60m &rarr; &le;6h &rarr; &le;24h &rarr; &le;72h prioritized first, plus qualifying older multi-wallet coins). Requires Liq &ge;$10K, Cap &le;$2.5M, rising 5m momentum (+0.8%..+32%, Buy &ge;52%), Jupiter routable (&le;3% impact), WR &ge;70%, Anti-Rug &ge;72, PF &ge;1.5x, &amp; EV &ge;+10% (+25%–50% target)
                   </p>
                 </div>
                 <span className="font-mono text-xs text-emerald-300 tabular-nums lg:shrink-0 whitespace-nowrap">
