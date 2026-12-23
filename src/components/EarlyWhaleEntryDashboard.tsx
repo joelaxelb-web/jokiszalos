@@ -88,6 +88,50 @@ const DEFAULT_AUTO_REFRESH_INTERVAL_SEC = 5;
 type EarlyFilterMode = 'strict_ev' | 'low_risk' | 'all';
 type EarlySortMode = 'trust_score' | 'profit_factor' | 'expectancy' | 'newest';
 
+const TokenLogo: React.FC<{
+  logoUri?: string;
+  symbol: string;
+  mint: string;
+  chainId?: string;
+}> = React.memo(({ logoUri, symbol, mint, chainId }) => {
+  const candidates = useMemo(() => {
+    const chainSlug = (chainId || 'solana').toLowerCase();
+    const dexCdn = `https://dd.dexscreener.com/ds-data/tokens/${encodeURIComponent(
+      chainSlug
+    )}/${encodeURIComponent(mint)}.png`;
+    const list: string[] = [];
+    if (logoUri && /^https?:\/\//i.test(logoUri)) list.push(logoUri);
+    if (!list.includes(dexCdn)) list.push(dexCdn);
+    return list;
+  }, [logoUri, mint, chainId]);
+
+  const [idx, setIdx] = useState(0);
+
+  useEffect(() => {
+    setIdx(0);
+  }, [logoUri, mint, chainId]);
+
+  const src = candidates[idx];
+  if (!src) {
+    return (
+      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-slate-700/80 bg-gradient-to-br from-emerald-500/20 to-cyan-500/20 font-mono text-xs font-bold text-slate-100">
+        {symbol.slice(0, 2).toUpperCase()}
+      </div>
+    );
+  }
+
+  return (
+    <img
+      src={src}
+      alt={symbol}
+      loading="lazy"
+      referrerPolicy="no-referrer"
+      onError={() => setIdx((prev) => prev + 1)}
+      className="h-10 w-10 shrink-0 rounded-full border border-slate-700/70 bg-slate-800 object-cover"
+    />
+  );
+});
+
 const AutoRefreshChip: React.FC<{
   autoRefreshEnabled: boolean;
   isAutoRefreshPaused: boolean;
@@ -399,8 +443,13 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     (item: EarlyWhaleEntryCoin) => {
       if (typeof item.strictFilterPassed === 'boolean') return item.strictFilterPassed;
       const { whaleWinRate, whaleTotalAccumUsd, ev, trustScore } = getCoinMetrics(item);
-      const minWr = item.minWinRateRequired ?? 70;
-      const minAccum = item.minAccumulationUsdRequired ?? 1000;
+      const isStrictPool = item.source === 'newly_released_strict';
+      const minWr = isStrictPool ? 72 : item.minWinRateRequired ?? 70;
+      const minAccum = isStrictPool ? 2000 : item.minAccumulationUsdRequired ?? 1000;
+      const minSafety = isStrictPool ? 80 : 72;
+      const minEv = isStrictPool ? 12 : 10;
+      const minPf = isStrictPool ? 1.8 : 1.5;
+      const minTrust = isStrictPool ? 76 : 70;
       return (
         whaleWinRate >= minWr &&
         whaleTotalAccumUsd >= minAccum &&
@@ -408,10 +457,10 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         item.mintAuthorityRenounced &&
         item.freezeAuthorityDisabled &&
         !item.devDumpDetected &&
-        item.rugSafetyScore >= 72 &&
-        ev.expectedPct >= 10 &&
-        ev.profitFactor >= 1.5 &&
-        trustScore >= 70
+        item.rugSafetyScore >= minSafety &&
+        ev.expectedPct >= minEv &&
+        ev.profitFactor >= minPf &&
+        trustScore >= minTrust
       );
     },
     [getCoinMetrics]
@@ -566,18 +615,12 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         {/* Token Identity + Risk Level Indicator */}
         <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-center gap-3 min-w-0 flex-1">
-            {coin.logoUri ? (
-              <img
-                src={coin.logoUri}
-                alt={coin.symbol}
-                referrerPolicy="no-referrer"
-                className="h-9 w-9 shrink-0 rounded-full bg-slate-800 object-cover"
-              />
-            ) : (
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-800 font-mono text-xs font-bold text-slate-200">
-                {coin.symbol.slice(0, 2)}
-              </div>
-            )}
+            <TokenLogo
+              logoUri={coin.logoUri}
+              symbol={coin.symbol}
+              mint={coin.mint}
+              chainId={coin.chainId}
+            />
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="font-display text-sm font-bold text-slate-50 truncate">
@@ -1236,7 +1279,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                     Newly Released Tokens · +25%–50% Upside Potential (Strict Selection)
                   </h3>
                   <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
-                    Real-time per-minute on-chain scan (newest launches &lt;60m &rarr; &le;6h &rarr; &le;24h &rarr; &le;72h prioritized first, plus qualifying older multi-wallet coins). Requires Liq &ge;$10K, Cap &le;$2.5M, rising 5m momentum (+0.8%..+32%, Buy &ge;52%), Jupiter routable (&le;3% impact), WR &ge;70%, Anti-Rug &ge;72, PF &ge;1.5x, &amp; EV &ge;+10% (+25%–50% target)
+                    Ultra-strict real-time scan (newest launches 15m–60m &rarr; &le;6h &rarr; &le;24h &rarr; &le;72h prioritized first). Requires Liq &ge;$20K, MCap $25K–$2.5M, LP/MCap &le;1.4x, 1h Vol &ge;$10K (&ge;30B/&ge;5S anti-honeypot), 5m +1%..+24% (Buy 54%–86%), Jupiter &le;2% impact, Anti-Rug &ge;80, Top-10 &le;38% verified, WR &ge;72%, Accum &ge;$2K, PF &ge;1.8x, EV &ge;+12%, &amp; Trust &ge;76
                   </p>
                 </div>
                 <span className="font-mono text-xs text-emerald-300 tabular-nums lg:shrink-0 whitespace-nowrap">
@@ -1250,7 +1293,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 </div>
               ) : (
                 <div className="rounded-lg border border-slate-800 bg-[#090D16] px-4 py-3 text-xs text-slate-400">
-                  No on-chain or multi-wallet tokens currently meet all strict filters (Liq &ge;$10K, rising 5m momentum, Jupiter routable &le;3% impact, Whale WR &ge;70%, PF &ge;1.5x, EV &ge;+10%). Newly released tokens (&le;72h) are prioritized first whenever qualified. Real-time scan runs every {effectiveRefreshIntervalSec} seconds.
+                  No tokens currently pass all ultra-strict safety &amp; momentum checks (Anti-Rug &ge;80, Top-10 &le;38% verified, Liq &ge;$20K, MCap $25K–$2.5M, anti-honeypot sell check, Jupiter &le;2% impact, WR &ge;72%, Accum &ge;$2K, PF &ge;1.8x, EV &ge;+12%, Trust &ge;76). Scanning every {effectiveRefreshIntervalSec}s so only genuinely safe entries appear.
                 </div>
               )}
             </div>
