@@ -6321,7 +6321,7 @@ export default function App() {
               </span>
             </div>
             <p className="text-[11px] text-slate-500">
-              Official Quenvora social media channels for feature updates, market research, and community news.
+              Quenvora (quenvora.web.id) is a multi-chain altcoin analytics and real-time whale radar platform. Official social channels for feature updates, market research, and community news.
             </p>
           </div>
 
