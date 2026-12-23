@@ -38,6 +38,9 @@ const MIDDOT_REGEX = /^[·•|]$/;
 const stackedAtWidth = new WeakMap<HTMLElement, number>();
 const trackedStacked = new Set<HTMLElement>();
 const hiddenDots = new Set<HTMLElement>();
+const fittedElements = new Set<HTMLElement>();
+const wrappedRows = new Set<HTMLElement>();
+const MOBILE_OVERFLOW_MAX_WIDTH = 768;
 
 function isIgnoredElement(el: HTMLElement): boolean {
   if (!el || !el.isConnected) return true;
@@ -266,69 +269,221 @@ function repairOrphanedMiddots(root: HTMLElement): void {
   }
 }
 
+function isInsideHorizontalScrollContainer(el: HTMLElement): boolean {
+  let curr: HTMLElement | null = el.parentElement;
+  let hops = 0;
+  while (curr && hops < 6) {
+    const cs = window.getComputedStyle(curr);
+    if (
+      (cs.overflowX === 'auto' || cs.overflowX === 'scroll') &&
+      curr.scrollWidth > curr.clientWidth + 1
+    ) {
+      return true;
+    }
+    curr = curr.parentElement;
+    hops += 1;
+  }
+  return false;
+}
+
+function findNearestOverflowBoundary(el: HTMLElement, root: HTMLElement): HTMLElement {
+  let curr: HTMLElement | null = el.parentElement;
+  let hops = 0;
+  while (curr && curr !== root && hops < 6) {
+    const cs = window.getComputedStyle(curr);
+    const rect = curr.getBoundingClientRect();
+    const isBoundedBlock =
+      rect.width >= 120 &&
+      (cs.display === 'block' ||
+        cs.display === 'flex' ||
+        cs.display === 'grid' ||
+        parseFloat(cs.borderLeftWidth) > 0 ||
+        parseFloat(cs.borderRightWidth) > 0);
+    if (isBoundedBlock && cs.overflowX !== 'auto' && cs.overflowX !== 'scroll') {
+      // Stop at a card-like or padded container
+      if (
+        parseFloat(cs.borderRightWidth) > 0 ||
+        parseFloat(cs.paddingRight) >= 8 ||
+        curr.classList.contains('rounded-xl') ||
+        curr.classList.contains('rounded-2xl')
+      ) {
+        return curr;
+      }
+    }
+    curr = curr.parentElement;
+    hops += 1;
+  }
+  return root;
+}
+
+function clearMobileOverflowFixes(): void {
+  for (const el of Array.from(fittedElements)) {
+    if (!el.isConnected) {
+      fittedElements.delete(el);
+      continue;
+    }
+    el.removeAttribute('data-qv-auto-fit');
+    fittedElements.delete(el);
+  }
+  for (const row of Array.from(wrappedRows)) {
+    if (!row.isConnected) {
+      wrappedRows.delete(row);
+      continue;
+    }
+    row.removeAttribute('data-qv-auto-wrap');
+    wrappedRows.delete(row);
+  }
+}
+
+function repairMobileOverflowingElements(root: HTMLElement): void {
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  if (vw <= 0 || vw > MOBILE_OVERFLOW_MAX_WIDTH) {
+    return;
+  }
+  const viewportRight = vw - 4;
+  const candidates = root.querySelectorAll<HTMLElement>(
+    'a, button, span.rounded, div.rounded-lg, div.rounded-xl, div.rounded-2xl'
+  );
+  const maxScan = Math.min(candidates.length, 2200);
+
+  for (let i = 0; i < maxScan; i++) {
+    const el = candidates[i];
+    if (!el.isConnected) continue;
+    if (el.closest(SKIP_ANCESTOR_SELECTOR)) continue;
+    if (el.hasAttribute('data-qv-no-autofix')) continue;
+    if (el.hasAttribute('data-qv-auto-fit')) continue;
+    if (isInsideHorizontalScrollContainer(el)) continue;
+
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    if (cs.position === 'fixed' || cs.position === 'absolute') continue;
+
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+
+    const boundary = findNearestOverflowBoundary(el, root);
+    const bRect = boundary.getBoundingClientRect();
+    const bStyle = window.getComputedStyle(boundary);
+    const padRight = parseFloat(bStyle.paddingRight) || 0;
+    const boundRight = Math.min(viewportRight, bRect.right - padRight + 1);
+
+    const overflowsRight = rect.right > boundRight + 2;
+    const overflowsSelf =
+      cs.whiteSpace === 'nowrap' &&
+      el.scrollWidth > el.clientWidth + 3 &&
+      (el.tagName === 'A' || el.tagName === 'BUTTON' || rect.width >= vw * 0.65);
+
+    if (overflowsRight || overflowsSelf) {
+      el.setAttribute('data-qv-auto-fit', 'true');
+      fittedElements.add(el);
+
+      const parent = el.parentElement;
+      if (parent && parent !== root && !parent.closest(SKIP_ANCESTOR_SELECTOR)) {
+        const pStyle = window.getComputedStyle(parent);
+        if (
+          (pStyle.display === 'flex' || pStyle.display === 'inline-flex') &&
+          pStyle.flexDirection.startsWith('row') &&
+          pStyle.flexWrap === 'nowrap'
+        ) {
+          parent.setAttribute('data-qv-auto-wrap', 'true');
+          wrappedRows.add(parent);
+        }
+      }
+    }
+  }
+}
+
+function getLayoutGuardRoots(explicitRoot?: HTMLElement | null): HTMLElement[] {
+  if (explicitRoot) return [explicitRoot];
+  const roots: HTMLElement[] = [];
+  const mainEl = document.querySelector<HTMLElement>('main');
+  if (mainEl) roots.push(mainEl);
+  const dialogs = document.querySelectorAll<HTMLElement>('[role="dialog"]');
+  for (let i = 0; i < dialogs.length; i++) {
+    const dlg = dialogs[i];
+    if (dlg && !roots.includes(dlg)) {
+      roots.push(dlg);
+    }
+  }
+  if (roots.length === 0 && document.body) {
+    roots.push(document.body);
+  }
+  return roots;
+}
+
 export function runAutoLayoutRepairPass(rootEl?: HTMLElement | null): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
-  const root = rootEl ?? document.querySelector<HTMLElement>('main') ?? document.body;
-  if (!root) return;
+  const roots = getLayoutGuardRoots(rootEl);
+  if (roots.length === 0) return;
 
   releaseWidenedStacks();
 
-  // Pass 1: Detect any crushed horizontal flex container directly
-  const nodes = root.querySelectorAll<HTMLElement>('div, section, article, form');
-  const maxNodes = Math.min(nodes.length, 2200);
-  for (let i = 0; i < maxNodes; i++) {
-    const el = nodes[i];
-    if (isIgnoredElement(el)) continue;
-    if (el.getAttribute('data-qv-auto-stack') === 'true') continue;
-    const cs = window.getComputedStyle(el);
-    if (
-      (cs.display !== 'flex' && cs.display !== 'inline-flex') ||
-      (cs.flexDirection !== 'row' && cs.flexDirection !== 'row-reverse')
-    ) {
-      continue;
-    }
-    const children = el.children;
-    if (children.length < 2) continue;
-
-    for (let j = 0; j < children.length; j++) {
-      const child = children[j];
-      if (!(child instanceof HTMLElement)) continue;
-      if (isCrushedTextChild(el, child)) {
-        stackRow(el);
-        break;
-      }
-    }
+  const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  if (vw > MOBILE_OVERFLOW_MAX_WIDTH) {
+    clearMobileOverflowFixes();
   }
 
-  // Pass 2: Catch any ultra-narrow vertical text node missed above (e.g. nested inside a wrapper)
-  const textEls = root.querySelectorAll<HTMLElement>(TEXT_BLOCK_SELECTOR);
-  const maxText = Math.min(textEls.length, 2400);
-  for (let i = 0; i < maxText; i++) {
-    const el = textEls[i];
-    if (isIgnoredElement(el)) continue;
-    if (el.hasAttribute('data-qv-auto-unwrap')) continue;
-    if (el.closest('[data-qv-auto-stack="true"]')) continue;
-    // Skip wrappers with many element children; target leaf/near-leaf text blocks
-    if (el.children.length > 4) continue;
-    const charCount = countMeaningfulChars(el);
-    if (charCount < 10) continue;
-    if (el.tagName === 'A' || el.closest('button, a')) continue;
-    if (!isVisibleElement(el)) continue;
+  for (const root of roots) {
+    // Pass 1: Detect any crushed horizontal flex container directly
+    const nodes = root.querySelectorAll<HTMLElement>('div, section, article, form');
+    const maxNodes = Math.min(nodes.length, 2200);
+    for (let i = 0; i < maxNodes; i++) {
+      const el = nodes[i];
+      if (isIgnoredElement(el)) continue;
+      if (el.getAttribute('data-qv-auto-stack') === 'true') continue;
+      const cs = window.getComputedStyle(el);
+      if (
+        (cs.display !== 'flex' && cs.display !== 'inline-flex') ||
+        (cs.flexDirection !== 'row' && cs.flexDirection !== 'row-reverse')
+      ) {
+        continue;
+      }
+      const children = el.children;
+      if (children.length < 2) continue;
 
-    const rect = el.getBoundingClientRect();
-    const lh = getEffectiveLineHeight(el);
-    const lines = rect.height / lh;
-    if (rect.width < 46 && lines >= 3.5) {
-      el.setAttribute('data-qv-auto-unwrap', 'true');
-      const flexParent = findNearestFlexRow(el, root);
-      if (flexParent) {
-        stackRow(flexParent);
+      for (let j = 0; j < children.length; j++) {
+        const child = children[j];
+        if (!(child instanceof HTMLElement)) continue;
+        if (isCrushedTextChild(el, child)) {
+          stackRow(el);
+          break;
+        }
       }
     }
-  }
 
-  // Pass 3: Hide orphaned middot separators stranded alone on wrapped lines
-  repairOrphanedMiddots(root);
+    // Pass 2: Catch any ultra-narrow vertical text node missed above (e.g. nested inside a wrapper)
+    const textEls = root.querySelectorAll<HTMLElement>(TEXT_BLOCK_SELECTOR);
+    const maxText = Math.min(textEls.length, 2400);
+    for (let i = 0; i < maxText; i++) {
+      const el = textEls[i];
+      if (isIgnoredElement(el)) continue;
+      if (el.hasAttribute('data-qv-auto-unwrap')) continue;
+      if (el.closest('[data-qv-auto-stack="true"]')) continue;
+      // Skip wrappers with many element children; target leaf/near-leaf text blocks
+      if (el.children.length > 4) continue;
+      const charCount = countMeaningfulChars(el);
+      if (charCount < 10) continue;
+      if (el.tagName === 'A' || el.closest('button, a')) continue;
+      if (!isVisibleElement(el)) continue;
+
+      const rect = el.getBoundingClientRect();
+      const lh = getEffectiveLineHeight(el);
+      const lines = rect.height / lh;
+      if (rect.width < 46 && lines >= 3.5) {
+        el.setAttribute('data-qv-auto-unwrap', 'true');
+        const flexParent = findNearestFlexRow(el, root);
+        if (flexParent) {
+          stackRow(flexParent);
+        }
+      }
+    }
+
+    // Pass 3: Hide orphaned middot separators stranded alone on wrapped lines
+    repairOrphanedMiddots(root);
+
+    // Pass 4: Mobile-only horizontal overflow ("opsite") automatic self-repair
+    repairMobileOverflowingElements(root);
+  }
 }
 
 /**
@@ -378,7 +533,7 @@ export function installAutoLayoutGuard(): () => void {
       ? new MutationObserver(() => schedulePass(180))
       : null;
   if (mutationObserver) {
-    mutationObserver.observe(mainEl ?? document.body, {
+    mutationObserver.observe(document.body, {
       childList: true,
       subtree: true,
     });

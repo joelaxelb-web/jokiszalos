@@ -145,6 +145,41 @@
   [data-qv-hide-dot='true'] {
     display: none !important;
   }
+
+  /* Automatic mobile horizontal overflow ("opsite") self-repair rules */
+  @media (max-width: 768px) {
+    [data-qv-auto-wrap='true'] {
+      flex-wrap: wrap !important;
+      max-width: 100% !important;
+      min-width: 0 !important;
+    }
+
+    [data-qv-auto-fit='true'] {
+      max-width: 100% !important;
+      min-width: 0 !important;
+      box-sizing: border-box !important;
+      white-space: normal !important;
+      overflow-wrap: break-word !important;
+      word-break: break-word !important;
+      height: auto !important;
+    }
+
+    [data-qv-auto-fit='true'] > span {
+      min-width: 0 !important;
+      white-space: normal !important;
+      overflow-wrap: break-word !important;
+      word-break: break-word !important;
+    }
+
+    [data-qv-auto-fit='true'] > svg {
+      flex-shrink: 0 !important;
+    }
+
+    :is(a, button)[data-qv-auto-fit='true'] {
+      justify-content: center !important;
+      text-align: center !important;
+    }
+  }
 }
 
 .btn-primary {
@@ -477,6 +512,8 @@ html[data-holiday-theme='natal'] .qv-snow-cap-sm::before {
   background-position: top center;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 56 10' preserveAspectRatio='none'%3E%3Cpath d='M0,4 C4,0 10,0 14,3 C18,0 24,0 28,3 C33,0 39,0 43,3 C47,0 52,0 56,4 L56,5 C52,7 48,4 44,6 C40,8 35,4 30,6 C26,8 21,4 16,6 C11,8 6,4 0,6 Z' fill='%23F8FAFC' fill-opacity='0.96'/%3E%3C/svg%3E");
   filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.55));
+  max-width: calc(100% - 6px);
+  box-sizing: border-box;
 }
 
 /* Tiny holly-berry & snowflake corner ornament on primary snow buttons */

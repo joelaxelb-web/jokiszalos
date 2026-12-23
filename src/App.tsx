@@ -61,6 +61,7 @@ import {
   initializeNonPhantomProvidersDeferred,
   isValidEvmAddress,
   isValidSupportedAddress,
+  launchDirectMobileTradeApp,
   parseTradeAppTargetFromUrl,
   readMobileTradePreferences,
   recordPrivateDeviceWallet,
@@ -838,6 +839,19 @@ export default function App() {
       event.stopPropagation();
 
       const liveEnv = getWalletEnvironmentDiagnostics();
+      const wantsDirectNativeApp = anchor.dataset.mobileDirectApp === '1';
+
+      if (wantsDirectNativeApp) {
+        const launched = launchDirectMobileTradeApp(parsedTarget, liveEnv);
+        setMobileTradeToast({ target: parsedTarget, optionTitle: launched.appLabel });
+        window.setTimeout(() => {
+          setMobileTradeToast((prev) =>
+            prev && prev.target.url === parsedTarget.url ? null : prev
+          );
+        }, 4500);
+        return;
+      }
+
       const prefs = readMobileTradePreferences();
       const savedRouteId =
         parsedTarget.platform === 'jupiter' ? prefs.jupiterDefault : prefs.pumpfunDefault;
@@ -862,7 +876,13 @@ export default function App() {
         }
       }
 
-      setMobileTradeTarget(parsedTarget);
+      const launched = launchDirectMobileTradeApp(parsedTarget, liveEnv);
+      setMobileTradeToast({ target: parsedTarget, optionTitle: launched.appLabel });
+      window.setTimeout(() => {
+        setMobileTradeToast((prev) =>
+          prev && prev.target.url === parsedTarget.url ? null : prev
+        );
+      }, 4500);
     };
 
     document.addEventListener('click', handleMobileTradeLinkClick, true);
@@ -5729,7 +5749,8 @@ export default function App() {
                   })}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors"
+                  data-mobile-direct-app="1"
+                  className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors max-w-full min-w-0 text-center"
                 >
                   {!earlyWhaleToast.coin.chainId || earlyWhaleToast.coin.chainId === 'solana'
                     ? 'Buy 0.01 SOL'
@@ -5739,7 +5760,8 @@ export default function App() {
                   href={buildPumpFunTradeUrl(earlyWhaleToast.coin.mint, earlyWhaleToast.coin.chainId)}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="rounded-md border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 transition-colors"
+                  data-mobile-direct-app="1"
+                  className="rounded-md border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 transition-colors max-w-full min-w-0 text-center"
                 >
                   Trade Pump.fun
                 </a>

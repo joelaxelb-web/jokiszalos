@@ -132,27 +132,30 @@ export const TokenChartPanel: React.FC<TokenChartPanelProps> = ({
               href={buildChainDexTradeUrl({ action: 'buy', mint, pairAddress, chainId, dexUrl })}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors whitespace-nowrap shrink-0"
+              data-mobile-direct-app="1"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors max-w-full min-w-0 whitespace-normal sm:whitespace-nowrap text-center leading-snug"
             >
-              <span>Buy {symbol} on {dexLabel}</span>
+              <span className="min-w-0 break-words">Buy {symbol} on {dexLabel}</span>
               <ExternalLink className="h-3 w-3 shrink-0" />
             </a>
             <a
               href={buildChainDexTradeUrl({ action: 'sell', mint, pairAddress, chainId, dexUrl })}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-1 rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-[11px] font-semibold text-red-300 hover:bg-red-500/25 transition-colors whitespace-nowrap shrink-0"
+              data-mobile-direct-app="1"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-[11px] font-semibold text-red-300 hover:bg-red-500/25 transition-colors max-w-full min-w-0 whitespace-normal sm:whitespace-nowrap text-center leading-snug"
             >
-              <span>Sell {symbol} on {dexLabel}</span>
+              <span className="min-w-0 break-words">Sell {symbol} on {dexLabel}</span>
               <ExternalLink className="h-3 w-3 shrink-0" />
             </a>
             <a
               href={buildPumpFunTradeUrl(mint, chainId)}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors whitespace-nowrap shrink-0"
+              data-mobile-direct-app="1"
+              className="inline-flex items-center justify-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors max-w-full min-w-0 whitespace-normal sm:whitespace-nowrap text-center leading-snug"
             >
-              <span>Trade {symbol} on Pump.fun</span>
+              <span className="min-w-0 break-words">Trade {symbol} on Pump.fun</span>
               <ExternalLink className="h-3 w-3 shrink-0" />
             </a>
             {dexUrl && (
@@ -1713,10 +1716,11 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
                 }
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors max-w-full min-w-0"
+                data-mobile-direct-app="1"
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors max-w-full min-w-0 leading-snug"
               >
                 <Wallet className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">
+                <span className="truncate min-w-0">
                   Buy {isSolanaChain && quickBuySol > 0 ? `${quickBuySol} SOL ` : ''}via{' '}
                   {directRoute?.optimalDexLabel ?? dexLabel}
                 </span>
@@ -1826,21 +1830,21 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
         </div>
 
         {/* Dynamic Liquidity-Verified Direct Purchase Routing Bar (Manual Confirmation Only) */}
-        <div className="rounded-xl border border-emerald-500/25 bg-[#090D16] px-4 py-3 space-y-2.5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="space-y-1 min-w-0">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-emerald-300">
+        <div className="w-full max-w-full min-w-0 rounded-xl border border-emerald-500/25 bg-[#090D16] px-3 sm:px-4 py-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3 w-full max-w-full min-w-0">
+            <div className="space-y-1 w-full sm:w-auto sm:flex-1 max-w-full min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-emerald-300 max-w-full min-w-0">
                 <ShieldCheck className="h-4 w-4 shrink-0" />
-                <span>
+                <span className="min-w-0 break-words">
                   Direct Purchase · Liquidity-Verified DEX Route for {symbol}
                 </span>
                 {directRouteLoading ? (
-                  <span className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-300">
-                    <RefreshCw className="h-2.5 w-2.5 animate-spin" />
+                  <span className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[10px] text-sky-300 max-w-full">
+                    <RefreshCw className="h-2.5 w-2.5 animate-spin shrink-0" />
                     Verifying Pool...
                   </span>
                 ) : directRoute ? (
-                  <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300 tabular-nums">
+                  <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300 tabular-nums max-w-full break-words leading-snug">
                     Verified Pool ✓ · {directRoute.optimalDexLabel} · Liq{' '}
                     {formatCompactUsd(directRoute.optimalLiquidityUsd)} ·{' '}
                     {directRoute.poolsVerifiedCount} Active Pools
@@ -1849,13 +1853,13 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
                       : ''}
                   </span>
                 ) : directRouteError ? (
-                  <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-300">
+                  <span className="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] text-amber-300 max-w-full break-words">
                     Direct DEX Fallback ({directRouteError})
                   </span>
                 ) : null}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400 max-w-full min-w-0">
                 <span>Mint: {shortenAddress(mint)}</span>
                 <button
                   type="button"
@@ -1866,12 +1870,12 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
                       window.setTimeout(() => setCopiedMint(false), 1800);
                     }
                   }}
-                  className="inline-flex items-center gap-1 rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-white"
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-white shrink-0"
                 >
                   {copiedMint ? (
-                    <Check className="h-2.5 w-2.5 text-emerald-400" />
+                    <Check className="h-2.5 w-2.5 text-emerald-400 shrink-0" />
                   ) : (
-                    <Copy className="h-2.5 w-2.5" />
+                    <Copy className="h-2.5 w-2.5 shrink-0" />
                   )}
                   <span>{copiedMint ? 'Mint Copied' : 'Copy Mint'}</span>
                 </button>
@@ -1882,7 +1886,7 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
                 {directRoute && directRoute.jupiterRouteLabels.length > 0 && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="text-sky-300">
+                    <span className="text-sky-300 break-words min-w-0">
                       Hops: {directRoute.jupiterRouteLabels.join(' → ')}
                     </span>
                   </>
@@ -1890,15 +1894,15 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto max-w-full min-w-0">
               <button
                 type="button"
                 onClick={() => void verifyDirectRoute()}
                 disabled={directRouteLoading}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-[#0F1623] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:border-sky-500/40 hover:text-sky-300 disabled:opacity-50 transition-colors"
+                className="inline-flex items-center justify-center gap-1 rounded-lg border border-slate-700 bg-[#0F1623] px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:border-sky-500/40 hover:text-sky-300 disabled:opacity-50 transition-colors max-w-full min-w-0 shrink-0"
               >
                 <RefreshCw
-                  className={`h-3 w-3 ${directRouteLoading ? 'animate-spin' : ''}`}
+                  className={`h-3 w-3 shrink-0 ${directRouteLoading ? 'animate-spin' : ''}`}
                 />
                 <span>Re-Verify Route</span>
               </button>
@@ -1916,21 +1920,23 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
                 }
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors whitespace-nowrap"
+                data-mobile-direct-app="1"
+                className="inline-flex w-full sm:w-auto max-w-full min-w-0 items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 sm:py-1.5 text-center text-xs font-semibold text-slate-950 hover:bg-emerald-400 transition-colors whitespace-normal sm:whitespace-nowrap break-words leading-snug"
               >
-                <span>
+                <span className="min-w-0 break-words">
                   Direct Purchase ({symbol} · {directRoute?.optimalDexLabel ?? dexLabel})
                 </span>
-                <ExternalLink className="h-3.5 w-3.5" />
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
               </a>
               <a
                 href={buildPumpFunTradeUrl(mint, chainId)}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors whitespace-nowrap"
+                data-mobile-direct-app="1"
+                className="inline-flex flex-1 sm:flex-initial max-w-full min-w-0 items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-2 sm:py-1.5 text-center text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors whitespace-normal sm:whitespace-nowrap leading-snug"
               >
-                <span>Trade Pump.fun</span>
-                <ExternalLink className="h-3.5 w-3.5" />
+                <span className="min-w-0 break-words">Trade Pump.fun</span>
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
               </a>
               <a
                 href={buildChainDexTradeUrl({
@@ -1942,10 +1948,11 @@ export const TokenChartModal: React.FC<TokenChartModalProps> = ({
                 })}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-1.5 text-xs font-semibold text-red-300 hover:bg-red-500/25 transition-colors whitespace-nowrap"
+                data-mobile-direct-app="1"
+                className="inline-flex flex-1 sm:flex-initial max-w-full min-w-0 items-center justify-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 px-3 py-2 sm:py-1.5 text-center text-xs font-semibold text-red-300 hover:bg-red-500/25 transition-colors whitespace-normal sm:whitespace-nowrap leading-snug"
               >
-                <span>Sell on {dexLabel}</span>
-                <ExternalLink className="h-3.5 w-3.5" />
+                <span className="min-w-0 break-words">Sell on {dexLabel}</span>
+                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
               </a>
             </div>
           </div>

@@ -3602,8 +3602,22 @@ export function launchMobileExternalApp(primaryHref: string, fallbackHref?: stri
     primaryHref.startsWith('http://') ||
     primaryHref.startsWith('intent://');
 
+  const safeNavigate = (url: string) => {
+    try {
+      window.location.href = url;
+    } catch {
+      if (fallbackHref && fallbackHref !== url) {
+        try {
+          window.location.href = fallbackHref;
+        } catch {
+          window.open(fallbackHref, '_blank', 'noopener,noreferrer');
+        }
+      }
+    }
+  };
+
   if (isHttpsOrIntent || !fallbackHref || fallbackHref === primaryHref) {
-    window.location.href = primaryHref;
+    safeNavigate(primaryHref);
     return;
   }
 
@@ -3621,11 +3635,11 @@ export function launchMobileExternalApp(primaryHref: string, fallbackHref?: stri
     document.removeEventListener('visibilitychange', onLeave);
     window.removeEventListener('pagehide', onPageHide);
     if (!leftPage && document.visibilityState === 'visible') {
-      window.location.href = fallbackHref;
+      safeNavigate(fallbackHref);
     }
   }, 1350);
 
-  window.location.href = primaryHref;
+  safeNavigate(primaryHref);
 }
 
 export type MobileTradePlatform = 'jupiter' | 'pumpfun';
@@ -3701,29 +3715,163 @@ export function parseTradeAppTargetFromUrl(rawHref: string): MobileTradeAppTarge
   }
   const host = parsed.hostname.toLowerCase();
   if (host === 'jup.ag' || host.endsWith('.jup.ag')) {
-    const outMint = parsed.searchParams.get('outputMint') || undefined;
-    const inMint = parsed.searchParams.get('inputMint') || undefined;
+    const outMint =
+      parsed.searchParams.get('outputMint') ||
+      parsed.searchParams.get('buy') ||
+      undefined;
+    const inMint =
+      parsed.searchParams.get('inputMint') ||
+      parsed.searchParams.get('sell') ||
+      undefined;
+    let pathMint: string | undefined;
+    const parts = parsed.pathname.split('/').filter(Boolean);
+    if (parts[0] === 'swap' && parts[1] && parts[1].includes('-')) {
+      const [pIn, pOut] = parts[1].split('-');
+      pathMint =
+        pOut && pOut !== 'SOL' && pOut !== SOL_NATIVE_MINT
+          ? pOut
+          : pIn && pIn !== 'SOL' && pIn !== SOL_NATIVE_MINT
+          ? pIn
+          : pOut || pIn;
+    }
     const mint =
-      outMint && outMint !== 'So11111111111111111111111111111111111111112'
+      outMint && outMint !== SOL_NATIVE_MINT
         ? outMint
-        : inMint || outMint;
+        : inMint && inMint !== SOL_NATIVE_MINT
+        ? inMint
+        : pathMint || outMint || inMint;
     return {
       platform: 'jupiter',
       url: parsed.toString(),
-      mint,
+      mint: mint && mint.trim().length >= 20 ? mint.trim() : undefined,
     };
   }
   if (host === 'pump.fun' || host.endsWith('.pump.fun')) {
     const parts = parsed.pathname.split('/').filter(Boolean);
     const coinIdx = parts.indexOf('coin');
     const mint = coinIdx >= 0 && parts[coinIdx + 1] ? parts[coinIdx + 1] : parts[parts.length - 1];
+    let safeMint: string | undefined;
+    if (mint) {
+      try {
+        const decoded = decodeURIComponent(mint.trim());
+        safeMint = decoded.length >= 20 ? decoded : undefined;
+      } catch {
+        safeMint = mint.trim().length >= 20 ? mint.trim() : undefined;
+      }
+    }
     return {
       platform: 'pumpfun',
       url: parsed.toString(),
-      mint: mint && mint.length >= 20 ? mint : undefined,
+      mint: safeMint,
     };
   }
   return null;
+}
+
+export function buildNativeMobileTradeAppLaunch(
+  target: MobileTradeAppTarget,
+  env?: WalletEnvironmentDiagnostics
+): {
+  primaryHref: string;
+  fallbackHref: string;
+  appLabel: string;
+  isCurrentWebview: boolean;
+} {
+  const liveEnv = env ?? getWalletEnvironmentDiagnostics();
+  const isJupiter = target.platform === 'jupiter';
+  const appLabel = isJupiter ? 'Jupiter App' : 'Pump.fun App';
+
+  let parsed: URL;
+  try {
+    parsed = new URL(target.url);
+  } catch {
+    const fallbackUrl = isJupiter
+      ? target.mint
+        ? buildJupiterSwapUrl({ action: 'buy', mint: target.mint })
+        : 'https://jup.ag/swap'
+      : target.mint
+      ? buildPumpFunTradeUrl(target.mint)
+      : 'https://pump.fun/board';
+    parsed = new URL(fallbackUrl);
+  }
+
+  // Ensure canonical host and exact coin mint parameters
+  if (isJupiter) {
+    if (!parsed.hostname.endsWith('jup.ag')) {
+      parsed = new URL(
+        target.mint
+          ? buildJupiterSwapUrl({ action: 'buy', mint: target.mint })
+          : 'https://jup.ag/swap'
+      );
+    }
+    if (
+      target.mint &&
+      !parsed.searchParams.get('outputMint') &&
+      !parsed.searchParams.get('buy')
+    ) {
+      parsed.searchParams.set('sell', SOL_NATIVE_MINT);
+      parsed.searchParams.set('buy', target.mint);
+      parsed.searchParams.set('inputMint', SOL_NATIVE_MINT);
+      parsed.searchParams.set('outputMint', target.mint);
+    }
+  } else {
+    if (!parsed.hostname.endsWith('pump.fun')) {
+      parsed = new URL(
+        target.mint ? buildPumpFunTradeUrl(target.mint) : 'https://pump.fun/board'
+      );
+    } else if (target.mint && !parsed.pathname.includes('/coin/')) {
+      const chainParam = parsed.searchParams.get('chain') || undefined;
+      parsed = new URL(buildPumpFunTradeUrl(target.mint, chainParam));
+    }
+  }
+
+  const cleanHttpsUrl = parsed.toString();
+
+  if (liveEnv.isInWalletBrowser) {
+    return {
+      primaryHref: cleanHttpsUrl,
+      fallbackHref: cleanHttpsUrl,
+      appLabel: liveEnv.inAppWalletLabel || appLabel,
+      isCurrentWebview: true,
+    };
+  }
+
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const isAndroid = /android/i.test(ua);
+
+  if (isAndroid) {
+    const pkg = isJupiter ? 'ag.jup.jupiter.android' : 'com.batonresearch.pump';
+    const hostPath = `${parsed.host}${parsed.pathname}${parsed.search}`;
+    const intentUrl = `intent://${hostPath}#Intent;scheme=https;package=${pkg};S.browser_fallback_url=${encodeURIComponent(cleanHttpsUrl)};end`;
+    return {
+      primaryHref: intentUrl,
+      fallbackHref: cleanHttpsUrl,
+      appLabel,
+      isCurrentWebview: false,
+    };
+  }
+
+  return {
+    primaryHref: cleanHttpsUrl,
+    fallbackHref: cleanHttpsUrl,
+    appLabel,
+    isCurrentWebview: false,
+  };
+}
+
+export function launchDirectMobileTradeApp(
+  target: MobileTradeAppTarget,
+  env?: WalletEnvironmentDiagnostics
+): { appLabel: string; fallbackHref: string } {
+  const launch = buildNativeMobileTradeAppLaunch(target, env);
+  if (typeof window !== 'undefined') {
+    if (launch.isCurrentWebview) {
+      window.location.href = launch.primaryHref;
+    } else {
+      launchMobileExternalApp(launch.primaryHref, launch.fallbackHref);
+    }
+  }
+  return { appLabel: launch.appLabel, fallbackHref: launch.fallbackHref };
 }
 
 export function buildMobileTradeDestinations(params: {
@@ -3758,17 +3906,23 @@ export function buildMobileTradeDestinations(params: {
     });
   }
 
+  const parsedTarget = parseTradeAppTargetFromUrl(params.tradeUrl);
+  const nativeLaunch = buildNativeMobileTradeAppLaunch(
+    parsedTarget ?? { platform: params.platform, url: params.tradeUrl },
+    env
+  );
+
   options.push({
     id: 'native_app',
     title: params.platform === 'jupiter' ? 'Jupiter Mobile App' : 'Pump.fun App',
     subtitle:
       params.platform === 'jupiter'
-        ? 'Switch directly to the Jupiter mobile app (Universal Link)'
-        : 'Switch directly to the Pump.fun mobile app (Universal Link)',
+        ? 'Open directly in the Jupiter mobile app to this coin mint'
+        : 'Open directly in the Pump.fun mobile app to this coin mint',
     badge: !env.isInWalletBrowser ? 'Direct App' : 'Official App',
     recommended: !env.isInWalletBrowser,
-    href: params.tradeUrl,
-    fallbackHref: params.tradeUrl,
+    href: nativeLaunch.primaryHref,
+    fallbackHref: nativeLaunch.fallbackHref,
   });
 
   const walletChoices: Array<{
