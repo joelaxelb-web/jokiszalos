@@ -1030,24 +1030,25 @@ export const WhaleEarlyEntryPanel: React.FC<WhaleEarlyEntryPanelProps> = ({
                       )}
                     </div>
 
-                    <div className="flex items-center gap-3 text-xs text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-slate-400 max-w-full min-w-0">
                       <a
                         href={buildChainExplorerAccountUrl(coin.mint, coin.chainId, coin.url)}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 hover:text-slate-100"
+                        className="inline-flex items-center gap-1 hover:text-slate-100 whitespace-nowrap"
                       >
                         <span>{explorerLabel}</span>
-                        <ExternalLink className="h-3 w-3" />
+                        <ExternalLink className="h-3 w-3 shrink-0" />
                       </a>
                       <a
                         href={buildPumpFunTradeUrl(coin.mint, coin.chainId)}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-300 hover:bg-emerald-500/25"
+                        data-mobile-direct-app="1"
+                        className="inline-flex items-center justify-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 font-medium text-emerald-300 hover:bg-emerald-500/25 max-w-full min-w-0 whitespace-nowrap"
                       >
                         <span>Pump.fun</span>
-                        <ExternalLink className="h-3 w-3" />
+                        <ExternalLink className="h-3 w-3 shrink-0" />
                       </a>
                       <a
                         href={buildChainDexTradeUrl({
@@ -1059,10 +1060,11 @@ export const WhaleEarlyEntryPanel: React.FC<WhaleEarlyEntryPanelProps> = ({
                         })}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-medium text-emerald-400 hover:text-emerald-300"
+                        data-mobile-direct-app="1"
+                        className="inline-flex items-center justify-center gap-1 font-medium text-emerald-400 hover:text-emerald-300 max-w-full min-w-0 whitespace-nowrap"
                       >
                         <span>{dexLabel}</span>
-                        <ExternalLink className="h-3 w-3" />
+                        <ExternalLink className="h-3 w-3 shrink-0" />
                       </a>
                     </div>
                   </div>

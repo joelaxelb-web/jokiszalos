@@ -16339,7 +16339,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       };
     }
   >();
-  const ACTIVE_NEWLY_RELEASED_HOLD_MS = 240_000;
+  const ACTIVE_NEWLY_RELEASED_HOLD_MS = 20_000;
 
   const jupiterQuoteCheckCache = new Map<string, { data: JupiterExecutionCheck; timestamp: number }>();
   const jupiterQuoteCheckInFlight = new Map<string, Promise<JupiterExecutionCheck>>();
@@ -21839,7 +21839,12 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         fetchMultiChainPumpFunPairs(targetChains, forceRefresh).catch(() => [] as DexPairRaw[]),
       ]);
       const mergedScanMints = Array.from(
-        new Set([...activeTrackedMintMap.keys(), ...newlyReleasedMints, ...discoveryMints])
+        new Set([
+          ...activeTrackedMintMap.keys(),
+          ...newlyReleasedMints,
+          ...discoveryMints,
+          ...followedMintsSet,
+        ])
       ).slice(0, 120);
       const discPairs =
         mergedScanMints.length > 0 ? await fetchDexPairsByMints(mergedScanMints) : [];
@@ -21847,22 +21852,23 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       const newReleaseMintSet = new Set(newlyReleasedMints);
 
       const normalizedDiscPools = Array.from(bestDisc.values()).map(normalizePair);
+      // Real-time strict mode: do not retain stale hold pools; audit live candidates directly
       const trackedPoolsToReaudit = normalizedDiscPools.filter((t) => {
-        if (followedMintsSet.has(t.mint)) return false;
         const tracked = activeTrackedMintMap.get(t.mint);
         if (!tracked) return false;
-        if (t.priceUsd <= 0 || t.liquidityUsd < 6_000 || t.liquidityUsd > 250_000) return false;
-        return t.priceChange5m > -4.0;
+        if (t.priceUsd <= 0 || t.liquidityUsd < 10_000 || t.liquidityUsd > 250_000) return false;
+        return t.priceChange5m >= 0.8 && t.priceChange5m <= 32;
       });
       const trackedReauditMintSet = new Set(trackedPoolsToReaudit.map((t) => t.mint));
 
+      // Include BOTH newly released (<=72h, prioritized first!) AND older on-chain / multi-wallet coins
+      // as long as they satisfy ALL exact strict selection rules.
       const freshCandidatePools = normalizedDiscPools
         .filter((t) => {
-          if (followedMintsSet.has(t.mint) || trackedReauditMintSet.has(t.mint)) return false;
+          if (trackedReauditMintSet.has(t.mint)) return false;
           if (t.mint === SOL_MINT || STABLE_MINTS_SET.has(t.mint)) return false;
           if (t.priceUsd <= 0 || t.liquidityUsd < 10_000 || t.liquidityUsd > 250_000) return false;
           const ageHours = t.pairCreatedAt ? (nowMs - t.pairCreatedAt) / 3_600_000 : null;
-          if (ageHours !== null && ageHours > 72) return false;
           if (t.marketCap > 2_500_000) return false;
           if (t.volume1h < 3_000 && t.txns1hBuys < 20) return false;
           const br5 = computeBuyRatio5m(t);
@@ -21875,6 +21881,14 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           return t.volumeSpikeRatio >= 0.85 || (br5 >= 56 && t.volume5m >= 1_200);
         })
         .sort((a, b) => {
+          const getAgeTier = (t: NormalizedTokenMarket) => {
+            const ageH = t.pairCreatedAt ? (nowMs - t.pairCreatedAt) / 3_600_000 : null;
+            if (ageH !== null && ageH <= 24) return 2; // Earliest launches first
+            if ((ageH !== null && ageH <= 72) || newReleaseMintSet.has(t.mint)) return 1; // Newly released <=72h second
+            return 0; // Older established coins passing strict rules third
+          };
+          const tierDiff = getAgeTier(b) - getAgeTier(a);
+          if (tierDiff !== 0) return tierDiff;
           const scorePool = (t: NormalizedTokenMarket) => {
             const br5 = computeBuyRatio5m(t);
             const freshnessBonus = t.pairCreatedAt
@@ -21882,6 +21896,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
               : 0;
             return (
               (newReleaseMintSet.has(t.mint) ? 14 : 0) +
+              (followedMintsSet.has(t.mint) ? 10 : 0) +
               freshnessBonus +
               Math.max(-10, Math.min(35, t.priceChange5m * 2.4)) +
               (br5 - 50) * 0.85 +
@@ -21890,7 +21905,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           };
           return scorePool(b) - scorePool(a);
         })
-        .slice(0, 16);
+        .slice(0, 20);
 
       const candidatePools = [...trackedPoolsToReaudit, ...freshCandidatePools];
 
@@ -21961,21 +21976,19 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             const jupOrgScore = Math.round(jupProf?.organicScore ?? 0);
             const dexEstBuyVol1h = Math.round(tok.volume1h * (tok.buyRatio1h / 100));
             const hasRising5mGate =
-              Boolean(trackedEntry) ||
-              (tok.priceChange5m >= 0.8 &&
-                tok.priceChange5m <= 32 &&
-                br5Tok >= 52 &&
-                tok.txns5mBuys >= 4 &&
-                tok.txns5mBuys > tok.txns5mSells &&
-                tok.volume5m >= 500);
+              tok.priceChange5m >= 0.8 &&
+              tok.priceChange5m <= 32 &&
+              br5Tok >= 52 &&
+              tok.txns5mBuys >= 4 &&
+              tok.txns5mBuys > tok.txns5mSells &&
+              tok.volume5m >= 500;
             const hasStrongPoolBuyFlow =
-              isNewRelease &&
               hasRising5mGate &&
               ((jupOrgBuy1h >= 300 && jupOrgBuy1h >= jupOrgSell1h * 1.15) ||
                 (dexEstBuyVol1h >= 2_500 && tok.txns1hBuys >= 12 && (br5Tok >= 52 || tok.buyRatio1h >= 52)) ||
                 (br5Tok >= 55 && tok.volume5m >= 1_000 && tok.txns5mBuys >= 6));
 
-            if ((!whaleAct || whaleAct.whales.length === 0) && !hasStrongPoolBuyFlow && !trackedEntry) {
+            if ((!whaleAct || whaleAct.whales.length === 0) && !hasStrongPoolBuyFlow) {
               continue;
             }
 
@@ -22038,9 +22051,9 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
               trackedEntry?.entryAttribution.totalAccumulatedUsd ?? 0
             );
 
-            const entrySource: 'newly_released_strict' | 'market_whale_suggestion' = isNewRelease
-              ? 'newly_released_strict'
-              : 'market_whale_suggestion';
+            // Always evaluate every candidate against the FULL strict selection ruleset (new or older)
+            const entrySource: 'newly_released_strict' | 'market_whale_suggestion' =
+              'newly_released_strict';
 
             const leadAddr =
               qualified?.w.walletAddress ??
@@ -22145,48 +22158,6 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
                     accumulatedAt: leadAccumulatedAt,
                   },
                 });
-              } else if (trackedEntry && nowMs - trackedEntry.lastStrictPassAt <= ACTIVE_NEWLY_RELEASED_HOLD_MS) {
-                const holdAudited = await auditSub50kToken(
-                  tok,
-                  {
-                    walletAddress: leadAddr,
-                    walletLabel: qualified
-                      ? `Whale ${leadAddr.slice(0, 4)}...${leadAddr.slice(-4)}`
-                      : `Organic Flow (${jupProf?.stats1h?.numOrganicBuyers ?? Math.round(tok.txns5mBuys)} buyers)`,
-                    actionLabel: `NEW LAUNCH · BUY ${leadBuyCount}x (${tok.symbol})`,
-                    accumulatedUsd: Math.round(qualified?.w.totalBuyUsd ?? totalAccumUsd),
-                    totalAccumulatedUsd: totalAccumUsd,
-                    winRatePct: leadWr,
-                    tokenAmount: 0,
-                    accumulatedAt: qualified?.w.lastTradeAt ?? new Date().toISOString(),
-                    txSignature: leadTx,
-                    explorerUrl: leadTx
-                      ? buildServerChainExplorerUrl(leadTx, tok.chainId, 'tx')
-                      : buildServerChainExplorerUrl(leadAddr, tok.chainId, 'account'),
-                    isFollowed: followedSet.has(leadAddr),
-                  },
-                  entrySource,
-                  {
-                    prefetchedTrades: whaleAct?.rawTrades,
-                    jupiterCheck,
-                    jupiterOrganicBuyPct,
-                    isHeldActiveContinuation: true,
-                    entryPriceUsd: trackedEntry.entryPriceUsd,
-                  }
-                ).catch(() => null);
-
-                const holdPassed = Boolean(
-                  holdAudited &&
-                    holdAudited.riskLevel === 'Low' &&
-                    holdAudited.strictFilterPassed &&
-                    holdAudited.expectancy.tpOptimalPct >= 25 &&
-                    holdAudited.expectancy.tpOptimalPct <= 50
-                );
-                if (holdPassed) {
-                  finalAudited = holdAudited;
-                } else {
-                  activeStrictNewlyReleasedMap.delete(trackKey);
-                }
               } else if (trackedEntry) {
                 activeStrictNewlyReleasedMap.delete(trackKey);
               }
@@ -22198,7 +22169,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             if (
               finalAudited.expectancy.tpOptimalPct < 25 ||
               finalAudited.expectancy.tpOptimalPct > 50 ||
-              finalAudited.expectancy.expectedPct < (trackedEntry ? 8 : 10)
+              finalAudited.expectancy.expectedPct < 10
             ) {
               continue;
             }
@@ -22208,16 +22179,32 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       );
       await Promise.all(candWorkers);
 
+      const seenSuggestedMints = new Set<string>();
+      const seenStrictMints = new Set<string>();
       for (const item of discResults) {
         if (!item) continue;
-        if (item.source === 'newly_released_strict') {
+        if (item.source === 'newly_released_strict' && !seenStrictMints.has(item.mint)) {
+          seenStrictMints.add(item.mint);
           newlyReleasedEntries.push(item);
         }
-        if (item.liquidityUsd < 50_000) {
+        if (
+          item.liquidityUsd < 50_000 &&
+          !followedMintsSet.has(item.mint) &&
+          !seenSuggestedMints.has(item.mint)
+        ) {
+          seenSuggestedMints.add(item.mint);
           suggestedEntries.push(item);
         }
       }
 
+      // Prioritize newly released coins FIRST (<=24h -> 24h-72h -> older >72h),
+      // while requiring EVERY displayed entry to pass ALL strict selection filters.
+      const getReleasePriorityTier = (item: (typeof followedEntries)[number]) => {
+        const ageH = item.pairAgeHours ?? (item.pairCreatedAt ? (nowMs - item.pairCreatedAt) / 3_600_000 : null);
+        if (ageH !== null && ageH <= 24) return 2;
+        if (ageH !== null && ageH <= 72) return 1;
+        return 0;
+      };
       const sortStrictEntries = (arr: typeof followedEntries) =>
         arr.sort(
           (a, b) =>
@@ -22226,8 +22213,17 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             b.expectancy.expectedPct - a.expectancy.expectedPct ||
             (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
         );
+      const sortPrioritizedNewlyReleased = (arr: typeof followedEntries) =>
+        arr.sort(
+          (a, b) =>
+            getReleasePriorityTier(b) - getReleasePriorityTier(a) ||
+            b.whaleTrustScore - a.whaleTrustScore ||
+            b.expectancy.profitFactor - a.expectancy.profitFactor ||
+            b.expectancy.expectedPct - a.expectancy.expectedPct ||
+            (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
+        );
       sortStrictEntries(suggestedEntries);
-      sortStrictEntries(newlyReleasedEntries);
+      sortPrioritizedNewlyReleased(newlyReleasedEntries);
 
       const lowRiskCount = followedEntries.filter((e) => e.riskLevel === 'Low').length;
       const strictQualifiedCount = followedEntries.filter((e) => e.strictFilterPassed).length;

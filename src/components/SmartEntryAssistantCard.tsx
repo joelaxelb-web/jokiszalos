@@ -1084,21 +1084,23 @@ export const SmartEntryAssistantCard: React.FC<SmartEntryAssistantCardProps> = (
             href={buildPumpFunTradeUrl(mint, chainId)}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 font-semibold text-emerald-200 hover:bg-emerald-500/25 transition-colors"
+            data-mobile-direct-app="1"
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 font-semibold text-emerald-200 hover:bg-emerald-500/25 transition-colors max-w-full min-w-0 whitespace-normal sm:whitespace-nowrap text-center leading-snug"
           >
-            <span>Pump.fun</span>
-            <ExternalLink className="h-3 w-3" />
+            <span className="min-w-0 break-words">Pump.fun</span>
+            <ExternalLink className="h-3 w-3 shrink-0" />
           </a>
           <a
             href={optimalBuyUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-emerald-400 transition-colors"
+            data-mobile-direct-app="1"
+            className="inline-flex w-full sm:w-auto max-w-full min-w-0 items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 sm:py-1.5 font-semibold text-slate-950 hover:bg-emerald-400 transition-colors whitespace-normal sm:whitespace-nowrap break-words text-center leading-snug"
           >
-            <span>
+            <span className="min-w-0 break-words">
               Direct Entry {effectiveSol} SOL ({directRoute?.optimalDexLabel ?? getChainDexLabel(chainId, mint)})
             </span>
-            <ExternalLink className="h-3 w-3" />
+            <ExternalLink className="h-3 w-3 shrink-0" />
           </a>
         </div>
       </div>

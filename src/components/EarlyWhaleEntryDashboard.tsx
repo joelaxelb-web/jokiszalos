@@ -310,6 +310,14 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     void fetchEntries(false);
   }, [fetchEntries, followedWhales.length, selectedChain]);
 
+  useEffect(() => {
+    const onReconnect = () => {
+      void fetchEntries(true, { silent: true });
+    };
+    window.addEventListener('qv:self-heal-reconnect', onReconnect);
+    return () => window.removeEventListener('qv:self-heal-reconnect', onReconnect);
+  }, [fetchEntries]);
+
   const handleToggleAutoRefresh = useCallback(() => {
     setAutoRefreshEnabled((prev) => !prev);
     setTimerResetNonce((n) => n + 1);
@@ -455,7 +463,15 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         : filterMode === 'low_risk'
         ? raw.filter((item) => item.riskLevel === 'Low')
         : raw;
-    return sortCoins(filtered);
+    const nowMs = Date.now();
+    const getReleaseTier = (item: EarlyWhaleEntryCoin) => {
+      const ageH =
+        item.pairAgeHours ?? (item.pairCreatedAt ? (nowMs - item.pairCreatedAt) / 3_600_000 : null);
+      if (ageH !== null && ageH <= 24) return 2;
+      if (ageH !== null && ageH <= 72) return 1;
+      return 0;
+    };
+    return sortCoins(filtered).sort((a, b) => getReleaseTier(b) - getReleaseTier(a));
   }, [data?.newlyReleasedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins]);
 
   const additionalSuggestedEntries = useMemo(() => {
@@ -545,11 +561,31 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 >
                   {chainMeta.shortLabel}
                 </span>
-                {coin.source === 'newly_released_strict' && (
-                  <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
-                    Newly Listed · +25%–50% Upside
-                  </span>
-                )}
+                {coin.source === 'newly_released_strict' &&
+                  (() => {
+                    const ageH =
+                      coin.pairAgeHours ??
+                      (coin.pairCreatedAt ? (Date.now() - coin.pairCreatedAt) / 3_600_000 : null);
+                    if (ageH !== null && ageH <= 24) {
+                      return (
+                        <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                          Early Launch · +25%–50% Upside
+                        </span>
+                      );
+                    }
+                    if (ageH !== null && ageH <= 72) {
+                      return (
+                        <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                          Newly Listed · +25%–50% Upside
+                        </span>
+                      );
+                    }
+                    return (
+                      <span className="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-300">
+                        On-Chain Strict Match · +25%–50%
+                      </span>
+                    );
+                  })()}
                 <span className="text-xs text-slate-400 truncate">{coin.name}</span>
               </div>
               <p className="font-mono text-[11px] text-slate-400 tabular-nums">
@@ -767,8 +803,8 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         </div>
 
         {/* Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5">
-          <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5 w-full min-w-0">
+          <div className="flex flex-wrap items-center gap-2 max-w-full min-w-0">
             <button
               type="button"
               onClick={() =>
@@ -782,9 +818,9 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                   chainId: coin.chainId,
                 })
               }
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white transition-colors"
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white transition-colors max-w-full min-w-0"
             >
-              <BarChart2 className="h-3.5 w-3.5" />
+              <BarChart2 className="h-3.5 w-3.5 shrink-0" />
               <span>Open Chart</span>
             </button>
 
@@ -794,13 +830,13 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 onAddWatchlist(coin.mint);
                 setAddedWatchlist((prev) => new Set(prev).add(coin.mint));
               }}
-              className="rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white transition-colors whitespace-nowrap"
+              className="rounded-lg border border-slate-700 bg-slate-800/70 px-3 py-1.5 text-xs font-medium text-slate-200 hover:text-white transition-colors whitespace-nowrap max-w-full min-w-0"
             >
               {isWatchAdded ? 'In Watchlist ✓' : '+ Watchlist'}
             </button>
           </div>
 
-          <div className="flex items-center gap-3 text-xs text-slate-400">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-slate-400 max-w-full min-w-0">
             {coin.accumulatedByWhale.explorerUrl && (
               <a
                 href={
@@ -814,24 +850,25 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 }
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex items-center gap-1 hover:text-slate-100"
+                className="inline-flex items-center gap-1 hover:text-slate-100 whitespace-nowrap"
               >
                 <span>Tx {explorerLabel}</span>
-                <ExternalLink className="h-3 w-3" />
+                <ExternalLink className="h-3 w-3 shrink-0" />
               </a>
             )}
             <a
               href={buildPumpFunTradeUrl(coin.mint, coin.chainId)}
               target="_blank"
               rel="noopener noreferrer"
-              className={`inline-flex items-center gap-1 rounded px-2 py-1 font-medium transition-colors ${
+              data-mobile-direct-app="1"
+              className={`inline-flex items-center justify-center gap-1 rounded px-2 py-1 font-medium transition-colors max-w-full min-w-0 whitespace-nowrap ${
                 isPumpCoin
                   ? 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
                   : 'border border-slate-700 bg-slate-800/80 text-slate-200 hover:border-emerald-500/40 hover:text-emerald-300'
               }`}
             >
               <span>Pump.fun</span>
-              <ExternalLink className="h-3 w-3" />
+              <ExternalLink className="h-3 w-3 shrink-0" />
             </a>
             <a
               href={buildChainDexTradeUrl({
@@ -843,10 +880,11 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
               })}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1 font-medium text-emerald-400 hover:text-emerald-300"
+              data-mobile-direct-app="1"
+              className="inline-flex items-center justify-center gap-1 font-medium text-emerald-400 hover:text-emerald-300 max-w-full min-w-0 whitespace-nowrap"
             >
               <span>{dexLabel}</span>
-              <ExternalLink className="h-3 w-3" />
+              <ExternalLink className="h-3 w-3 shrink-0" />
             </a>
           </div>
         </div>
@@ -1156,7 +1194,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                     Newly Released Tokens · +25%–50% Upside Potential (Strict Selection)
                   </h3>
                   <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
-                    Real-time pool scan (&le;72h, Liq &ge;$10K, Cap &le;$2.5M) requiring rising 5m momentum (+0.8%..+32%, Buy &ge;52%), Jupiter routable (&le;3% impact), WR &ge;70%, Anti-Rug &ge;72, PF &ge;1.5x, &amp; EV &ge;+10% (+25%–50% target)
+                    Real-time multi-chain &amp; multi-wallet scan (all token ages; new launches &le;72h prioritized first). Requires Liq &ge;$10K, Cap &le;$2.5M, rising 5m momentum (+0.8%..+32%, Buy &ge;52%), Jupiter routable (&le;3% impact), WR &ge;70%, Anti-Rug &ge;72, PF &ge;1.5x, &amp; EV &ge;+10% (+25%–50% target)
                   </p>
                 </div>
                 <span className="font-mono text-xs text-emerald-300 tabular-nums lg:shrink-0 whitespace-nowrap">
@@ -1170,7 +1208,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 </div>
               ) : (
                 <div className="rounded-lg border border-slate-800 bg-[#090D16] px-4 py-3 text-xs text-slate-400">
-                  No newly released tokens (&le;72h) currently meet all strict filters (Liq &ge;$10K, rising 5m momentum, Jupiter routable &le;3% impact, Whale WR &ge;70%, PF &ge;1.5x, EV &ge;+10%). Real-time scan runs every {effectiveRefreshIntervalSec} seconds.
+                  No on-chain or multi-wallet tokens currently meet all strict filters (Liq &ge;$10K, rising 5m momentum, Jupiter routable &le;3% impact, Whale WR &ge;70%, PF &ge;1.5x, EV &ge;+10%). Newly released tokens (&le;72h) are prioritized first whenever qualified. Real-time scan runs every {effectiveRefreshIntervalSec} seconds.
                 </div>
               )}
             </div>

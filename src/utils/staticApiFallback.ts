@@ -1019,12 +1019,13 @@ async function fetchDexScreenerMarkets(
       );
     }
 
-    // Grab top boosted, latest boosted, & latest profiles from DexScreener across ALL chains
+    // Grab latest profiles, latest boosted, & top boosted from DexScreener across ALL chains
+    // Prioritize newest profiles & boosts first so newly-released coins are never starved by older top boosts
     fetchTasks.push(
       Promise.allSettled([
-        baseFetch('https://api.dexscreener.com/token-boosts/top/v1'),
-        baseFetch('https://api.dexscreener.com/token-boosts/latest/v1'),
         baseFetch('https://api.dexscreener.com/token-profiles/latest/v1'),
+        baseFetch('https://api.dexscreener.com/token-boosts/latest/v1'),
+        baseFetch('https://api.dexscreener.com/token-boosts/top/v1'),
       ])
         .then(async (responses) => {
           const collectedAddrs = new Set<string>();
@@ -1039,20 +1040,26 @@ async function fetchDexScreenerMarkets(
               if (!it.tokenAddress) continue;
               if (targetChain === 'all' || normalizeChainId(it.chainId) === targetChain) {
                 collectedAddrs.add(it.tokenAddress.trim());
-                if (collectedAddrs.size >= 30) break;
+                if (collectedAddrs.size >= 60) break;
               }
             }
+            if (collectedAddrs.size >= 60) break;
           }
           const addrList = Array.from(collectedAddrs);
-          if (addrList.length > 0) {
-            const pr = await baseFetch(
-              `https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(addrList.join(','))}`
-            );
-            if (pr.ok) {
-              const pj = (await pr.json()) as { pairs?: DexScreenerPairRaw[] };
-              if (Array.isArray(pj.pairs)) collectedPairs.push(...pj.pairs);
-            }
+          const chunks: string[][] = [];
+          for (let i = 0; i < addrList.length && chunks.length < 2; i += 30) {
+            chunks.push(addrList.slice(i, i + 30));
           }
+          await Promise.all(
+            chunks.map(async (chunk) => {
+              const pr = await baseFetch(
+                `https://api.dexscreener.com/latest/dex/tokens/${encodeURIComponent(chunk.join(','))}`
+              ).catch(() => null);
+              if (!pr || !pr.ok) return;
+              const pj = (await pr.json().catch(() => ({}))) as { pairs?: DexScreenerPairRaw[] };
+              if (Array.isArray(pj.pairs)) collectedPairs.push(...pj.pairs);
+            })
+          );
         })
         .catch(() => {})
     );
@@ -1074,9 +1081,28 @@ async function fetchDexScreenerMarkets(
       }
     }
 
-    const result = Array.from(byKey.values())
-      .sort((a, b) => b.volume24h - a.volume24h || b.liquidityUsd - a.liquidityUsd)
-      .slice(0, 90);
+    const nowMs = Date.now();
+    const allMarkets = Array.from(byKey.values());
+    const freshMarkets = allMarkets
+      .filter((m) => {
+        if (m.liquidityUsd < 10_000) return false;
+        if (!m.pairCreatedAt) return false;
+        return (nowMs - m.pairCreatedAt) / 3_600_000 <= 72;
+      })
+      .sort((a, b) => (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0));
+    const topVolMarkets = allMarkets.sort(
+      (a, b) => b.volume24h - a.volume24h || b.liquidityUsd - a.liquidityUsd
+    );
+    const mergedMap = new Map<string, SolanaTokenMarket>();
+    for (const m of [...freshMarkets.slice(0, 50), ...topVolMarkets]) {
+      const key = `${m.chainId || 'solana'}:${m.mint.toLowerCase()}`;
+      if (!mergedMap.has(key)) {
+        mergedMap.set(key, m);
+      }
+      if (mergedMap.size >= 120) break;
+    }
+
+    const result = Array.from(mergedMap.values());
 
     return setCached(cacheKey, result);
   })().finally(() => {
@@ -4831,6 +4857,73 @@ function deriveRealWhaleMetricsFromTrades(input: {
   };
 }
 
+interface StaticJupCheckResult {
+  routable: boolean;
+  singleSideImpactPct: number;
+  roundTripCostPct: number;
+  routeLabel: string;
+}
+
+const staticJupQuoteCache = new Map<string, { data: StaticJupCheckResult; ts: number }>();
+const STATIC_JUP_FRESH_MS = 20_000;
+const STATIC_JUP_ERROR_FALLBACK_MS = 35_000;
+
+async function fetchStaticJupiterExecutionCheck(mint: string): Promise<StaticJupCheckResult | null> {
+  const cached = staticJupQuoteCache.get(mint);
+  if (cached && Date.now() - cached.ts < STATIC_JUP_FRESH_MS) {
+    return cached.data;
+  }
+
+  const endpoints = [
+    `https://lite-api.jup.ag/swap/v1/quote?inputMint=So11111111111111111111111111111111111111112&outputMint=${encodeURIComponent(
+      mint
+    )}&amount=500000000&slippageBps=250`,
+    `https://quote-api.jup.ag/v6/quote?inputMint=So11111111111111111111111111111111111111112&outputMint=${encodeURIComponent(
+      mint
+    )}&amount=500000000&slippageBps=250`,
+  ];
+
+  for (const endpoint of endpoints) {
+    try {
+      const qRes = await baseFetch(endpoint, { headers: { Accept: 'application/json' } }, 3000);
+      if (!qRes.ok) continue;
+      const qJson = (await qRes.json()) as {
+        outAmount?: string;
+        priceImpactPct?: string | number;
+        routePlan?: Array<{ swapInfo?: { label?: string } }>;
+      };
+      const outAmt = Number(qJson.outAmount ?? 0);
+      const impact = Number((Math.abs(Number(qJson.priceImpactPct ?? 0)) * 100).toFixed(2));
+      const routable =
+        Number.isFinite(outAmt) &&
+        outAmt > 0 &&
+        Array.isArray(qJson.routePlan) &&
+        qJson.routePlan.length > 0;
+      const result: StaticJupCheckResult = {
+        routable,
+        singleSideImpactPct: impact,
+        roundTripCostPct: Number(Math.min(8.0, Math.max(0.5, impact * 2 + 0.65)).toFixed(2)),
+        routeLabel:
+          (qJson.routePlan ?? [])
+            .map((r) => r.swapInfo?.label)
+            .filter(Boolean)
+            .slice(0, 2)
+            .join(' → ') || 'Jupiter AMM',
+      };
+      staticJupQuoteCache.set(mint, { data: result, ts: Date.now() });
+      return result;
+    } catch {
+      // Try next fallback endpoint
+    }
+  }
+
+  // Only tolerate a brief transient network/429 blip — never keep stale routability for minutes
+  if (cached && Date.now() - cached.ts < STATIC_JUP_ERROR_FALLBACK_MS && cached.data.routable) {
+    return cached.data;
+  }
+  return null;
+}
+
 async function auditStaticPoolWithRealOnChain(
   tok: SolanaTokenMarket,
   source: 'followed_whale' | 'market_whale_suggestion' | 'newly_released_strict',
@@ -4868,7 +4961,23 @@ async function auditStaticPoolWithRealOnChain(
   const summaries = summarizeWhalesFromTrades(trades);
   const realBuyWhale = summaries.find((w) => w.netBuyUsd > 0 && w.buyCount >= 1);
 
-  if (!forcedWhale && !realBuyWhale) {
+  const buyRatio5mPre =
+    tok.txns5mBuys + tok.txns5mSells > 0
+      ? (tok.txns5mBuys / (tok.txns5mBuys + tok.txns5mSells)) * 100
+      : tok.buyRatio1h * 100;
+  const dexEstBuyVol1h = Math.round(tok.volume1h * (tok.buyRatio1h / 100));
+  const hasVerifiedPoolBuyFlow =
+    source === 'newly_released_strict' &&
+    tok.priceChange5m >= 0.8 &&
+    tok.priceChange5m <= 32 &&
+    buyRatio5mPre >= 52 &&
+    tok.txns5mBuys >= 4 &&
+    tok.txns5mBuys > tok.txns5mSells &&
+    tok.volume5m >= 500 &&
+    ((dexEstBuyVol1h >= 2_500 && tok.txns1hBuys >= 12 && (buyRatio5mPre >= 52 || tok.buyRatio1h * 100 >= 52)) ||
+      (buyRatio5mPre >= 55 && tok.volume5m >= 1_000 && tok.txns5mBuys >= 6));
+
+  if (!forcedWhale && !realBuyWhale && !hasVerifiedPoolBuyFlow) {
     return null;
   }
 
@@ -4950,63 +5059,51 @@ async function auditStaticPoolWithRealOnChain(
   const combinedBuyPressurePct = Number(((recentBuyPressurePct * 0.5 + tok.buyRatio1h * 100 * 0.5)).toFixed(1));
 
   const whale = realBuyWhale;
+  const estFlowBuyUsd = hasVerifiedPoolBuyFlow
+    ? Math.max(Math.round(dexEstBuyVol1h * 0.35), Math.round(tok.volume5m * (buyRatio5mPre / 100)))
+    : 0;
+  const estFlowSellUsd = hasVerifiedPoolBuyFlow
+    ? Math.max(0, Math.round(tok.volume5m * (1 - buyRatio5mPre / 100)))
+    : 0;
+  const effectiveBuyCount = whale?.buyCount ?? Math.max(1, poolWhaleBuyCount, tok.txns5mBuys);
+  const effectiveSellCount = whale?.sellCount ?? (recentSellUsd > 0 ? 1 : Math.max(0, tok.txns5mSells));
+  const effectiveBuyUsd = Math.max(
+    forcedWhale?.accumulatedUsd ?? 0,
+    whale?.totalBuyUsd ?? 0,
+    hasVerifiedPoolBuyFlow ? estFlowBuyUsd : 0
+  );
+  const effectiveSellUsd = whale?.totalSellUsd ?? (recentSellUsd > 0 ? recentSellUsd : estFlowSellUsd);
+  const effectiveNetBuyUsd = Math.max(
+    forcedWhale?.accumulatedUsd ?? 0,
+    whale?.netBuyUsd ?? 0,
+    hasVerifiedPoolBuyFlow ? Math.max(0, estFlowBuyUsd - estFlowSellUsd) : 0
+  );
+
   const whaleMetrics = deriveRealWhaleMetricsFromTrades({
-    buyCount: whale?.buyCount ?? Math.max(1, poolWhaleBuyCount),
-    sellCount: whale?.sellCount ?? (recentSellUsd > 0 ? 1 : 0),
-    totalBuyUsd: Math.max(forcedWhale?.accumulatedUsd ?? 0, whale?.totalBuyUsd ?? 0),
-    totalSellUsd: whale?.totalSellUsd ?? recentSellUsd,
-    netBuyUsd: Math.max(forcedWhale?.accumulatedUsd ?? 0, whale?.netBuyUsd ?? 0),
+    buyCount: effectiveBuyCount,
+    sellCount: effectiveSellCount,
+    totalBuyUsd: effectiveBuyUsd,
+    totalSellUsd: effectiveSellUsd,
+    netBuyUsd: effectiveNetBuyUsd,
     priceChange1h: tok.priceChange1h,
+    portfolioValueUsd: hasVerifiedPoolBuyFlow ? Math.max(12_000, estFlowBuyUsd * 2) : undefined,
   });
 
   const totalAccumulatedUsd = Math.round(
-    Math.max(forcedWhale?.accumulatedUsd ?? 0, whale?.totalBuyUsd ?? 0, poolWhaleAccumUsd)
+    Math.max(forcedWhale?.accumulatedUsd ?? 0, whale?.totalBuyUsd ?? 0, poolWhaleAccumUsd, estFlowBuyUsd)
   );
   const latestTx = whale?.recentTrades?.[0]?.txHash;
-  const targetWalletAddr = forcedWhale?.walletAddress || whale!.walletAddress;
+  const targetWalletAddr = forcedWhale?.walletAddress || whale?.walletAddress || tok.pairAddress;
 
   const buyRatio5m =
     (tok.txns5mBuys + tok.txns5mSells) > 0
       ? Number(((tok.txns5mBuys / (tok.txns5mBuys + tok.txns5mSells)) * 100).toFixed(1))
       : Number((tok.buyRatio1h * 100).toFixed(1));
 
-  let jupiterCheck: { routable: boolean; singleSideImpactPct: number; roundTripCostPct: number; routeLabel: string } | null = null;
-  if (isSolChain && source === 'newly_released_strict') {
-    try {
-      const qRes = await fetch(
-        `https://lite-api.jup.ag/swap/v1/quote?inputMint=So11111111111111111111111111111111111111112&outputMint=${encodeURIComponent(
-          tok.mint
-        )}&amount=500000000&slippageBps=250`
-      );
-      if (qRes.ok) {
-        const qJson = (await qRes.json()) as {
-          outAmount?: string;
-          priceImpactPct?: string | number;
-          routePlan?: Array<{ swapInfo?: { label?: string } }>;
-        };
-        const outAmt = Number(qJson.outAmount ?? 0);
-        const impact = Number((Math.abs(Number(qJson.priceImpactPct ?? 0)) * 100).toFixed(2));
-        const routable =
-          Number.isFinite(outAmt) &&
-          outAmt > 0 &&
-          Array.isArray(qJson.routePlan) &&
-          qJson.routePlan.length > 0;
-        jupiterCheck = {
-          routable,
-          singleSideImpactPct: impact,
-          roundTripCostPct: Number(Math.min(8.0, Math.max(0.5, impact * 2 + 0.65)).toFixed(2)),
-          routeLabel:
-            (qJson.routePlan ?? [])
-              .map((r) => r.swapInfo?.label)
-              .filter(Boolean)
-              .slice(0, 2)
-              .join(' → ') || 'Jupiter AMM',
-        };
-      }
-    } catch {
-      // Non-fatal quote check in browser fallback
-    }
-  }
+  const jupiterCheck =
+    isSolChain && source === 'newly_released_strict'
+      ? await fetchStaticJupiterExecutionCheck(tok.mint)
+      : null;
 
   const { hours: pairAgeHours, label: pairAgeLabel } = formatStaticPairAge(tok.pairCreatedAt);
 
@@ -5147,13 +5244,17 @@ async function auditStaticPoolWithRealOnChain(
       walletAddress: targetWalletAddr,
       walletLabel:
         forcedWhale?.walletLabel ||
-        `Whale ${targetWalletAddr.slice(0, 4)}...${targetWalletAddr.slice(-4)}`,
+        (whale
+          ? `Whale ${targetWalletAddr.slice(0, 4)}...${targetWalletAddr.slice(-4)}`
+          : `Organic Flow (${effectiveBuyCount} buys)`),
       actionLabel:
         forcedWhale?.actionLabel ||
         (source === 'newly_released_strict'
-          ? `NEWLY LAUNCHED · BUY ${whale!.buyCount}x (${tok.symbol})`
-          : `BUY ${whale!.buyCount}x (${tok.symbol})`),
-      accumulatedUsd: Math.round(forcedWhale?.accumulatedUsd || whale!.totalBuyUsd),
+          ? pairAgeHours !== null && pairAgeHours <= 72
+            ? `NEWLY LAUNCHED · BUY ${effectiveBuyCount}x (${tok.symbol})`
+            : `STRICT MATCH · BUY ${effectiveBuyCount}x (${tok.symbol})`
+          : `BUY ${effectiveBuyCount}x (${tok.symbol})`),
+      accumulatedUsd: Math.round(forcedWhale?.accumulatedUsd || whale?.totalBuyUsd || effectiveBuyUsd),
       totalAccumulatedUsd,
       winRatePct: whaleMetrics.winRatePct,
       tokenAmount: forcedWhale?.tokenAmount ?? 0,
@@ -10324,19 +10425,45 @@ async function dispatchStaticApiFallback(
       }
     }
 
-    // 2. Scan REAL newly released & micro-cap pools across target chains using genuine pool trades
-    const tokens = await fetchDexScreenerMarkets(chain, [], forceRefresh ? 0 : 2_500);
+    // 2. Scan REAL newly released & micro-cap pools across target chains (matching server.ts discovery)
+    let freshNewReleaseAddrs: string[] = [];
+    try {
+      const [profResp, boostResp] = await Promise.all([
+        baseFetch('https://api.dexscreener.com/token-profiles/latest/v1', { headers: { Accept: 'application/json' } }, 4500).catch(() => null),
+        baseFetch('https://api.dexscreener.com/token-boosts/latest/v1', { headers: { Accept: 'application/json' } }, 4500).catch(() => null),
+      ]);
+      const rawProfiles = profResp?.ok ? ((await profResp.json().catch(() => [])) as Array<{ chainId?: string; tokenAddress?: string }>) : [];
+      const rawBoosts = boostResp?.ok ? ((await boostResp.json().catch(() => [])) as Array<{ chainId?: string; tokenAddress?: string }>) : [];
+      const wantAll = !chain || chain === 'all' || chain === 'all_pumpfun';
+      freshNewReleaseAddrs = Array.from(
+        new Set(
+          [...(Array.isArray(rawProfiles) ? rawProfiles : []), ...(Array.isArray(rawBoosts) ? rawBoosts : [])]
+            .filter((x) => Boolean(x?.tokenAddress) && (wantAll || normalizeChainId(x.chainId || '') === normalizeChainId(chain)))
+            .map((x) => x.tokenAddress!.trim())
+            .slice(0, 40)
+        )
+      );
+    } catch {
+      freshNewReleaseAddrs = [];
+    }
+
+    const tokens = await fetchDexScreenerMarkets(
+      chain,
+      Array.from(new Set([...freshNewReleaseAddrs, ...followedMintsChecked])),
+      forceRefresh ? 0 : 4_000
+    );
     const nowMs = Date.now();
     const followedSet = new Set(activeFollowed.map((w) => w.walletAddress.toLowerCase()));
 
+    // Include ALL on-chain & multi-wallet tokens (both newly released <=72h and older >72h)
+    // as long as they satisfy ALL exact strict selection rules, while prioritizing earliest launches first.
+    const newReleaseAddrSet = new Set(freshNewReleaseAddrs.map((a) => a.toLowerCase()));
     const candidatePools = tokens
       .filter((t) => {
-        if (followedMintsChecked.has(t.mint)) return false;
         if (t.priceUsd <= 0 || t.liquidityUsd < 10_000 || t.liquidityUsd > 250_000) return false;
         if (t.marketCap > 2_500_000) return false;
         if (t.volume1h < 3_000 && t.txns1hBuys < 20) return false;
         const ageHours = t.pairCreatedAt ? (nowMs - t.pairCreatedAt) / 3_600_000 : null;
-        if (ageHours !== null && ageHours > 72) return false;
         const br5 = (t.txns5mBuys + t.txns5mSells) > 0
           ? (t.txns5mBuys / (t.txns5mBuys + t.txns5mSells)) * 100
           : t.buyRatio1h * 100;
@@ -10348,39 +10475,74 @@ async function dispatchStaticApiFallback(
         if ((ageHours === null || ageHours > 24) && t.priceChange24h > 180) return false;
         return t.volumeSpikeRatio >= 0.85 || (br5 >= 56 && t.volume5m >= 1_200);
       })
-      .sort(
-        (a, b) =>
+      .sort((a, b) => {
+        const getAgeTier = (tok: SolanaTokenMarket) => {
+          const ageH = tok.pairCreatedAt ? (nowMs - tok.pairCreatedAt) / 3_600_000 : null;
+          if (ageH !== null && ageH <= 24) return 2; // Earliest launches first
+          if ((ageH !== null && ageH <= 72) || newReleaseAddrSet.has(tok.mint.toLowerCase())) return 1; // <=72h second
+          return 0; // Older coins passing strict rules third
+        };
+        const tierDiff = getAgeTier(b) - getAgeTier(a);
+        if (tierDiff !== 0) return tierDiff;
+        const freshBonus = (tok: SolanaTokenMarket) =>
+          tok.pairCreatedAt ? Math.max(0, 12 - (nowMs - tok.pairCreatedAt) / 3_600_000) : 0;
+        const followedBonus = (tok: SolanaTokenMarket) => (followedMintsChecked.has(tok.mint) ? 10 : 0);
+        return (
+          freshBonus(b) +
+          followedBonus(b) +
           b.priceChange5m * 3 +
           b.volumeSpikeRatio * 3.5 -
-          (a.priceChange5m * 3 + a.volumeSpikeRatio * 3.5)
-      )
-      .slice(0, 10);
+          (freshBonus(a) + followedBonus(a) + a.priceChange5m * 3 + a.volumeSpikeRatio * 3.5)
+        );
+      })
+      .slice(0, 20);
 
     const suggestedEntries: EarlyWhaleEntryCoin[] = [];
     const newlyReleasedEntries: EarlyWhaleEntryCoin[] = [];
 
-    for (const tok of candidatePools) {
-      const ageHours = tok.pairCreatedAt ? (nowMs - tok.pairCreatedAt) / 3_600_000 : null;
-      const isNew = ageHours !== null && ageHours <= 72;
-      const src: 'newly_released_strict' | 'market_whale_suggestion' = isNew
-        ? 'newly_released_strict'
-        : 'market_whale_suggestion';
-      const audited = await auditStaticPoolWithRealOnChain(tok, src).catch(() => null);
-      await new Promise((r) => setTimeout(r, 180));
-      if (!audited) continue;
+    // Audit ALL candidate pools concurrently (max 3) against the FULL strict selection ruleset
+    const auditedBatch = await runWithConcurrency(candidatePools, 3, async (tok) => {
+      return auditStaticPoolWithRealOnChain(tok, 'newly_released_strict').catch(() => null);
+    });
 
+    const seenStrictMints = new Set<string>();
+    const seenSuggestedMints = new Set<string>();
+    for (const audited of auditedBatch) {
+      if (!audited) continue;
       const { entry } = audited;
       if (followedSet.has(entry.accumulatedByWhale.walletAddress.toLowerCase())) {
         entry.accumulatedByWhale.isFollowed = true;
       }
-      if (entry.source === 'newly_released_strict' && entry.strictFilterPassed) {
+      if (
+        entry.source === 'newly_released_strict' &&
+        entry.strictFilterPassed &&
+        entry.riskLevel === 'Low' &&
+        entry.expectancy &&
+        entry.expectancy.tpOptimalPct >= 25 &&
+        entry.expectancy.tpOptimalPct <= 50 &&
+        entry.expectancy.expectedPct >= 10 &&
+        !seenStrictMints.has(entry.mint)
+      ) {
+        seenStrictMints.add(entry.mint);
         newlyReleasedEntries.push(entry);
       }
-      if (entry.liquidityUsd < 50_000 && entry.strictFilterPassed) {
+      if (
+        entry.liquidityUsd < 50_000 &&
+        entry.strictFilterPassed &&
+        !followedMintsChecked.has(entry.mint) &&
+        !seenSuggestedMints.has(entry.mint)
+      ) {
+        seenSuggestedMints.add(entry.mint);
         suggestedEntries.push(entry);
       }
     }
 
+    const getReleasePriorityTier = (item: EarlyWhaleEntryCoin) => {
+      const ageH = item.pairAgeHours ?? (item.pairCreatedAt ? (nowMs - item.pairCreatedAt) / 3_600_000 : null);
+      if (ageH !== null && ageH <= 24) return 2;
+      if (ageH !== null && ageH <= 72) return 1;
+      return 0;
+    };
     const sortByTrust = (arr: EarlyWhaleEntryCoin[]) =>
       arr.sort(
         (a, b) =>
@@ -10388,9 +10550,17 @@ async function dispatchStaticApiFallback(
           (b.expectancy?.profitFactor ?? 0) - (a.expectancy?.profitFactor ?? 0) ||
           (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
       );
+    const sortPrioritizedNewlyReleased = (arr: EarlyWhaleEntryCoin[]) =>
+      arr.sort(
+        (a, b) =>
+          getReleasePriorityTier(b) - getReleasePriorityTier(a) ||
+          (b.whaleTrustScore ?? 0) - (a.whaleTrustScore ?? 0) ||
+          (b.expectancy?.profitFactor ?? 0) - (a.expectancy?.profitFactor ?? 0) ||
+          (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
+      );
     sortByTrust(followedEntries);
     sortByTrust(suggestedEntries);
-    sortByTrust(newlyReleasedEntries);
+    sortPrioritizedNewlyReleased(newlyReleasedEntries);
 
     const resp: EarlyWhaleEntryResponse = {
       followedEntries,

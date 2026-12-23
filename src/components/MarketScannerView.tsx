@@ -1833,6 +1833,7 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
                         href={buildPumpFunTradeUrl(tok.mint, tok.chainId)}
                         target="_blank"
                         rel="noopener noreferrer"
+                        data-mobile-direct-app="1"
                         translate="no"
                         className="notranslate inline-flex items-center gap-1 rounded border border-emerald-500/35 bg-slate-800 px-2 py-1 text-[11px] font-medium text-emerald-300 hover:bg-slate-700 transition-colors leading-tight"
                       >
@@ -1849,6 +1850,7 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
                         })}
                         target="_blank"
                         rel="noopener noreferrer"
+                        data-mobile-direct-app="1"
                         className="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/30 transition-colors leading-tight"
                       >
                         <span>
@@ -3460,6 +3462,7 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
                         })}
                         target="_blank"
                         rel="noopener noreferrer"
+                        data-mobile-direct-app="1"
                         className="inline-flex flex-1 min-w-[90px] items-center justify-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-2 text-center text-xs font-semibold text-emerald-300 hover:bg-emerald-500/25 transition-colors leading-tight"
                       >
                         <span>Buy <span translate="no" className="notranslate">{chainMeta.id === 'solana' ? 'Jupiter' : dexLabel.split(' ')[0]}</span></span>
@@ -3475,6 +3478,7 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
                         })}
                         target="_blank"
                         rel="noopener noreferrer"
+                        data-mobile-direct-app="1"
                         className="inline-flex flex-1 min-w-[90px] items-center justify-center gap-1 rounded-lg border border-red-500/40 bg-red-500/15 px-2.5 py-2 text-center text-xs font-semibold text-red-300 hover:bg-red-500/25 transition-colors leading-tight"
                       >
                         <span>Sell <span translate="no" className="notranslate">{chainMeta.id === 'solana' ? 'Jupiter' : dexLabel.split(' ')[0]}</span></span>
@@ -3484,6 +3488,7 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
                         href={buildPumpFunTradeUrl(activeToken.mint, activeToken.chainId)}
                         target="_blank"
                         rel="noopener noreferrer"
+                        data-mobile-direct-app="1"
                         translate="no"
                         className="notranslate inline-flex flex-1 min-w-[90px] items-center justify-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-2 text-center text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors leading-tight"
                       >
