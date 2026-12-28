@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { Activity, Filter } from 'lucide-react';
 import type { ScanDiagnostics } from '../types/solana';
 
@@ -26,12 +26,67 @@ const CHAIN_LABELS: Record<string, string> = {
   blast: 'BLS',
 };
 
+/**
+ * Maps internal scanner rejection strings to clean category labels
+ * without exposing exact thresholds, percentages, or proprietary formulas.
+ */
+function sanitizeRejectionCategory(raw: string): string {
+  const s = (raw || '').toLowerCase();
+  if (s.includes('honeypot') || s.includes('sell count') || s.includes('sell activity')) {
+    return 'Sellability check';
+  }
+  if (s.includes('lp/mcap') || s.includes('liquidity') || s.includes('mcap')) {
+    return 'Pool depth check';
+  }
+  if (s.includes('age')) {
+    return 'Pool maturity check';
+  }
+  if (s.includes('buy flow') || s.includes('buy ratio') || s.includes('flow')) {
+    return 'Order flow balance';
+  }
+  if (s.includes('5m') || s.includes('1h move') || s.includes('24h') || s.includes('trend')) {
+    return 'Momentum timing';
+  }
+  if (s.includes('volume') || s.includes('spike') || s.includes('txns') || s.includes('traction')) {
+    return 'Trading activity';
+  }
+  if (s.includes('jupiter') || s.includes('route') || s.includes('impact')) {
+    return 'Execution depth';
+  }
+  if (
+    s.includes('rug') ||
+    s.includes('mint') ||
+    s.includes('freeze') ||
+    s.includes('holder') ||
+    s.includes('deployer') ||
+    s.includes('security') ||
+    s.includes('tax') ||
+    s.includes('blacklist') ||
+    s.includes('lp lock')
+  ) {
+    return 'Safety audit';
+  }
+  return 'Quality filter';
+}
+
 export const ScanDiagnosticsBar: React.FC<ScanDiagnosticsBarProps> = React.memo(
   ({ diagnostics, compact = false }) => {
+    const groupedReasons = useMemo(() => {
+      if (!diagnostics?.topRejectionReasons?.length) return [];
+      const counts = new Map<string, number>();
+      for (const item of diagnostics.topRejectionReasons) {
+        const category = sanitizeRejectionCategory(item.reason);
+        counts.set(category, (counts.get(category) ?? 0) + item.count);
+      }
+      return Array.from(counts.entries())
+        .map(([reason, count]) => ({ reason, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, compact ? 3 : 5);
+    }, [diagnostics?.topRejectionReasons, compact]);
+
     if (!diagnostics || diagnostics.totalDiscovered === 0) return null;
 
     const topChains = diagnostics.byChain.slice(0, compact ? 6 : 8);
-    const topReasons = diagnostics.topRejectionReasons.slice(0, compact ? 3 : 5);
 
     return (
       <div className="rounded-lg border border-slate-800/90 bg-[#090D16] p-3 sm:p-3.5 space-y-2.5 text-[11px]">
@@ -45,9 +100,6 @@ export const ScanDiagnosticsBar: React.FC<ScanDiagnosticsBarProps> = React.memo(
               Scanned <strong className="text-slate-100">{diagnostics.totalDiscovered}</strong>
             </span>
             <span>
-              Pre-filter <strong className="text-slate-100">{diagnostics.totalPassedPrefilter}</strong>
-            </span>
-            <span>
               Audited <strong className="text-cyan-300">{diagnostics.totalAudited}</strong>
             </span>
             <span>
@@ -59,7 +111,8 @@ export const ScanDiagnosticsBar: React.FC<ScanDiagnosticsBarProps> = React.memo(
         {topChains.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
             {topChains.map((ch) => {
-              const label = CHAIN_LABELS[ch.chainId.toLowerCase()] ?? ch.chainId.slice(0, 4).toUpperCase();
+              const label =
+                CHAIN_LABELS[ch.chainId.toLowerCase()] ?? ch.chainId.slice(0, 4).toUpperCase();
               const hasPass = ch.qualified > 0;
               return (
                 <span
@@ -83,14 +136,14 @@ export const ScanDiagnosticsBar: React.FC<ScanDiagnosticsBarProps> = React.memo(
           </div>
         )}
 
-        {topReasons.length > 0 && (
+        {groupedReasons.length > 0 && (
           <div className="flex flex-col gap-1 border-t border-slate-800/80 pt-2">
             <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider text-slate-500">
               <Filter className="h-3 w-3 shrink-0" />
-              <span>Top Filter Rejections</span>
+              <span>Filter Breakdown</span>
             </div>
             <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[10px] text-slate-400 tabular-nums">
-              {topReasons.map((r) => (
+              {groupedReasons.map((r) => (
                 <span key={r.reason} className="inline-flex items-center gap-1">
                   <span className="text-amber-300/90">{r.count}×</span>
                   <span>{r.reason}</span>

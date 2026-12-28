@@ -1,4 +1,5 @@
 import type { EarlyWhaleEntryCoin } from '../types/solana';
+import { playOutcomeAlertChime } from './sound';
 
 export type SignalMode = 'std' | 'ultra_strict';
 export type SignalOutcome = 'active' | 'tp1_hit' | 'tp2_hit' | 'sl_hit';
@@ -24,6 +25,16 @@ export interface RecordedSignal {
   outcome: SignalOutcome;
   safetyScore: number;
   trustScore: number;
+  liquidityUsd?: number;
+  marketCap?: number;
+  pairAgeHours?: number | null;
+  priceChange5m?: number;
+  buyRatio5m?: number;
+  volume1h?: number;
+  top10HoldersPct?: number | null;
+  expectedPct?: number;
+  profitFactor?: number;
+  maxDrawdownPct?: number;
   recordedAt: number;
   lastUpdatedAt: number;
   closedAt?: number;
@@ -38,13 +49,74 @@ export interface SignalStatsSummary {
   winRatePct: number;
   avgRoiPct: number;
   avgPeakRoiPct: number;
+  avgDrawdownPct: number;
+  worstDrawdownPct: number | null;
+  maxConsecutiveSl: number;
+  currentSlStreak: number;
   bestRoiPct: number | null;
   worstRoiPct: number | null;
 }
 
 const STORAGE_KEY = 'quenvora_signal_history_v1';
+const TPSL_ALERTS_KEY = 'quenvora_tpsl_alerts_v1';
 const MAX_SIGNALS = 120;
 const DEDUPE_WINDOW_MS = 12 * 3_600_000;
+const notifiedOutcomeKeys = new Set<string>();
+
+export function isTpSlAlertsEnabled(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = window.localStorage.getItem(TPSL_ALERTS_KEY);
+    if (raw === null) return true;
+    return raw === '1';
+  } catch {
+    return true;
+  }
+}
+
+export function setTpSlAlertsEnabled(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(TPSL_ALERTS_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function notifySignalOutcome(sig: {
+  id: string;
+  symbol: string;
+  chainId: string;
+  roiPct: number;
+  outcome: SignalOutcome;
+}): void {
+  if (typeof window === 'undefined' || !isTpSlAlertsEnabled()) return;
+  if (sig.outcome !== 'tp1_hit' && sig.outcome !== 'tp2_hit' && sig.outcome !== 'sl_hit') return;
+  const dedupeKey = `${sig.id}:${sig.outcome}`;
+  if (notifiedOutcomeKeys.has(dedupeKey)) return;
+  notifiedOutcomeKeys.add(dedupeKey);
+
+  const isTp = sig.outcome === 'tp1_hit' || sig.outcome === 'tp2_hit';
+  playOutcomeAlertChime(isTp ? 'tp' : 'sl');
+
+  try {
+    if ('Notification' in window && Notification.permission === 'granted') {
+      const label =
+        sig.outcome === 'tp2_hit'
+          ? 'TP2 Hit (+50%)'
+          : sig.outcome === 'tp1_hit'
+          ? 'TP1 Hit (+25%)'
+          : 'Stop-Loss Hit';
+      const sign = sig.roiPct >= 0 ? '+' : '';
+      new Notification(`${sig.symbol} · ${label}`, {
+        body: `${sig.chainId.toUpperCase()} signal ROI ${sign}${sig.roiPct.toFixed(1)}%`,
+        tag: dedupeKey,
+      });
+    }
+  } catch {
+    // Notification blocked or unsupported in sandboxed context
+  }
+}
 
 export function loadSignalHistory(): RecordedSignal[] {
   if (typeof window === 'undefined') return [];
@@ -131,6 +203,9 @@ export function recordQualifiedSignals(
       const low = Math.min(cur.lowPriceUsd, nextPrice);
       const roiPct = Number((((nextPrice - cur.entryPriceUsd) / cur.entryPriceUsd) * 100).toFixed(2));
       const peakRoiPct = Number((((high - cur.entryPriceUsd) / cur.entryPriceUsd) * 100).toFixed(2));
+      const maxDrawdownPct = Number(
+        Math.min(0, ((low - cur.entryPriceUsd) / cur.entryPriceUsd) * 100).toFixed(2)
+      );
       const outcome = evaluateOutcome({
         entryPriceUsd: cur.entryPriceUsd,
         currentPriceUsd: nextPrice,
@@ -144,7 +219,8 @@ export function recordQualifiedSignals(
       if (
         Math.abs(nextPrice - cur.currentPriceUsd) > cur.currentPriceUsd * 0.0005 ||
         outcome !== cur.outcome ||
-        (!cur.logoUri && coin.logoUri)
+        (!cur.logoUri && coin.logoUri) ||
+        cur.maxDrawdownPct === undefined
       ) {
         next[recentIdx] = {
           ...cur,
@@ -154,6 +230,7 @@ export function recordQualifiedSignals(
           lowPriceUsd: low,
           roiPct,
           peakRoiPct,
+          maxDrawdownPct,
           outcome,
           lastUpdatedAt: now,
           closedAt:
@@ -161,6 +238,15 @@ export function recordQualifiedSignals(
               ? now
               : cur.closedAt,
         };
+        if (outcome !== cur.outcome) {
+          notifySignalOutcome({
+            id: cur.id,
+            symbol: cur.symbol,
+            chainId: cur.chainId,
+            roiPct,
+            outcome,
+          });
+        }
         changed = true;
       }
       continue;
@@ -200,6 +286,18 @@ export function recordQualifiedSignals(
       outcome: 'active',
       safetyScore: coin.rugSafetyScore,
       trustScore: coin.whaleTrustScore ?? 0,
+      liquidityUsd: Number.isFinite(coin.liquidityUsd) ? coin.liquidityUsd : undefined,
+      marketCap: Number.isFinite(coin.marketCap) ? coin.marketCap : undefined,
+      pairAgeHours:
+        coin.pairAgeHours ??
+        (coin.pairCreatedAt ? Number(((now - coin.pairCreatedAt) / 3_600_000).toFixed(2)) : null),
+      priceChange5m: Number.isFinite(coin.priceChange5m) ? coin.priceChange5m : undefined,
+      buyRatio5m: typeof coin.buyRatio5m === 'number' && Number.isFinite(coin.buyRatio5m) ? coin.buyRatio5m : undefined,
+      volume1h: Number.isFinite(coin.volume1h) ? coin.volume1h : undefined,
+      top10HoldersPct: coin.top10HoldersPct ?? null,
+      expectedPct: coin.expectancy?.expectedPct,
+      profitFactor: coin.expectancy?.profitFactor,
+      maxDrawdownPct: 0,
       recordedAt: now,
       lastUpdatedAt: now,
     });
@@ -283,6 +381,9 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
     const low = Math.min(sig.lowPriceUsd, livePrice);
     const roiPct = Number((((livePrice - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2));
     const peakRoiPct = Number((((high - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2));
+    const maxDrawdownPct = Number(
+      Math.min(0, ((low - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2)
+    );
     const outcome = evaluateOutcome({
       entryPriceUsd: sig.entryPriceUsd,
       currentPriceUsd: livePrice,
@@ -294,6 +395,15 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
       prevOutcome: sig.outcome,
     });
     changed = true;
+    if (outcome !== sig.outcome) {
+      notifySignalOutcome({
+        id: sig.id,
+        symbol: sig.symbol,
+        chainId: sig.chainId,
+        roiPct,
+        outcome,
+      });
+    }
     return {
       ...sig,
       currentPriceUsd: livePrice,
@@ -301,6 +411,7 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
       lowPriceUsd: low,
       roiPct,
       peakRoiPct,
+      maxDrawdownPct,
       outcome,
       lastUpdatedAt: now,
       closedAt:
@@ -340,6 +451,10 @@ export function computeSignalStats(signals: RecordedSignal[]): SignalStatsSummar
       winRatePct: 0,
       avgRoiPct: 0,
       avgPeakRoiPct: 0,
+      avgDrawdownPct: 0,
+      worstDrawdownPct: null,
+      maxConsecutiveSl: 0,
+      currentSlStreak: 0,
       bestRoiPct: null,
       worstRoiPct: null,
     };
@@ -350,8 +465,10 @@ export function computeSignalStats(signals: RecordedSignal[]): SignalStatsSummar
   let slHit = 0;
   let roiSum = 0;
   let peakSum = 0;
+  let ddSum = 0;
   let best = -Infinity;
   let worst = Infinity;
+  let worstDd = 0;
 
   for (const s of signals) {
     if (s.outcome === 'active') active += 1;
@@ -360,9 +477,34 @@ export function computeSignalStats(signals: RecordedSignal[]): SignalStatsSummar
     else if (s.outcome === 'sl_hit') slHit += 1;
     roiSum += s.roiPct;
     peakSum += s.peakRoiPct;
+    const dd =
+      typeof s.maxDrawdownPct === 'number'
+        ? Math.min(0, s.maxDrawdownPct)
+        : s.entryPriceUsd > 0
+        ? Math.min(0, ((s.lowPriceUsd - s.entryPriceUsd) / s.entryPriceUsd) * 100)
+        : 0;
+    ddSum += dd;
+    if (dd < worstDd) worstDd = dd;
     if (s.roiPct > best) best = s.roiPct;
     if (s.roiPct < worst) worst = s.roiPct;
   }
+
+  // Track consecutive SL streaks in chronological order (oldest -> newest)
+  const decidedOrdered = signals
+    .filter((s) => s.outcome === 'tp1_hit' || s.outcome === 'tp2_hit' || s.outcome === 'sl_hit')
+    .sort((a, b) => (a.closedAt ?? a.recordedAt) - (b.closedAt ?? b.recordedAt));
+
+  let maxConsecutiveSl = 0;
+  let runningSl = 0;
+  for (const s of decidedOrdered) {
+    if (s.outcome === 'sl_hit') {
+      runningSl += 1;
+      if (runningSl > maxConsecutiveSl) maxConsecutiveSl = runningSl;
+    } else {
+      runningSl = 0;
+    }
+  }
+  const currentSlStreak = runningSl;
 
   const decided = tp1Hit + tp2Hit + slHit;
   const winRatePct =
@@ -379,6 +521,10 @@ export function computeSignalStats(signals: RecordedSignal[]): SignalStatsSummar
     winRatePct,
     avgRoiPct: Number((roiSum / total).toFixed(2)),
     avgPeakRoiPct: Number((peakSum / total).toFixed(2)),
+    avgDrawdownPct: Number((ddSum / total).toFixed(2)),
+    worstDrawdownPct: Number(worstDd.toFixed(2)),
+    maxConsecutiveSl,
+    currentSlStreak,
     bestRoiPct: Number.isFinite(best) ? Number(best.toFixed(2)) : null,
     worstRoiPct: Number.isFinite(worst) ? Number(worst.toFixed(2)) : null,
   };

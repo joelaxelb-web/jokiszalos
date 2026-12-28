@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BarChart2,
+  Bell,
+  BellOff,
   History,
   RefreshCw,
   Trash2,
@@ -10,11 +12,14 @@ import {
   clearSignalHistory,
   computeSignalStats,
   deleteSignalById,
+  isTpSlAlertsEnabled,
   loadSignalHistory,
   refreshSignalPricesLive,
+  setTpSlAlertsEnabled,
   type RecordedSignal,
   type SignalMode,
 } from '../utils/signalHistory';
+import { ADAPTIVE_UPDATE_EVENT } from '../utils/adaptiveLearning';
 import {
   formatPrice,
   formatSignedPct,
@@ -67,6 +72,16 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
     const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'closed'>('all');
     const [updating, setUpdating] = useState(false);
     const [expanded, setExpanded] = useState(false);
+    const [alertsOn, setAlertsOn] = useState<boolean>(() => isTpSlAlertsEnabled());
+
+    const handleToggleAlerts = () => {
+      const next = !alertsOn;
+      setAlertsOn(next);
+      setTpSlAlertsEnabled(next);
+      if (next && typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+        void Notification.requestPermission().catch(() => {});
+      }
+    };
 
     useEffect(() => {
       setSignals(loadSignalHistory().filter((s) => s.mode === mode));
@@ -77,6 +92,7 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
       try {
         const updated = await refreshSignalPricesLive(mode);
         setSignals(updated.filter((s) => s.mode === mode));
+        window.dispatchEvent(new CustomEvent(ADAPTIVE_UPDATE_EVENT, { detail: { mode } }));
       } finally {
         setUpdating(false);
       }
@@ -109,10 +125,12 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
 
     const handleDelete = (id: string) => {
       setSignals(deleteSignalById(id).filter((s) => s.mode === mode));
+      window.dispatchEvent(new CustomEvent(ADAPTIVE_UPDATE_EVENT, { detail: { mode } }));
     };
 
     const handleClear = () => {
       setSignals(clearSignalHistory(mode).filter((s) => s.mode === mode));
+      window.dispatchEvent(new CustomEvent(ADAPTIVE_UPDATE_EVENT, { detail: { mode } }));
     };
 
     return (
@@ -133,6 +151,19 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
           </button>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleToggleAlerts}
+              title="Sound & browser push alerts for TP/SL hits"
+              className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                alertsOn
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                  : 'border-slate-700 bg-[#0F1623] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {alertsOn ? <Bell className="h-3 w-3" /> : <BellOff className="h-3 w-3" />}
+              <span>{alertsOn ? 'TP/SL Alerts' : 'Muted'}</span>
+            </button>
             <button
               type="button"
               onClick={() => void handleRefreshLive()}

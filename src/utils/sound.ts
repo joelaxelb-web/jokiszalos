@@ -45,3 +45,34 @@ export function playVolumeAlertChime(): void {
     // Audio playback may be blocked prior to user gesture
   }
 }
+
+export function playOutcomeAlertChime(kind: 'tp' | 'sl'): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const ctx = getSharedAudioContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {});
+      return;
+    }
+    const now = ctx.currentTime;
+    const notes = kind === 'tp' ? [523.25, 659.25, 783.99] : [311.13, 233.08];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = now + idx * (kind === 'tp' ? 0.08 : 0.14);
+      const dur = kind === 'tp' ? 0.22 : 0.2;
+      osc.type = kind === 'tp' ? 'triangle' : 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.exponentialRampToValueAtTime(0.08, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + dur + 0.02);
+    });
+  } catch {
+    // Audio playback may be blocked prior to user gesture
+  }
+}

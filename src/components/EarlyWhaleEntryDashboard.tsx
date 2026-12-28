@@ -43,6 +43,11 @@ import { DismissedCoinsManager } from './DismissedCoinsManager';
 import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
 import { SignalPerformancePanel } from './SignalPerformancePanel';
 import { loadSignalHistory, recordQualifiedSignals } from '../utils/signalHistory';
+import {
+  ADAPTIVE_UPDATE_EVENT,
+  buildAdaptiveProfile,
+  evaluateCoinWithAdaptiveLearning,
+} from '../utils/adaptiveLearning';
 
 interface EarlyWhaleEntryDashboardProps {
   selectedChain?: PumpFunChainId;
@@ -246,6 +251,13 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
   const [followingAddr, setFollowingAddr] = useState<string | null>(null);
   const [addedWatchlist, setAddedWatchlist] = useState<Set<string>>(new Set());
   const [signalNonce, setSignalNonce] = useState(0);
+  const [adaptiveNonce, setAdaptiveNonce] = useState(0);
+
+  useEffect(() => {
+    const onAdaptiveUpdate = () => setAdaptiveNonce((n) => n + 1);
+    window.addEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+    return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+  }, []);
 
   const dismissedMintSet = useMemo(
     () => new Set(dismissedCoins.map((c) => c.mint)),
@@ -298,7 +310,11 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         }
         const json = (await res.json()) as EarlyWhaleEntryResponse;
         lastChainRef.current = selectedChain;
-        const rec = recordQualifiedSignals(json.newlyReleasedEntries ?? [], 'std');
+        const liveProfile = buildAdaptiveProfile('std');
+        const toRecord = (json.newlyReleasedEntries ?? []).filter(
+          (c) => evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
+        );
+        const rec = recordQualifiedSignals(toRecord, 'std');
         if (rec.changed) {
           setSignalNonce((n) => n + 1);
         }
@@ -528,6 +544,11 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     return sortCoins(filtered);
   }, [data?.suggestedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins]);
 
+  const adaptiveProfile = useMemo(
+    () => buildAdaptiveProfile('std'),
+    [signalNonce, adaptiveNonce, data?.updatedAt]
+  );
+
   const visibleNewlyReleasedEntries = useMemo(() => {
     const raw = (data?.newlyReleasedEntries ?? []).filter((item) => !dismissedMintSet.has(item.mint));
     const filtered =
@@ -536,6 +557,16 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         : filterMode === 'low_risk'
         ? raw.filter((item) => item.riskLevel === 'Low')
         : raw;
+
+    const surviving: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
+    for (const coin of filtered) {
+      const evalRes = evaluateCoinWithAdaptiveLearning(coin, adaptiveProfile);
+      if (evalRes.allowed) {
+        surviving.push({ coin, scoreDelta: evalRes.scoreDelta });
+      }
+    }
+
+    const deltaMap = new Map(surviving.map((s) => [s.coin.mint, s.scoreDelta]));
     const nowMs = Date.now();
     const getReleaseTier = (item: EarlyWhaleEntryCoin) => {
       const ageH =
@@ -546,12 +577,13 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
       if (ageH !== null && ageH <= 72) return 1;
       return 0;
     };
-    return sortCoins(filtered).sort(
+    return sortCoins(surviving.map((s) => s.coin)).sort(
       (a, b) =>
         getReleaseTier(b) - getReleaseTier(a) ||
+        (deltaMap.get(b.mint) ?? 0) - (deltaMap.get(a.mint) ?? 0) ||
         (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
     );
-  }, [data?.newlyReleasedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins]);
+  }, [data?.newlyReleasedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins, adaptiveProfile]);
 
   const additionalSuggestedEntries = useMemo(() => {
     const newMintSet = new Set(visibleNewlyReleasedEntries.map((c) => c.mint));
@@ -681,6 +713,21 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                     {coin.evmSecuritySource === 'honeypot_is' ? 'Honeypot.is' : 'GoPlus'} ✓
                     {typeof coin.evmBuyTaxPct === 'number' || typeof coin.evmSellTaxPct === 'number'
                       ? ` · B${Math.round(coin.evmBuyTaxPct ?? 0)}/S${Math.round(coin.evmSellTaxPct ?? 0)}%`
+                      : ''}
+                  </span>
+                )}
+                {coin.solSecurityVerified && (
+                  <span
+                    title="Verified live Solana LP lock & deployer safety check"
+                    className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
+                      coin.solHasDangerRisk || coin.solDeployerRisk
+                        ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                        : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
+                    }`}
+                  >
+                    RugCheck {coin.solHasDangerRisk || coin.solDeployerRisk ? '!' : '✓'}
+                    {typeof coin.solLpLockedPct === 'number'
+                      ? ` · LP ${Math.round(coin.solLpLockedPct)}%`
                       : ''}
                   </span>
                 )}

@@ -1400,6 +1400,12 @@ export interface EarlyWhaleEntryCoin {
   evmIsMintable?: boolean;
   evmIsBlacklisted?: boolean;
   evmSecuritySource?: string;
+  solSecurityVerified?: boolean;
+  solLpLockedPct?: number | null;
+  solRugCheckScore?: number | null;
+  solDeployerRisk?: boolean;
+  solHasDangerRisk?: boolean;
+  solSecuritySource?: string;
   stickyRetained?: boolean;
   accumulatedByWhale: {
     walletAddress: string;

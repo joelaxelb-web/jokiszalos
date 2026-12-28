@@ -18,6 +18,11 @@ import {
   isPumpFunToken,
 } from '../utils/solanaWallet';
 import { recordQualifiedSignals } from '../utils/signalHistory';
+import {
+  ADAPTIVE_UPDATE_EVENT,
+  buildAdaptiveProfile,
+  evaluateCoinWithAdaptiveLearning,
+} from '../utils/adaptiveLearning';
 import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
 import { SignalPerformancePanel } from './SignalPerformancePanel';
 
@@ -80,6 +85,13 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
     const [error, setError] = useState<string | null>(null);
     const [countdownSec, setCountdownSec] = useState(intervalSec);
     const [signalNonce, setSignalNonce] = useState(0);
+    const [adaptiveNonce, setAdaptiveNonce] = useState(0);
+
+    useEffect(() => {
+      const onAdaptiveUpdate = () => setAdaptiveNonce((n) => n + 1);
+      window.addEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+      return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+    }, []);
 
     const inFlightRef = useRef(false);
     const pendingRef = useRef(false);
@@ -109,7 +121,11 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
         }
         const json = (await res.json()) as EarlyWhaleEntryResponse;
         setData(json);
-        const rec = recordQualifiedSignals(json.newlyReleasedEntries ?? [], 'ultra_strict');
+        const liveProfile = buildAdaptiveProfile('ultra_strict');
+        const toRecord = (json.newlyReleasedEntries ?? []).filter(
+          (c) => evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
+        );
+        const rec = recordQualifiedSignals(toRecord, 'ultra_strict');
         if (rec.changed) {
           setSignalNonce((n) => n + 1);
         }
@@ -155,8 +171,21 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
       return () => window.clearInterval(id);
     }, [fetchUltraStrict, intervalSec, isAutoRefreshPaused]);
 
-    const entries = useMemo<EarlyWhaleEntryCoin[]>(() => {
+    const adaptiveProfile = useMemo(
+      () => buildAdaptiveProfile('ultra_strict'),
+      [signalNonce, adaptiveNonce, data?.updatedAt]
+    );
+
+    const entries = useMemo(() => {
       const list = data?.newlyReleasedEntries ?? [];
+      const surviving: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
+      for (const coin of list) {
+        const evalRes = evaluateCoinWithAdaptiveLearning(coin, adaptiveProfile);
+        if (evalRes.allowed) {
+          surviving.push({ coin, scoreDelta: evalRes.scoreDelta });
+        }
+      }
+      const deltaMap = new Map(surviving.map((s) => [s.coin.mint, s.scoreDelta]));
       const nowMs = Date.now();
       const getTier = (item: EarlyWhaleEntryCoin) => {
         const ageH =
@@ -168,10 +197,15 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
         if (ageH !== null && ageH <= 72) return 1;
         return 0;
       };
-      return [...list].sort(
-        (a, b) => getTier(b) - getTier(a) || (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
-      );
-    }, [data?.newlyReleasedEntries]);
+      return surviving
+        .map((s) => s.coin)
+        .sort(
+          (a, b) =>
+            getTier(b) - getTier(a) ||
+            (deltaMap.get(b.mint) ?? 0) - (deltaMap.get(a.mint) ?? 0) ||
+            (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
+        );
+    }, [data?.newlyReleasedEntries, adaptiveProfile]);
 
     return (
       <section className="rounded-xl border border-slate-800 bg-[#0F1623] p-4 sm:p-5 space-y-4">
@@ -294,6 +328,21 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                               {coin.evmSecuritySource === 'honeypot_is' ? 'Honeypot.is' : 'GoPlus'} ✓
                               {typeof coin.evmBuyTaxPct === 'number' || typeof coin.evmSellTaxPct === 'number'
                                 ? ` · B${Math.round(coin.evmBuyTaxPct ?? 0)}/S${Math.round(coin.evmSellTaxPct ?? 0)}%`
+                                : ''}
+                            </span>
+                          )}
+                          {coin.solSecurityVerified && (
+                            <span
+                              title="Verified live Solana LP lock & deployer safety check"
+                              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
+                                coin.solHasDangerRisk || coin.solDeployerRisk
+                                  ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                                  : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
+                              }`}
+                            >
+                              RugCheck {coin.solHasDangerRisk || coin.solDeployerRisk ? '!' : '✓'}
+                              {typeof coin.solLpLockedPct === 'number'
+                                ? ` · LP ${Math.round(coin.solLpLockedPct)}%`
                                 : ''}
                             </span>
                           )}

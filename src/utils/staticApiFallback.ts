@@ -99,6 +99,11 @@ import {
   prefetchEvmTokenSecurityBatch,
   type EvmTokenSecurityResult,
 } from './evmSecurity';
+import {
+  fetchSolanaRugCheckSecurity,
+  prefetchSolanaRugCheckBatch,
+  type SolanaRugCheckResult,
+} from './solanaSecurity';
 
 const SOLANA_PUBLIC_RPCS = [
   ...(typeof import.meta !== 'undefined' && import.meta.env?.VITE_SOLANA_RPC_URL
@@ -995,18 +1000,20 @@ async function fetchDexScreenerMarkets(
         'pump',
         'solana',
         'ethereum',
+        'ethereum uniswap',
         'uniswap',
         'base',
-        'aerodrome',
+        'base aerodrome',
+        'base clanker',
         'bsc',
-        'pancakeswap',
+        'bsc pancakeswap',
+        'bsc four',
         'arbitrum',
         'polygon',
         'avalanche',
         'optimism',
         'sui',
         'ton',
-        'elysium',
       ],
       solana: ['pumpswap', 'pump', 'solana raydium', 'bonk'],
       ethereum: ['ethereum pepe', 'ethereum uniswap'],
@@ -1071,7 +1078,7 @@ async function fetchDexScreenerMarkets(
                 bucket = new Set<string>();
                 byChain.set(normCh, bucket);
               }
-              if (bucket.size < 15) {
+              if (bucket.size < 20) {
                 bucket.add(it.tokenAddress.trim());
               }
             }
@@ -5072,7 +5079,7 @@ async function auditStaticPoolWithRealOnChain(
       return null;
     }
   }
-  const [{ trades }, sec, evmSec] = await Promise.all([
+  const [{ trades }, sec, solRug, evmSec] = await Promise.all([
     fetchGeckoTrades(tok.pairAddress, tok.chainId || 'solana', {
       baseMint: tok.mint,
       priceUsd: tok.priceUsd,
@@ -5082,6 +5089,9 @@ async function auditStaticPoolWithRealOnChain(
       spotPriceUsd: 0,
     })),
     isSolChain ? inspectSolanaMintAuthorities(tok.mint).catch(() => null) : Promise.resolve(null),
+    isSolChain
+      ? fetchSolanaRugCheckSecurity(tok.mint, baseFetch as unknown as typeof fetch).catch(() => null)
+      : Promise.resolve(null as SolanaRugCheckResult | null),
     isEvmCandidate
       ? fetchEvmTokenSecurity(tok.chainId, tok.mint, baseFetch as unknown as typeof fetch).catch(() => null)
       : Promise.resolve(null as EvmTokenSecurityResult | null),
@@ -5243,6 +5253,28 @@ async function auditStaticPoolWithRealOnChain(
     } else {
       safetyNotes.push('Heavy Sell Pressure Detected');
     }
+    if (solRug?.verified) {
+      if (solRug.hasDangerRisk) {
+        safetyScore -= 30;
+        safetyNotes.push('RugCheck Danger Risk ✗');
+      } else if (solRug.deployerRisk) {
+        safetyScore -= 18;
+        safetyNotes.push('Deployer Risk Flag');
+      } else {
+        safetyNotes.push('Deployer Clean (RugCheck) ✓');
+      }
+      if (solRug.lpLockedPct !== null) {
+        if (solRug.lpLockedPct >= 80) {
+          safetyScore += 6;
+          safetyNotes.push(`LP Locked ${solRug.lpLockedPct}% ✓`);
+        } else if (solRug.lpLockedPct < 25 && solRug.lpUnlockedWarn) {
+          safetyScore -= 12;
+          safetyNotes.push(`LP Low Lock (${solRug.lpLockedPct}%)`);
+        } else {
+          safetyNotes.push(`LP Lock ${solRug.lpLockedPct}%`);
+        }
+      }
+    }
     if (tok.liquidityUsd >= 10_000) safetyScore += 8;
     else if (tok.liquidityUsd >= 4_000) safetyScore += 4;
   }
@@ -5391,6 +5423,17 @@ async function auditStaticPoolWithRealOnChain(
   if (isUltra && isSolChain && top10HoldersPct === null) {
     strictFailures.push('Top-10 holders unverified');
   }
+  if (isSolChain && solRug?.verified) {
+    if (solRug.hasDangerRisk) {
+      strictFailures.push('Solana RugCheck danger risk flagged');
+    }
+    if (isUltra && solRug.deployerRisk) {
+      strictFailures.push('Solana deployer risk flagged');
+    }
+    if (isUltra && solRug.lpLockedPct !== null && solRug.lpLockedPct < 50 && solRug.lpUnlockedWarn) {
+      strictFailures.push(`Solana LP lock ${solRug.lpLockedPct}% < 50%`);
+    }
+  }
   if (tok.liquidityUsd < (isUltra ? 20_000 : isNewStrict ? 10_000 : 4_000)) {
     strictFailures.push(`Liquidity < $${isUltra ? '20K' : isNewStrict ? '10K' : '4K'}`);
   }
@@ -5536,6 +5579,12 @@ async function auditStaticPoolWithRealOnChain(
     evmIsMintable: evmSec?.isMintable,
     evmIsBlacklisted: evmSec?.hasBlacklist,
     evmSecuritySource: evmSec?.source,
+    solSecurityVerified: Boolean(solRug?.verified),
+    solLpLockedPct: solRug?.lpLockedPct ?? null,
+    solRugCheckScore: solRug?.scoreNormalised ?? null,
+    solDeployerRisk: solRug?.deployerRisk,
+    solHasDangerRisk: solRug?.hasDangerRisk,
+    solSecuritySource: solRug?.source,
     volumeSpikeRatio: tok.volumeSpikeRatio,
     jupiterVerified: jupiterCheck?.routable,
     jupiterPriceImpactPct: jupiterCheck?.routable ? jupiterCheck.singleSideImpactPct : undefined,
@@ -10855,19 +10904,19 @@ async function dispatchStaticApiFallback(
           bucket = new Set<string>();
           dexByChain.set(normCh, bucket);
         }
-        if (bucket.size < 15) bucket.add(x.tokenAddress.trim());
+        if (bucket.size < 20) bucket.add(x.tokenAddress.trim());
       }
       const dexAddrs: string[] = [];
       const dexBuckets = Array.from(dexByChain.values()).map((s) => Array.from(s));
-      for (let round = 0; round < 15 && dexAddrs.length < 70; round++) {
+      for (let round = 0; round < 20 && dexAddrs.length < 100; round++) {
         for (const list of dexBuckets) {
           if (round < list.length) {
             dexAddrs.push(list[round]);
-            if (dexAddrs.length >= 70) break;
+            if (dexAddrs.length >= 100) break;
           }
         }
       }
-      freshNewReleaseAddrs = Array.from(new Set([...dexAddrs, ...jupDiscoveryAddrs, ...geckoNewPoolAddrs])).slice(0, 120);
+      freshNewReleaseAddrs = Array.from(new Set([...dexAddrs, ...jupDiscoveryAddrs, ...geckoNewPoolAddrs])).slice(0, 140);
     } catch {
       freshNewReleaseAddrs = Array.from(new Set([...jupDiscoveryAddrs, ...geckoNewPoolAddrs]));
     }
@@ -11083,6 +11132,9 @@ async function dispatchStaticApiFallback(
             () => new Map<string, StaticJupiterTokenV2Profile>()
           )
         : Promise.resolve(new Map<string, StaticJupiterTokenV2Profile>()),
+      solCandidateMints.length > 0
+        ? prefetchSolanaRugCheckBatch(solCandidateMints, baseFetch as unknown as typeof fetch).catch(() => undefined)
+        : Promise.resolve(undefined),
       evmCandidateTokens.length > 0
         ? prefetchEvmTokenSecurityBatch(evmCandidateTokens, baseFetch as unknown as typeof fetch).catch(() => undefined)
         : Promise.resolve(undefined),

@@ -15,6 +15,11 @@ import {
   prefetchEvmTokenSecurityBatch,
   type EvmTokenSecurityResult,
 } from './src/utils/evmSecurity.ts';
+import {
+  fetchSolanaRugCheckSecurity,
+  prefetchSolanaRugCheckBatch,
+  type SolanaRugCheckResult,
+} from './src/utils/solanaSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -772,9 +777,18 @@ async function fetchMultiChainPumpFunPairs(targetChains: Set<string>, forceRefre
 
     const searchQueries = new Set<string>();
     if (isAllMode) {
-      ['ethereum', 'base', 'bsc', 'arbitrum', 'sui', 'ton', 'elysium', 'hyperevm'].forEach((q) =>
-        searchQueries.add(q)
-      );
+      [
+        'ethereum uniswap',
+        'ethereum',
+        'base aerodrome',
+        'base clanker',
+        'bsc pancakeswap',
+        'bsc four',
+        'arbitrum',
+        'sui',
+        'ton',
+        'hyperevm',
+      ].forEach((q) => searchQueries.add(q));
     } else {
       for (const c of nonSolanaChains) {
         const seeds = CHAIN_SEARCH_SEEDS[c] ?? [c];
@@ -786,7 +800,7 @@ async function fetchMultiChainPumpFunPairs(targetChains: Set<string>, forceRefre
 
     const activeGeckoChains = nonSolanaChains
       .filter((c) => Boolean(CHAIN_TO_GECKO_NETWORK[c]))
-      .slice(0, isAllMode ? 4 : 2);
+      .slice(0, isAllMode ? 6 : 2);
 
     const chainEntriesToFetch = Array.from(byChainMints.entries())
       .filter(([, s]) => s.size > 0)
@@ -795,12 +809,12 @@ async function fetchMultiChainPumpFunPairs(targetChains: Set<string>, forceRefre
     const [chainTokenResults, searchResults, geckoMultiResults] = await Promise.all([
       Promise.all(
         chainEntriesToFetch.map(([chainId, mintSet]) =>
-          fetchDexPairsByChainMints(chainId, Array.from(mintSet).slice(0, 28)).catch(() => [] as DexPairRaw[])
+          fetchDexPairsByChainMints(chainId, Array.from(mintSet).slice(0, 30)).catch(() => [] as DexPairRaw[])
         )
       ),
       Promise.all(
         Array.from(searchQueries)
-          .slice(0, isAllMode ? 6 : 3)
+          .slice(0, isAllMode ? 10 : 3)
           .map(async (q) => {
             try {
               const r = await fetch(`https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(q)}`, {
@@ -21372,7 +21386,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         const isSolChain = !norm.chainId || norm.chainId === 'solana';
         const isEvmCandidate =
           !isSolChain && isValidEvmAddress(norm.mint) && Boolean(getGoPlusChainId(norm.chainId));
-        const [secRaw, evmSec, tradeRes] = await Promise.all([
+        const [secRaw, solRug, evmSec, tradeRes] = await Promise.all([
           isSolChain
             ? inspectMintAuthoritiesAndHolders(norm.mint)
             : Promise.resolve({
@@ -21380,6 +21394,11 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
                 freezeAuthorityDisabled: true,
                 top10HoldersPct: null as number | null,
               }),
+          isSolChain
+            ? fetchSolanaRugCheckSecurity(norm.mint).catch(
+                () => null as SolanaRugCheckResult | null
+              )
+            : Promise.resolve(null as SolanaRugCheckResult | null),
           isEvmCandidate
             ? fetchEvmTokenSecurity(norm.chainId, norm.mint).catch(
                 () => null as EvmTokenSecurityResult | null
@@ -21505,6 +21524,29 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             safetyNotes.push('No Dev Dump ✓');
           } else {
             safetyNotes.push('Heavy Sell Pressure Detected');
+          }
+
+          if (solRug?.verified) {
+            if (solRug.hasDangerRisk) {
+              safetyScore -= 30;
+              safetyNotes.push('RugCheck Danger Risk ✗');
+            } else if (solRug.deployerRisk) {
+              safetyScore -= 18;
+              safetyNotes.push('Deployer Risk Flag');
+            } else {
+              safetyNotes.push('Deployer Clean (RugCheck) ✓');
+            }
+            if (solRug.lpLockedPct !== null) {
+              if (solRug.lpLockedPct >= 80) {
+                safetyScore += 6;
+                safetyNotes.push(`LP Locked ${solRug.lpLockedPct}% ✓`);
+              } else if (solRug.lpLockedPct < 25 && solRug.lpUnlockedWarn) {
+                safetyScore -= 12;
+                safetyNotes.push(`LP Low Lock (${solRug.lpLockedPct}%)`);
+              } else {
+                safetyNotes.push(`LP Lock ${solRug.lpLockedPct}%`);
+              }
+            }
           }
 
           if (norm.liquidityUsd >= 15_000) safetyScore += 8;
@@ -21652,6 +21694,17 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         }
         if (useUltraStrict && isSolChain && sec.top10HoldersPct === null) {
           strictFailures.push('Top-10 holder concentration unverified');
+        }
+        if (isSolChain && solRug?.verified) {
+          if (solRug.hasDangerRisk) {
+            strictFailures.push('Solana RugCheck danger risk flagged');
+          }
+          if (useUltraStrict && solRug.deployerRisk) {
+            strictFailures.push('Solana deployer risk flagged');
+          }
+          if (useUltraStrict && solRug.lpLockedPct !== null && solRug.lpLockedPct < 50 && solRug.lpUnlockedWarn) {
+            strictFailures.push(`Solana LP lock ${solRug.lpLockedPct}% < 50%`);
+          }
         }
 
         const minLiqFloor = useUltraStrict
@@ -21905,6 +21958,12 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           evmIsMintable: evmSec?.isMintable,
           evmIsBlacklisted: evmSec?.hasBlacklist,
           evmSecuritySource: evmSec?.source,
+          solSecurityVerified: Boolean(solRug?.verified),
+          solLpLockedPct: solRug?.lpLockedPct ?? null,
+          solRugCheckScore: solRug?.scoreNormalised ?? null,
+          solDeployerRisk: solRug?.deployerRisk,
+          solHasDangerRisk: solRug?.hasDangerRisk,
+          solSecuritySource: solRug?.source,
           stickyRetained: false,
           accumulatedByWhale: enrichedAttribution,
         };
@@ -22185,9 +22244,39 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           };
           return scorePool(b) - scorePool(a);
         })
-        .slice(0, 24);
+        .slice(0, 48);
 
-      const candidatePools = [...trackedPoolsToReaudit, ...freshCandidatePools];
+      // Round-robin balance across Base, BSC, ETH, and Solana equally so no single chain starves the others
+      const candByChain = new Map<string, NormalizedTokenMarket[]>();
+      for (const p of freshCandidatePools) {
+        const ch = (p.chainId || 'solana').toLowerCase();
+        let list = candByChain.get(ch);
+        if (!list) {
+          list = [];
+          candByChain.set(ch, list);
+        }
+        list.push(p);
+      }
+      const priorityOrder = ['solana', 'base', 'bsc', 'ethereum'];
+      const orderedKeys = [
+        ...priorityOrder.filter((k) => candByChain.has(k)),
+        ...Array.from(candByChain.keys()).filter((k) => !priorityOrder.includes(k)),
+      ];
+      const balancedFreshPools: NormalizedTokenMarket[] = [];
+      for (let r = 0; balancedFreshPools.length < 32; r++) {
+        let added = false;
+        for (const k of orderedKeys) {
+          const list = candByChain.get(k)!;
+          if (r < list.length) {
+            balancedFreshPools.push(list[r]);
+            added = true;
+            if (balancedFreshPools.length >= 32) break;
+          }
+        }
+        if (!added) break;
+      }
+
+      const candidatePools = [...trackedPoolsToReaudit, ...balancedFreshPools];
 
       const solCandidateMints = candidatePools
         .filter((t) => !t.chainId || t.chainId === 'solana')
@@ -22205,6 +22294,9 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
               () => new Map<string, JupiterTokenV2Profile>()
             )
           : Promise.resolve(new Map<string, JupiterTokenV2Profile>()),
+        solCandidateMints.length > 0
+          ? prefetchSolanaRugCheckBatch(solCandidateMints).catch(() => undefined)
+          : Promise.resolve(undefined),
         evmCandidateTokens.length > 0
           ? prefetchEvmTokenSecurityBatch(evmCandidateTokens).catch(() => undefined)
           : Promise.resolve(undefined),
