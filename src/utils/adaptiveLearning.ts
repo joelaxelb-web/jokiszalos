@@ -5,6 +5,10 @@ import {
   type RecordedSignal,
   type SignalMode,
 } from './signalHistory';
+import {
+  evaluateWithSystemBrain,
+  isTokenInSlCooldown,
+} from './systemBrain';
 
 const ADAPTIVE_PREF_KEY = 'quenvora_adaptive_learning_v1';
 export const ADAPTIVE_UPDATE_EVENT = 'qv:adaptive-learning-updated';
@@ -442,6 +446,16 @@ export function evaluateCoinWithAdaptiveLearning(
   coin: EarlyWhaleEntryCoin,
   profile: AdaptiveProfile
 ): AdaptiveCoinEvaluation {
+  // 0) Global persistent 48h SL cooldown (applies across ALL modes & sections, even if visible history was cleared)
+  if (isTokenInSlCooldown(coin.mint)) {
+    return {
+      allowed: false,
+      blockedReason: `SL cooldown (${coin.symbol} hit SL)`,
+      scoreDelta: -100,
+      tags: [{ label: 'SL Cooldown', tone: 'warn' }],
+    };
+  }
+
   if (!profile.enabled) {
     return { allowed: true, blockedReason: null, scoreDelta: 0, tags: [] };
   }
@@ -449,7 +463,7 @@ export function evaluateCoinWithAdaptiveLearning(
   const chainKey = (coin.chainId || 'solana').toLowerCase();
   const mintKey = coin.mint.toLowerCase();
 
-  // 1) Repeat-SL token cooldown
+  // 1) Repeat-SL token cooldown (mode history fallback)
   const blockedMatch = profile.blockedTokens.find(
     (b) => b.chainId === chainKey && b.mint.toLowerCase() === mintKey
   );
@@ -459,6 +473,20 @@ export function evaluateCoinWithAdaptiveLearning(
       blockedReason: `SL cooldown (${blockedMatch.symbol} hit SL)`,
       scoreDelta: -100,
       tags: [{ label: 'SL Cooldown', tone: 'warn' }],
+    };
+  }
+
+  // 1b) Companion self-learning brain evaluation (strictly additive — never loosens core rules)
+  const brainEval = evaluateWithSystemBrain(coin);
+  if (brainEval.blocked) {
+    return {
+      allowed: false,
+      blockedReason:
+        brainEval.blockKind === 'sl_cooldown'
+          ? `SL cooldown (${coin.symbol} hit SL)`
+          : 'Companion caution filter',
+      scoreDelta: brainEval.scoreDelta,
+      tags: [],
     };
   }
 
@@ -601,7 +629,7 @@ export function evaluateCoinWithAdaptiveLearning(
   return {
     allowed: true,
     blockedReason: null,
-    scoreDelta,
+    scoreDelta: scoreDelta + brainEval.scoreDelta,
     tags,
   };
 }

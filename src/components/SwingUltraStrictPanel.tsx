@@ -17,7 +17,12 @@ import {
   getSessionAuthHeaders,
   isPumpFunToken,
 } from '../utils/solanaWallet';
-import { recordQualifiedSignals } from '../utils/signalHistory';
+import {
+  loadSignalHistory,
+  recordQualifiedSignals,
+  refreshSignalPricesLive,
+  syncExistingHistoryToBrain,
+} from '../utils/signalHistory';
 import {
   ADAPTIVE_UPDATE_EVENT,
   buildAdaptiveProfile,
@@ -88,9 +93,29 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
     const [adaptiveNonce, setAdaptiveNonce] = useState(0);
 
     useEffect(() => {
+      syncExistingHistoryToBrain();
+      setAdaptiveNonce((n) => n + 1);
       const onAdaptiveUpdate = () => setAdaptiveNonce((n) => n + 1);
       window.addEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
-      return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+
+      const slPollId = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        const hasOpen = loadSignalHistory().some(
+          (s) => s.outcome === 'active' || s.outcome === 'tp1_hit'
+        );
+        if (!hasOpen) return;
+        void refreshSignalPricesLive()
+          .then(() => {
+            setAdaptiveNonce((n) => n + 1);
+            setSignalNonce((n) => n + 1);
+          })
+          .catch(() => {});
+      }, 45_000);
+
+      return () => {
+        window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+        window.clearInterval(slPollId);
+      };
     }, []);
 
     const inFlightRef = useRef(false);

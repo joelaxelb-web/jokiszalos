@@ -42,7 +42,12 @@ import {
 import { DismissedCoinsManager } from './DismissedCoinsManager';
 import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
 import { SignalPerformancePanel } from './SignalPerformancePanel';
-import { loadSignalHistory, recordQualifiedSignals } from '../utils/signalHistory';
+import {
+  loadSignalHistory,
+  recordQualifiedSignals,
+  refreshSignalPricesLive,
+  syncExistingHistoryToBrain,
+} from '../utils/signalHistory';
 import {
   ADAPTIVE_UPDATE_EVENT,
   buildAdaptiveProfile,
@@ -254,9 +259,30 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
   const [adaptiveNonce, setAdaptiveNonce] = useState(0);
 
   useEffect(() => {
+    syncExistingHistoryToBrain();
+    setAdaptiveNonce((n) => n + 1);
     const onAdaptiveUpdate = () => setAdaptiveNonce((n) => n + 1);
     window.addEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
-    return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+
+    // Silent background price check so SL dumps lock into 48h cooldown quickly even when history log is collapsed
+    const slPollId = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      const hasOpen = loadSignalHistory().some(
+        (s) => s.outcome === 'active' || s.outcome === 'tp1_hit'
+      );
+      if (!hasOpen) return;
+      void refreshSignalPricesLive()
+        .then(() => {
+          setAdaptiveNonce((n) => n + 1);
+          setSignalNonce((n) => n + 1);
+        })
+        .catch(() => {});
+    }, 45_000);
+
+    return () => {
+      window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+      window.clearInterval(slPollId);
+    };
   }, []);
 
   const dismissedMintSet = useMemo(
@@ -522,32 +548,40 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     [getCoinMetrics, passesStrictFilter, sortBy]
   );
 
-  const visibleFollowedEntries = useMemo(() => {
-    const raw = (data?.followedEntries ?? []).filter((item) => !dismissedMintSet.has(item.mint));
-    const filtered =
-      filterMode === 'strict_ev'
-        ? raw.filter(passesStrictFilter)
-        : filterMode === 'low_risk'
-        ? raw.filter((item) => item.riskLevel === 'Low')
-        : raw;
-    return sortCoins(filtered);
-  }, [data?.followedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins]);
-
-  const suggestedEntries = useMemo(() => {
-    const raw = (data?.suggestedEntries ?? []).filter((item) => !dismissedMintSet.has(item.mint));
-    const filtered =
-      filterMode === 'strict_ev'
-        ? raw.filter(passesStrictFilter)
-        : filterMode === 'low_risk'
-        ? raw.filter((item) => item.riskLevel === 'Low')
-        : raw;
-    return sortCoins(filtered);
-  }, [data?.suggestedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins]);
-
   const adaptiveProfile = useMemo(
     () => buildAdaptiveProfile('std'),
     [signalNonce, adaptiveNonce, data?.updatedAt]
   );
+
+  const visibleFollowedEntries = useMemo(() => {
+    const raw = (data?.followedEntries ?? []).filter(
+      (item) =>
+        !dismissedMintSet.has(item.mint) &&
+        evaluateCoinWithAdaptiveLearning(item, adaptiveProfile).allowed
+    );
+    const filtered =
+      filterMode === 'strict_ev'
+        ? raw.filter(passesStrictFilter)
+        : filterMode === 'low_risk'
+        ? raw.filter((item) => item.riskLevel === 'Low')
+        : raw;
+    return sortCoins(filtered);
+  }, [data?.followedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins, adaptiveProfile]);
+
+  const suggestedEntries = useMemo(() => {
+    const raw = (data?.suggestedEntries ?? []).filter(
+      (item) =>
+        !dismissedMintSet.has(item.mint) &&
+        evaluateCoinWithAdaptiveLearning(item, adaptiveProfile).allowed
+    );
+    const filtered =
+      filterMode === 'strict_ev'
+        ? raw.filter(passesStrictFilter)
+        : filterMode === 'low_risk'
+        ? raw.filter((item) => item.riskLevel === 'Low')
+        : raw;
+    return sortCoins(filtered);
+  }, [data?.suggestedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins, adaptiveProfile]);
 
   const visibleNewlyReleasedEntries = useMemo(() => {
     const raw = (data?.newlyReleasedEntries ?? []).filter((item) => !dismissedMintSet.has(item.mint));

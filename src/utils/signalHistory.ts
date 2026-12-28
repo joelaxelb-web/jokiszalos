@@ -1,5 +1,11 @@
 import type { EarlyWhaleEntryCoin } from '../types/solana';
 import { playOutcomeAlertChime } from './sound';
+import {
+  isTokenInSlCooldown,
+  lockTokenSlCooldown,
+  recordBrainObservation,
+  syncSignalsIntoSystemBrain,
+} from './systemBrain';
 
 export type SignalMode = 'std' | 'ultra_strict';
 export type SignalOutcome = 'active' | 'tp1_hit' | 'tp2_hit' | 'sl_hit';
@@ -147,6 +153,12 @@ export function saveSignalHistory(signals: RecordedSignal[]): void {
   }
 }
 
+export function syncExistingHistoryToBrain(): boolean {
+  const all = loadSignalHistory();
+  if (all.length === 0) return false;
+  return syncSignalsIntoSystemBrain(all);
+}
+
 function evaluateOutcome(sig: {
   entryPriceUsd: number;
   currentPriceUsd: number;
@@ -238,7 +250,17 @@ export function recordQualifiedSignals(
               ? now
               : cur.closedAt,
         };
+        if (outcome === 'sl_hit') {
+          lockTokenSlCooldown({
+            mint: cur.mint,
+            chainId: cur.chainId,
+            symbol: cur.symbol,
+            roiPct,
+            slAt: now,
+          });
+        }
         if (outcome !== cur.outcome) {
+          recordBrainObservation(next[recentIdx]);
           notifySignalOutcome({
             id: cur.id,
             symbol: cur.symbol,
@@ -249,6 +271,10 @@ export function recordQualifiedSignals(
         }
         changed = true;
       }
+      continue;
+    }
+
+    if (isTokenInSlCooldown(coin.mint)) {
       continue;
     }
 
@@ -395,16 +421,7 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
       prevOutcome: sig.outcome,
     });
     changed = true;
-    if (outcome !== sig.outcome) {
-      notifySignalOutcome({
-        id: sig.id,
-        symbol: sig.symbol,
-        chainId: sig.chainId,
-        roiPct,
-        outcome,
-      });
-    }
-    return {
+    const updatedSig: RecordedSignal = {
       ...sig,
       currentPriceUsd: livePrice,
       highPriceUsd: high,
@@ -419,6 +436,26 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
           ? now
           : sig.closedAt,
     };
+    if (outcome === 'sl_hit') {
+      lockTokenSlCooldown({
+        mint: sig.mint,
+        chainId: sig.chainId,
+        symbol: sig.symbol,
+        roiPct,
+        slAt: updatedSig.closedAt ?? now,
+      });
+    }
+    if (outcome !== sig.outcome) {
+      recordBrainObservation(updatedSig);
+      notifySignalOutcome({
+        id: sig.id,
+        symbol: sig.symbol,
+        chainId: sig.chainId,
+        roiPct,
+        outcome,
+      });
+    }
+    return updatedSig;
   });
 
   if (changed) {
