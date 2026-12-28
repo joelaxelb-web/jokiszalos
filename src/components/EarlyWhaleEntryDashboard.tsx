@@ -8,6 +8,7 @@ import {
   ExternalLink,
   EyeOff,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
   UserPlus,
@@ -39,7 +40,9 @@ import {
   calculateWhaleTrustScore,
   evaluateCoinExpectancyProfile,
 } from '../utils/expectancy';
+import { ContractSafetyScannerModal } from './ContractSafetyScannerModal';
 import { DismissedCoinsManager } from './DismissedCoinsManager';
+import { QuickPositionSizer } from './QuickPositionSizer';
 import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
 import { SignalPerformancePanel } from './SignalPerformancePanel';
 import {
@@ -257,6 +260,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
   const [addedWatchlist, setAddedWatchlist] = useState<Set<string>>(new Set());
   const [signalNonce, setSignalNonce] = useState(0);
   const [adaptiveNonce, setAdaptiveNonce] = useState(0);
+  const [scannerOpen, setScannerOpen] = useState(false);
 
   useEffect(() => {
     syncExistingHistoryToBrain();
@@ -766,6 +770,37 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                   </span>
                 )}
                 <span className="text-xs text-slate-400 truncate">{coin.name}</span>
+                {(() => {
+                  const matchedFollowed = new Set<string>();
+                  const mintKey = coin.mint.toLowerCase();
+                  for (const fe of data?.followedEntries ?? []) {
+                    if (fe.mint.toLowerCase() === mintKey) {
+                      matchedFollowed.add(fe.accumulatedByWhale.walletAddress.toLowerCase());
+                    }
+                  }
+                  if (isFollowed || coin.accumulatedByWhale.isFollowed) {
+                    matchedFollowed.add(coin.accumulatedByWhale.walletAddress.toLowerCase());
+                  }
+                  const buyMatch = coin.accumulatedByWhale.actionLabel?.match(/(\d+)\s*x/i);
+                  const buyCount = buyMatch ? Number(buyMatch[1]) : 0;
+                  const whaleCount = matchedFollowed.size;
+                  if (whaleCount === 0 && buyCount < 2) return null;
+                  const label =
+                    whaleCount > 0 && buyCount >= 2
+                      ? `${whaleCount} Followed · ${buyCount}x Buys`
+                      : whaleCount > 0
+                      ? `${whaleCount} Followed`
+                      : `${buyCount}x Whale Buys`;
+                  return (
+                    <span
+                      title="Followed whale wallet buy count on this token"
+                      className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-200 whitespace-nowrap"
+                    >
+                      <Wallet className="h-2.5 w-2.5 shrink-0" />
+                      <span>{label}</span>
+                    </span>
+                  );
+                })()}
               </div>
               <p className="font-mono text-[11px] text-slate-400 tabular-nums">
                 Age {coin.pairAgeLabel} · Liq{' '}
@@ -981,6 +1016,14 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
           )}
         </div>
 
+        <QuickPositionSizer
+          entryPriceUsd={coin.priceUsd}
+          stopLossPriceUsd={slPrice}
+          tp1PriceUsd={tp25Price}
+          tp2PriceUsd={tp50Price}
+          liquidityUsd={coin.liquidityUsd}
+        />
+
         {/* Actions */}
         <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between border-t border-slate-800/80 pt-2.5 w-full min-w-0">
           <div className="flex flex-wrap items-center gap-2 max-w-full min-w-0">
@@ -1124,9 +1167,18 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
 
             <button
               type="button"
+              onClick={() => setScannerOpen(true)}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 transition-colors shrink-0"
+            >
+              <Search className="h-3.5 w-3.5 shrink-0" />
+              <span>Scan CA</span>
+            </button>
+
+            <button
+              type="button"
               disabled={loading}
               onClick={() => void fetchEntries(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 transition-colors shrink-0"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50 transition-colors shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 shrink-0 ${loading ? 'animate-spin' : ''}`} />
               <span>Scan</span>
@@ -1461,6 +1513,12 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
           </div>
         )}
       </div>
+
+      <ContractSafetyScannerModal
+        isOpen={scannerOpen}
+        onClose={() => setScannerOpen(false)}
+        onOpenChart={onOpenChart}
+      />
     </section>
   );
 });

@@ -3,7 +3,9 @@ import {
   BarChart2,
   ExternalLink,
   RefreshCw,
+  Search,
   ShieldCheck,
+  Wallet,
 } from 'lucide-react';
 import type { EarlyWhaleEntryCoin, EarlyWhaleEntryResponse } from '../types/solana';
 import {
@@ -28,6 +30,8 @@ import {
   buildAdaptiveProfile,
   evaluateCoinWithAdaptiveLearning,
 } from '../utils/adaptiveLearning';
+import { ContractSafetyScannerModal } from './ContractSafetyScannerModal';
+import { QuickPositionSizer } from './QuickPositionSizer';
 import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
 import { SignalPerformancePanel } from './SignalPerformancePanel';
 
@@ -91,6 +95,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
     const [countdownSec, setCountdownSec] = useState(intervalSec);
     const [signalNonce, setSignalNonce] = useState(0);
     const [adaptiveNonce, setAdaptiveNonce] = useState(0);
+    const [scannerOpen, setScannerOpen] = useState(false);
 
     useEffect(() => {
       syncExistingHistoryToBrain();
@@ -261,6 +266,14 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
             </span>
             <button
               type="button"
+              onClick={() => setScannerOpen(true)}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span>Scan CA</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void fetchUltraStrict(true, false)}
               disabled={loading}
               className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
@@ -371,6 +384,28 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                                 : ''}
                             </span>
                           )}
+                          {(() => {
+                            const whale = coin.accumulatedByWhale;
+                            const isFollowedWhale = Boolean(whale?.isFollowed);
+                            const buyMatch = whale?.actionLabel?.match(/(\d+)\s*x/i);
+                            const buyCount = buyMatch ? Number(buyMatch[1]) : 0;
+                            if (!isFollowedWhale && buyCount < 2) return null;
+                            const label =
+                              isFollowedWhale && buyCount >= 2
+                                ? `Followed · ${buyCount}x Buys`
+                                : isFollowedWhale
+                                ? 'Followed Whale'
+                                : `${buyCount}x Whale Buys`;
+                            return (
+                              <span
+                                title="Followed whale wallet buy count on this token"
+                                className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/12 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-200 whitespace-nowrap"
+                              >
+                                <Wallet className="h-2.5 w-2.5 shrink-0" />
+                                <span>{label}</span>
+                              </span>
+                            );
+                          })()}
                         </div>
                         <p className="font-mono text-[11px] text-slate-400 tabular-nums">
                           Age {coin.pairAgeLabel} · Liq{' '}
@@ -416,6 +451,14 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                       </span>
                     </div>
                   </div>
+
+                  <QuickPositionSizer
+                    entryPriceUsd={coin.priceUsd}
+                    stopLossPriceUsd={coin.stopLossPriceUsd ?? coin.priceUsd * 0.88}
+                    tp1PriceUsd={coin.target25PriceUsd ?? coin.priceUsd * 1.25}
+                    tp2PriceUsd={coin.target50PriceUsd ?? coin.priceUsd * 1.5}
+                    liquidityUsd={coin.liquidityUsd}
+                  />
 
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <button
@@ -478,6 +521,12 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
             <span>Updated: {new Date(data.updatedAt).toLocaleTimeString('en-US')}</span>
           </div>
         )}
+
+        <ContractSafetyScannerModal
+          isOpen={scannerOpen}
+          onClose={() => setScannerOpen(false)}
+          onOpenChart={(t) => onInspectFibSymbol(t.mint || t.symbol)}
+        />
       </section>
     );
   }

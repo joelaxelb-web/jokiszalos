@@ -70,6 +70,7 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
       loadSignalHistory().filter((s) => s.mode === mode)
     );
     const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'closed'>('all');
+    const [chainFilter, setChainFilter] = useState<string>('all');
     const [updating, setUpdating] = useState(false);
     const [expanded, setExpanded] = useState(false);
     const [alertsOn, setAlertsOn] = useState<boolean>(() => isTpSlAlertsEnabled());
@@ -111,17 +112,70 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
       return () => window.clearInterval(id);
     }, [handleRefreshLive, mode]);
 
-    const stats = useMemo(() => computeSignalStats(signals), [signals]);
+    const availableChains = useMemo(() => {
+      const map = new Map<string, { id: string; label: string; count: number }>();
+      for (const sig of signals) {
+        const meta = getPumpFunChainMeta(sig.chainId, sig.mint);
+        const existing = map.get(meta.id);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          map.set(meta.id, { id: meta.id, label: meta.shortLabel, count: 1 });
+        }
+      }
+      const order = ['solana', 'base', 'bsc', 'ethereum', 'arbitrum', 'polygon', 'optimism'];
+      return Array.from(map.values()).sort((a, b) => {
+        const ia = order.indexOf(a.id);
+        const ib = order.indexOf(b.id);
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1) return -1;
+        if (ib !== -1) return 1;
+        return b.count - a.count;
+      });
+    }, [signals]);
+
+    const activeChainFilter =
+      chainFilter === 'all' || availableChains.some((c) => c.id === chainFilter)
+        ? chainFilter
+        : 'all';
+
+    const chainSignals = useMemo(() => {
+      if (activeChainFilter === 'all') return signals;
+      return signals.filter(
+        (s) => getPumpFunChainMeta(s.chainId, s.mint).id === activeChainFilter
+      );
+    }, [signals, activeChainFilter]);
+
+    const stats = useMemo(() => computeSignalStats(chainSignals), [chainSignals]);
+
+    const wrTrend = useMemo(() => {
+      const decided = chainSignals
+        .filter(
+          (s) => s.outcome === 'tp1_hit' || s.outcome === 'tp2_hit' || s.outcome === 'sl_hit'
+        )
+        .slice()
+        .sort((a, b) => (a.closedAt ?? a.recordedAt) - (b.closedAt ?? b.recordedAt));
+      let wins = 0;
+      const points = decided.map((sig, idx) => {
+        if (sig.outcome === 'tp1_hit' || sig.outcome === 'tp2_hit') wins += 1;
+        return {
+          idx: idx + 1,
+          pct: (wins / (idx + 1)) * 100,
+          win: sig.outcome === 'tp1_hit' || sig.outcome === 'tp2_hit',
+        };
+      });
+      return points;
+    }, [chainSignals]);
 
     const visibleSignals = useMemo(() => {
       if (statusFilter === 'active') {
-        return signals.filter((s) => s.outcome === 'active' || s.outcome === 'tp1_hit');
+        return chainSignals.filter((s) => s.outcome === 'active' || s.outcome === 'tp1_hit');
       }
       if (statusFilter === 'closed') {
-        return signals.filter((s) => s.outcome === 'tp2_hit' || s.outcome === 'sl_hit');
+        return chainSignals.filter((s) => s.outcome === 'tp2_hit' || s.outcome === 'sl_hit');
       }
-      return signals;
-    }, [signals, statusFilter]);
+      return chainSignals;
+    }, [chainSignals, statusFilter]);
 
     const handleDelete = (id: string) => {
       setSignals(deleteSignalById(id).filter((s) => s.mode === mode));
@@ -132,6 +186,31 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
       setSignals(clearSignalHistory(mode).filter((s) => s.mode === mode));
       window.dispatchEvent(new CustomEvent(ADAPTIVE_UPDATE_EVENT, { detail: { mode } }));
     };
+
+    const trendLatestPct = wrTrend.length > 0 ? wrTrend[wrTrend.length - 1].pct : 0;
+    const trendStartPct = wrTrend.length > 0 ? wrTrend[0].pct : 0;
+    const trendIsStrong = trendLatestPct >= 50;
+    const chartW = 320;
+    const chartH = 56;
+    const padX = 6;
+    const padY = 6;
+    const trendCoords =
+      wrTrend.length >= 2
+        ? wrTrend.map((pt, i) => {
+            const x = padX + (i / (wrTrend.length - 1)) * (chartW - padX * 2);
+            const y = padY + (1 - pt.pct / 100) * (chartH - padY * 2);
+            return { x, y, pct: pt.pct };
+          })
+        : [];
+    const trendLinePath =
+      trendCoords.length >= 2
+        ? trendCoords.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
+        : '';
+    const trendAreaPath =
+      trendCoords.length >= 2
+        ? `${trendLinePath} L${trendCoords[trendCoords.length - 1].x.toFixed(1)},${(chartH - padY).toFixed(1)} L${trendCoords[0].x.toFixed(1)},${(chartH - padY).toFixed(1)} Z`
+        : '';
+    const gradId = `wr-grad-${mode}`;
 
     return (
       <div className="rounded-xl border border-slate-800 bg-[#090D16] p-3.5 sm:p-4 space-y-3">
@@ -183,6 +262,36 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
           </div>
         </div>
 
+        {availableChains.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setChainFilter('all')}
+              className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors tabular-nums ${
+                activeChainFilter === 'all'
+                  ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
+                  : 'border-slate-800 bg-[#0F1623] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              ALL ({signals.length})
+            </button>
+            {availableChains.map((ch) => (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() => setChainFilter(ch.id)}
+                className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors tabular-nums ${
+                  activeChainFilter === ch.id
+                    ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
+                    : 'border-slate-800 bg-[#0F1623] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {ch.label} ({ch.count})
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono tabular-nums">
           <div className="rounded-lg border border-slate-800/80 bg-[#0F1623] px-2.5 py-2">
             <div className="text-[10px] uppercase tracking-wider text-slate-500">Win Rate</div>
@@ -218,8 +327,77 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
           </div>
         </div>
 
+        {wrTrend.length >= 2 && (
+          <div className="rounded-lg border border-slate-800/80 bg-[#0F1623] px-3 py-2 space-y-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] tabular-nums">
+              <span className="uppercase tracking-wider text-slate-400">
+                Cumulative Win-Rate Trend
+              </span>
+              <span className="flex items-center gap-2 text-slate-400">
+                <span>Start {trendStartPct.toFixed(0)}%</span>
+                <span aria-hidden="true">&rarr;</span>
+                <strong className={trendIsStrong ? 'text-emerald-300' : 'text-rose-300'}>
+                  {trendLatestPct.toFixed(1)}%
+                </strong>
+                <span>({wrTrend.length} decided)</span>
+              </span>
+            </div>
+            <svg
+              viewBox={`0 0 ${chartW} ${chartH}`}
+              preserveAspectRatio="none"
+              className="h-14 w-full overflow-visible"
+              role="img"
+              aria-label={`Cumulative win rate trend ending at ${trendLatestPct.toFixed(1)} percent across ${wrTrend.length} decided signals`}
+            >
+              <defs>
+                <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+                  <stop
+                    offset="0%"
+                    stopColor={trendIsStrong ? '#34d399' : '#fb7185'}
+                    stopOpacity="0.28"
+                  />
+                  <stop
+                    offset="100%"
+                    stopColor={trendIsStrong ? '#34d399' : '#fb7185'}
+                    stopOpacity="0.02"
+                  />
+                </linearGradient>
+              </defs>
+              <line
+                x1={padX}
+                y1={chartH / 2}
+                x2={chartW - padX}
+                y2={chartH / 2}
+                stroke="#475569"
+                strokeWidth="1"
+                strokeDasharray="3 3"
+              />
+              <path d={trendAreaPath} fill={`url(#${gradId})`} />
+              <path
+                d={trendLinePath}
+                fill="none"
+                stroke={trendIsStrong ? '#34d399' : '#fb7185'}
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <circle
+                cx={trendCoords[trendCoords.length - 1].x}
+                cy={trendCoords[trendCoords.length - 1].y}
+                r="3"
+                fill={trendIsStrong ? '#34d399' : '#fb7185'}
+              />
+            </svg>
+          </div>
+        )}
+
         {expanded && (
           <div className="space-y-2.5 border-t border-slate-800/80 pt-3">
+            {wrTrend.length < 2 && chainSignals.length > 0 && (
+              <p className="text-[10px] font-mono text-slate-500">
+                Win-rate trend chart appears automatically once at least 2 signals hit TP or SL.
+              </p>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 {(['all', 'active', 'closed'] as const).map((tab) => (
