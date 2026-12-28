@@ -1393,6 +1393,13 @@ export interface EarlyWhaleEntryCoin {
   jupiterVerified?: boolean;
   jupiterPriceImpactPct?: number;
   jupiterRouteLabel?: string;
+  evmSecurityVerified?: boolean;
+  evmIsHoneypot?: boolean;
+  evmBuyTaxPct?: number | null;
+  evmSellTaxPct?: number | null;
+  evmIsMintable?: boolean;
+  evmIsBlacklisted?: boolean;
+  evmSecuritySource?: string;
   stickyRetained?: boolean;
   accumulatedByWhale: {
     walletAddress: string;
@@ -1409,6 +1416,29 @@ export interface EarlyWhaleEntryCoin {
   };
 }
 
+export interface ScanDiagnosticsChainCount {
+  chainId: string;
+  discovered: number;
+  passedPrefilter: number;
+  audited: number;
+  qualified: number;
+}
+
+export interface ScanDiagnosticsRejectionReason {
+  reason: string;
+  count: number;
+}
+
+export interface ScanDiagnostics {
+  mode: 'std' | 'ultra_strict';
+  totalDiscovered: number;
+  totalPassedPrefilter: number;
+  totalAudited: number;
+  totalQualified: number;
+  byChain: ScanDiagnosticsChainCount[];
+  topRejectionReasons: ScanDiagnosticsRejectionReason[];
+}
+
 export interface EarlyWhaleEntryResponse {
   followedEntries: EarlyWhaleEntryCoin[];
   suggestedEntries: EarlyWhaleEntryCoin[];
@@ -1419,6 +1449,7 @@ export interface EarlyWhaleEntryResponse {
   newlyReleasedStrictCount?: number;
   minWinRateRequired?: number;
   minAccumulationUsdRequired?: number;
+  scanDiagnostics?: ScanDiagnostics;
   updatedAt: string;
   cached?: boolean;
 }

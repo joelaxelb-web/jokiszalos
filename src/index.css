@@ -468,68 +468,16 @@ html[data-holiday-theme='natal'] body {
   background: #081311;
 }
 
-html[data-holiday-theme='natal'] .btn-primary,
-html[data-holiday-theme='natal'] button.bg-emerald-500,
-html[data-holiday-theme='natal'] a.bg-emerald-500,
-html[data-holiday-theme='natal'] .qv-snow-cap,
-html[data-holiday-theme='natal'] .qv-snow-cap-sm {
-  position: relative;
-  overflow: visible !important;
-}
-
-html[data-holiday-theme='natal'] .btn-primary,
-html[data-holiday-theme='natal'] button.bg-emerald-500,
-html[data-holiday-theme='natal'] a.bg-emerald-500 {
-  background: linear-gradient(135deg, #DC2626 0%, #B91C1C 60%, #065F46 100%) !important;
-  color: #FFFDF7 !important;
-  border: 1px solid rgba(251, 191, 36, 0.55) !important;
-  box-shadow: 0 4px 14px rgba(185, 28, 28, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.25);
-}
-
-html[data-holiday-theme='natal'] .btn-primary:hover:not(:disabled),
-html[data-holiday-theme='natal'] button.bg-emerald-500:hover:not(:disabled),
-html[data-holiday-theme='natal'] a.bg-emerald-500:hover {
-  filter: brightness(1.1);
-  border-color: rgba(253, 224, 71, 0.85) !important;
-}
-
-/* Fluffy snow-cap SVG resting cleanly on top rim of Christmas buttons */
+/* Keep terminal buttons crisp without decorative wavy SVG overlays */
 html[data-holiday-theme='natal'] .btn-primary::before,
 html[data-holiday-theme='natal'] button.bg-emerald-500::before,
 html[data-holiday-theme='natal'] a.bg-emerald-500::before,
 html[data-holiday-theme='natal'] .qv-snow-cap::before,
-html[data-holiday-theme='natal'] .qv-snow-cap-sm::before {
-  content: '';
-  pointer-events: none;
-  position: absolute;
-  left: 3px;
-  right: 3px;
-  top: -5px;
-  height: 9px;
-  z-index: 2;
-  background-repeat: repeat-x;
-  background-size: 56px 9px;
-  background-position: top center;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 56 10' preserveAspectRatio='none'%3E%3Cpath d='M0,4 C4,0 10,0 14,3 C18,0 24,0 28,3 C33,0 39,0 43,3 C47,0 52,0 56,4 L56,5 C52,7 48,4 44,6 C40,8 35,4 30,6 C26,8 21,4 16,6 C11,8 6,4 0,6 Z' fill='%23F8FAFC' fill-opacity='0.96'/%3E%3C/svg%3E");
-  filter: drop-shadow(0 1px 2px rgba(15, 23, 42, 0.55));
-  max-width: calc(100% - 6px);
-  box-sizing: border-box;
-}
-
-/* Tiny holly-berry & snowflake corner ornament on primary snow buttons */
+html[data-holiday-theme='natal'] .qv-snow-cap-sm::before,
 html[data-holiday-theme='natal'] .btn-primary::after,
 html[data-holiday-theme='natal'] .qv-snow-cap::after {
-  content: '';
-  pointer-events: none;
-  position: absolute;
-  right: -4px;
-  top: -6px;
-  width: 12px;
-  height: 12px;
-  z-index: 3;
-  background-repeat: no-repeat;
-  background-size: contain;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 2c2 0 4 2 4 4-2 0-4-2-4-4zm0 0C6 2 4 4 4 6c2 0 4-2 4-4z' fill='%2310B981'/%3E%3Ccircle cx='6.2' cy='7.5' r='2.1' fill='%23EF4444'/%3E%3Ccircle cx='9.8' cy='7.5' r='2.1' fill='%23DC2626'/%3E%3Ccircle cx='8' cy='10' r='1.9' fill='%23F87171'/%3E%3C/svg%3E");
+  content: none !important;
+  display: none !important;
 }
 
 html[data-holiday-theme='tahun_baru'] {

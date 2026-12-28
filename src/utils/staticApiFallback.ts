@@ -92,6 +92,13 @@ import type {
 } from '../types/solana';
 import { calculateWhaleTrustScore, evaluateCoinExpectancyProfile } from './expectancy';
 import { buildChainExplorerAccountUrl, buildChainExplorerTxUrl } from './solanaWallet';
+import {
+  fetchEvmTokenSecurity,
+  getGoPlusChainId,
+  isValidEvmAddress,
+  prefetchEvmTokenSecurityBatch,
+  type EvmTokenSecurityResult,
+} from './evmSecurity';
 
 const SOLANA_PUBLIC_RPCS = [
   ...(typeof import.meta !== 'undefined' && import.meta.env?.VITE_SOLANA_RPC_URL
@@ -5049,6 +5056,7 @@ async function auditStaticPoolWithRealOnChain(
   devDumpDetected: boolean;
 } | null> {
   const isSolChain = !tok.chainId || tok.chainId === 'solana';
+  const isEvmCandidate = !isSolChain && isValidEvmAddress(tok.mint) && Boolean(getGoPlusChainId(tok.chainId));
   if (ultraStrict && source === 'newly_released_strict') {
     if (
       jupProf?.audit?.devBalancePercentage !== undefined &&
@@ -5064,7 +5072,7 @@ async function auditStaticPoolWithRealOnChain(
       return null;
     }
   }
-  const [{ trades }, sec] = await Promise.all([
+  const [{ trades }, sec, evmSec] = await Promise.all([
     fetchGeckoTrades(tok.pairAddress, tok.chainId || 'solana', {
       baseMint: tok.mint,
       priceUsd: tok.priceUsd,
@@ -5073,7 +5081,10 @@ async function auditStaticPoolWithRealOnChain(
       trades: [] as PoolRecentTrade[],
       spotPriceUsd: 0,
     })),
-    inspectSolanaMintAuthorities(tok.mint).catch(() => null),
+    isSolChain ? inspectSolanaMintAuthorities(tok.mint).catch(() => null) : Promise.resolve(null),
+    isEvmCandidate
+      ? fetchEvmTokenSecurity(tok.chainId, tok.mint, baseFetch as unknown as typeof fetch).catch(() => null)
+      : Promise.resolve(null as EvmTokenSecurityResult | null),
   ]);
 
   const summaries = summarizeWhalesFromTrades(trades);
@@ -5145,68 +5156,111 @@ async function auditStaticPoolWithRealOnChain(
   const useUltraStrict = source === 'newly_released_strict' && ultraStrict;
   // Ultra-Strict (Swing Fib) strictly requires verified Solana RPC mint/freeze/top-10 checks;
   // Default Newly Released Tokens restores previous resilient fallback on public RPC hiccups.
-  const mintRenounced = sec
-    ? sec.mintAuthorityRenounced
-    : isSolChain && useUltraStrict
-    ? false
+  const mintRenounced = isSolChain
+    ? sec
+      ? sec.mintAuthorityRenounced
+      : useUltraStrict
+      ? false
+      : tok.liquidityUsd >= 5_000
+    : evmSec
+    ? !evmSec.isMintable
     : tok.liquidityUsd >= 5_000;
-  const freezeDisabled = sec
-    ? sec.freezeAuthorityDisabled
-    : isSolChain && useUltraStrict
-    ? false
+  const freezeDisabled = isSolChain
+    ? sec
+      ? sec.freezeAuthorityDisabled
+      : useUltraStrict
+      ? false
+      : true
+    : evmSec
+    ? !evmSec.hasBlacklist && !evmSec.isHoneypot
     : true;
-  const rpcTop10Pct =
-    isSolChain &&
-    jupProf?.audit?.topHoldersPercentage !== undefined &&
-    Number.isFinite(jupProf.audit.topHoldersPercentage)
+  const rpcTop10Pct = isSolChain
+    ? jupProf?.audit?.topHoldersPercentage !== undefined &&
+      Number.isFinite(jupProf.audit.topHoldersPercentage)
       ? Number(Math.min(100, Math.max(0, jupProf.audit.topHoldersPercentage)).toFixed(1))
-      : isSolChain && sec
+      : sec
       ? await fetchStaticTop10HoldersPct(tok.mint, sec.supplyUi)
-      : null;
+      : null
+    : evmSec?.top10HoldersPct ?? null;
   const top10HoldersPct = rpcTop10Pct;
 
   let safetyScore = 0;
   const safetyNotes: string[] = [];
-  if (mintRenounced) {
-    safetyScore += 32;
-    safetyNotes.push(isSolChain ? 'Mint Renounced ✓' : 'Multi-Chain Contract Verified ✓');
+  if (evmSec?.isHoneypot) {
+    safetyScore = 0;
+    safetyNotes.push(`EVM Honeypot Detected (${evmSec.source}) ✗`);
   } else {
-    safetyNotes.push(isSolChain && !sec ? 'Mint Unverified' : 'Mint Active');
+    if (mintRenounced) {
+      safetyScore += 32;
+      safetyNotes.push(
+        isSolChain
+          ? 'Mint Renounced ✓'
+          : evmSec
+          ? `Non-Mintable (${evmSec.source}) ✓`
+          : 'Multi-Chain Contract ✓'
+      );
+    } else {
+      safetyNotes.push(isSolChain && !sec ? 'Mint Unverified' : 'Mint Active');
+    }
+    if (freezeDisabled) {
+      safetyScore += 26;
+      safetyNotes.push(
+        isSolChain
+          ? 'Freeze Disabled ✓'
+          : evmSec
+          ? `No Honeypot/Blacklist (${evmSec.source}) ✓`
+          : 'Freeze Disabled ✓'
+      );
+    } else {
+      safetyNotes.push(
+        isSolChain && !sec ? 'Freeze Unverified' : evmSec?.hasBlacklist ? 'Blacklist Function Active' : 'Freeze Active'
+      );
+    }
+    if (evmSec && (evmSec.buyTaxPct !== null || evmSec.sellTaxPct !== null)) {
+      const bTax = evmSec.buyTaxPct ?? 0;
+      const sTax = evmSec.sellTaxPct ?? 0;
+      safetyNotes.push(`Tax B:${bTax}% / S:${sTax}%`);
+      if (sTax > 10 || bTax > 10) safetyScore -= 20;
+      else if (sTax > 5 || bTax > 5) safetyScore -= 8;
+    }
+    if (evmSec?.canTakeBackOwnership) {
+      safetyScore -= 12;
+      safetyNotes.push('Ownership Reclaimable');
+    }
+    if (top10HoldersPct !== null) {
+      if (top10HoldersPct <= 38) safetyScore += 20;
+      else if (top10HoldersPct <= 55) safetyScore += useUltraStrict ? 10 : 14;
+      else if (top10HoldersPct <= 70) safetyScore += useUltraStrict ? 4 : 6;
+      safetyNotes.push(`Top-10 Holders ${top10HoldersPct}%`);
+    } else if (!useUltraStrict) {
+      safetyScore += 10;
+    } else if (isSolChain) {
+      safetyNotes.push('Top-10 Holders Unverified');
+    }
+    if (!devDumpDetected) {
+      safetyScore += 14;
+      safetyNotes.push('No Dev Dump ✓');
+    } else {
+      safetyNotes.push('Heavy Sell Pressure Detected');
+    }
+    if (tok.liquidityUsd >= 10_000) safetyScore += 8;
+    else if (tok.liquidityUsd >= 4_000) safetyScore += 4;
   }
-  if (freezeDisabled) {
-    safetyScore += 26;
-    safetyNotes.push('Freeze Disabled ✓');
-  } else {
-    safetyNotes.push(isSolChain && !sec ? 'Freeze Unverified' : 'Freeze Active');
-  }
-  if (top10HoldersPct !== null) {
-    if (top10HoldersPct <= 38) safetyScore += 20;
-    else if (top10HoldersPct <= 55) safetyScore += useUltraStrict ? 10 : 14;
-    else if (top10HoldersPct <= 70) safetyScore += useUltraStrict ? 4 : 6;
-    safetyNotes.push(`Top-10 Holders ${top10HoldersPct}%`);
-  } else if (!isSolChain || !useUltraStrict) {
-    safetyScore += 10;
-  } else {
-    safetyNotes.push('Top-10 Holders Unverified');
-  }
-  if (!devDumpDetected) {
-    safetyScore += 14;
-    safetyNotes.push('No Dev Dump ✓');
-  } else {
-    safetyNotes.push('Heavy Sell Pressure Detected');
-  }
-  if (tok.liquidityUsd >= 10_000) safetyScore += 8;
-  else if (tok.liquidityUsd >= 4_000) safetyScore += 4;
 
   const clampedScore = Math.min(100, Math.max(0, Math.round(safetyScore)));
+  const highEvmTax = Boolean(
+    evmSec && ((evmSec.sellTaxPct ?? 0) > 10 || (evmSec.buyTaxPct ?? 0) > 10)
+  );
   const riskLevel: EarlyWhaleEntryCoin['riskLevel'] =
+    !evmSec?.isHoneypot &&
+    !highEvmTax &&
     mintRenounced &&
     freezeDisabled &&
     !devDumpDetected &&
     clampedScore >= 65 &&
     (top10HoldersPct === null || top10HoldersPct <= 58)
       ? 'Low'
-      : clampedScore >= 45 && !devDumpDetected
+      : !evmSec?.isHoneypot && clampedScore >= 45 && !devDumpDetected
       ? 'Medium'
       : 'High';
 
@@ -5307,6 +5361,23 @@ async function auditStaticPoolWithRealOnChain(
   }
   if (totalAccumulatedUsd < minAccumReq) {
     strictFailures.push(`Whale accumulation $${totalAccumulatedUsd.toLocaleString('en-US')} < $${minAccumReq.toLocaleString('en-US')}`);
+  }
+  if (evmSec?.isHoneypot) {
+    strictFailures.push(`EVM honeypot detected (${evmSec.source})`);
+  }
+  if (evmSec) {
+    const maxTax = isUltra ? 5 : 10;
+    if ((evmSec.buyTaxPct ?? 0) > maxTax || (evmSec.sellTaxPct ?? 0) > maxTax) {
+      strictFailures.push(`EVM tax too high (B:${evmSec.buyTaxPct ?? 0}% / S:${evmSec.sellTaxPct ?? 0}% > ${maxTax}%)`);
+    }
+    if (isUltra && evmSec.canTakeBackOwnership) {
+      strictFailures.push('EVM ownership reclaimable');
+    }
+    if (isUltra && evmSec.holderCount !== null && evmSec.holderCount < 50) {
+      strictFailures.push(`EVM holders ${evmSec.holderCount} < 50`);
+    }
+  } else if (isUltra && isEvmCandidate) {
+    strictFailures.push('EVM security unverified (GoPlus/Honeypot)');
   }
   if (!mintRenounced) strictFailures.push('Mint unverified or still active');
   if (!freezeDisabled) strictFailures.push('Freeze unverified or still active');
@@ -5458,6 +5529,13 @@ async function auditStaticPoolWithRealOnChain(
     buyRatio1h: Number((tok.buyRatio1h * 100).toFixed(1)),
     txns5mBuys: tok.txns5mBuys,
     txns5mSells: tok.txns5mSells,
+    evmSecurityVerified: Boolean(evmSec?.verified),
+    evmIsHoneypot: evmSec?.isHoneypot,
+    evmBuyTaxPct: evmSec?.buyTaxPct ?? null,
+    evmSellTaxPct: evmSec?.sellTaxPct ?? null,
+    evmIsMintable: evmSec?.isMintable,
+    evmIsBlacklisted: evmSec?.hasBlacklist,
+    evmSecuritySource: evmSec?.source,
     volumeSpikeRatio: tok.volumeSpikeRatio,
     jupiterVerified: jupiterCheck?.routable,
     jupiterPriceImpactPct: jupiterCheck?.routable ? jupiterCheck.singleSideImpactPct : undefined,
@@ -10805,20 +10883,70 @@ async function dispatchStaticApiFallback(
     // Include ALL on-chain & multi-wallet tokens (both newly released <=72h and older >72h)
     // as long as they satisfy ALL exact strict selection rules, prioritizing brand-new per-minute launches FIRST.
     const newReleaseAddrSet = new Set(freshNewReleaseAddrs.map((a) => a.toLowerCase()));
+    const diagByChain = new Map<
+      string,
+      { discovered: number; passedPrefilter: number; audited: number; qualified: number }
+    >();
+    const rejectionCounts = new Map<string, number>();
+    const bumpChain = (
+      chainId: string | undefined,
+      field: 'discovered' | 'passedPrefilter' | 'audited' | 'qualified'
+    ) => {
+      const k = normalizeChainId(chainId || 'solana');
+      let rec = diagByChain.get(k);
+      if (!rec) {
+        rec = { discovered: 0, passedPrefilter: 0, audited: 0, qualified: 0 };
+        diagByChain.set(k, rec);
+      }
+      rec[field] += 1;
+    };
+    const bumpReject = (reason: string) => {
+      const cleaned = reason
+        .replace(/\$[\d,]+(?:\.\d+)?\s*(?=<)/g, '')
+        .replace(/\s+\d+(?:\.\d+)?%\s*(?=<|>)/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 52);
+      if (!cleaned) return;
+      rejectionCounts.set(cleaned, (rejectionCounts.get(cleaned) ?? 0) + 1);
+    };
+
     const candidatePools = tokens
       .filter((t) => {
+        bumpChain(t.chainId, 'discovered');
         const ageHours = t.pairCreatedAt ? (nowMs - t.pairCreatedAt) / 3_600_000 : null;
         const br5 = (t.txns5mBuys + t.txns5mSells) > 0
           ? (t.txns5mBuys / (t.txns5mBuys + t.txns5mSells)) * 100
           : t.buyRatio1h * 100;
         if (isUltraStrict) {
-          if (t.priceUsd <= 0 || t.liquidityUsd < 20_000 || t.liquidityUsd > 250_000) return false;
-          if (t.marketCap < 25_000 || t.marketCap > 2_500_000) return false;
-          if (t.marketCap > 0 && t.liquidityUsd > t.marketCap * 1.4) return false;
-          if (ageHours !== null && ageHours * 60 < 15) return false;
-          if (t.volume1h < 10_000 || t.txns1hBuys < 30 || t.txns1hSells < 5) return false;
-          if (t.txns1hBuys >= 25 && t.txns1hSells <= 2) return false;
-          if (t.priceChange5m < 1.0 || t.priceChange5m > 24) return false;
+          if (t.priceUsd <= 0 || t.liquidityUsd < 20_000 || t.liquidityUsd > 250_000) {
+            bumpReject('Liquidity outside $20K–$250K');
+            return false;
+          }
+          if (t.marketCap < 25_000 || t.marketCap > 2_500_000) {
+            bumpReject('MCap outside $25K–$2.5M');
+            return false;
+          }
+          if (t.marketCap > 0 && t.liquidityUsd > t.marketCap * 1.4) {
+            bumpReject('LP/MCap ratio >1.4x');
+            return false;
+          }
+          if (ageHours !== null && ageHours * 60 < 15) {
+            bumpReject('Pool age <15m');
+            return false;
+          }
+          if (t.volume1h < 10_000 || t.txns1hBuys < 30 || t.txns1hSells < 5) {
+            bumpReject('1h volume/txns too low');
+            return false;
+          }
+          if (t.txns1hBuys >= 25 && t.txns1hSells <= 2) {
+            bumpReject('Low sell count (honeypot guard)');
+            return false;
+          }
+          if (t.priceChange5m < 1.0 || t.priceChange5m > 24) {
+            bumpReject('5m move outside +1%..+24%');
+            return false;
+          }
           if (
             br5 < 54 ||
             br5 > 86 ||
@@ -10826,24 +10954,70 @@ async function dispatchStaticApiFallback(
             t.txns5mBuys <= t.txns5mSells ||
             (t.txns5mSells < 1 && t.txns1hSells < 10)
           ) {
+            bumpReject('5m buy flow outside 54%–86%');
             return false;
           }
-          if (t.volume5m < 1_000) return false;
+          if (t.volume5m < 1_000) {
+            bumpReject('5m volume < $1K');
+            return false;
+          }
           const has1hSetup = t.priceChange1h >= 1.5 || (t.priceChange5m >= 3.0 && br5 >= 55);
-          if (t.priceChange1h < 0 || t.priceChange1h > 65 || !has1hSetup) return false;
-          if ((ageHours === null || ageHours > 24) && t.priceChange24h > 150) return false;
-          return t.volumeSpikeRatio >= 0.9 || (br5 >= 56 && t.volume5m >= 2_000);
+          if (t.priceChange1h < 0 || t.priceChange1h > 65 || !has1hSetup) {
+            bumpReject('1h move outside 0%..+65%');
+            return false;
+          }
+          if ((ageHours === null || ageHours > 24) && t.priceChange24h > 150) {
+            bumpReject('24h move extended (>150%)');
+            return false;
+          }
+          const passSpike = t.volumeSpikeRatio >= 0.9 || (br5 >= 56 && t.volume5m >= 2_000);
+          if (!passSpike) {
+            bumpReject('Weak volume spike');
+            return false;
+          }
+          bumpChain(t.chainId, 'passedPrefilter');
+          return true;
         }
-        if (t.priceUsd <= 0 || t.liquidityUsd < 10_000 || t.liquidityUsd > 250_000) return false;
-        if (t.marketCap > 2_500_000) return false;
-        if (t.volume1h < 3_000 && t.txns1hBuys < 20) return false;
-        if (t.priceChange5m < 0.8 || t.priceChange5m > 32) return false;
-        if (br5 < 52 || t.txns5mBuys < 4 || t.txns5mBuys <= t.txns5mSells) return false;
-        if (t.volume5m < 500) return false;
+        if (t.priceUsd <= 0 || t.liquidityUsd < 10_000 || t.liquidityUsd > 250_000) {
+          bumpReject('Liquidity outside $10K–$250K');
+          return false;
+        }
+        if (t.marketCap > 2_500_000) {
+          bumpReject('MCap > $2.5M');
+          return false;
+        }
+        if (t.volume1h < 3_000 && t.txns1hBuys < 20) {
+          bumpReject('1h volume < $3K');
+          return false;
+        }
+        if (t.priceChange5m < 0.8 || t.priceChange5m > 32) {
+          bumpReject('5m move outside +0.8%..+32%');
+          return false;
+        }
+        if (br5 < 52 || t.txns5mBuys < 4 || t.txns5mBuys <= t.txns5mSells) {
+          bumpReject('5m buy ratio < 52% or <4 buys');
+          return false;
+        }
+        if (t.volume5m < 500) {
+          bumpReject('5m volume < $500');
+          return false;
+        }
         const has1hSetup = t.priceChange1h >= 1.0 || (t.priceChange5m >= 3.0 && br5 >= 54);
-        if (t.priceChange1h < -2 || t.priceChange1h > 75 || !has1hSetup) return false;
-        if ((ageHours === null || ageHours > 24) && t.priceChange24h > 180) return false;
-        return t.volumeSpikeRatio >= 0.85 || (br5 >= 56 && t.volume5m >= 1_200);
+        if (t.priceChange1h < -2 || t.priceChange1h > 75 || !has1hSetup) {
+          bumpReject('1h trend weak or extended');
+          return false;
+        }
+        if ((ageHours === null || ageHours > 24) && t.priceChange24h > 180) {
+          bumpReject('24h move extended (>180%)');
+          return false;
+        }
+        const passSpike = t.volumeSpikeRatio >= 0.85 || (br5 >= 56 && t.volume5m >= 1_200);
+        if (!passSpike) {
+          bumpReject('Weak volume spike');
+          return false;
+        }
+        bumpChain(t.chainId, 'passedPrefilter');
+        return true;
       })
       .sort((a, b) => {
         const getAgeTier = (tok: SolanaTokenMarket) => {
@@ -10900,15 +11074,23 @@ async function dispatchStaticApiFallback(
     const solCandidateMints = balancedCandidates
       .filter((t) => !t.chainId || t.chainId === 'solana')
       .map((t) => t.mint);
-    const jupProfileMap =
+    const evmCandidateTokens = balancedCandidates.filter(
+      (t) => t.chainId && t.chainId !== 'solana' && isValidEvmAddress(t.mint) && getGoPlusChainId(t.chainId)
+    );
+    const [jupProfileMap] = await Promise.all([
       solCandidateMints.length > 0
-        ? await fetchStaticJupiterTokenProfiles(solCandidateMints).catch(
+        ? fetchStaticJupiterTokenProfiles(solCandidateMints).catch(
             () => new Map<string, StaticJupiterTokenV2Profile>()
           )
-        : new Map<string, StaticJupiterTokenV2Profile>();
+        : Promise.resolve(new Map<string, StaticJupiterTokenV2Profile>()),
+      evmCandidateTokens.length > 0
+        ? prefetchEvmTokenSecurityBatch(evmCandidateTokens, baseFetch as unknown as typeof fetch).catch(() => undefined)
+        : Promise.resolve(undefined),
+    ]);
 
     // Audit ALL balanced multi-chain candidate pools concurrently (max 5) against either standard strict or ultra-strict (Swing Fib) ruleset
     const auditedBatch = await runWithConcurrency(balancedCandidates, 5, async (tok) => {
+      bumpChain(tok.chainId, 'audited');
       const jupProf = !tok.chainId || tok.chainId === 'solana' ? jupProfileMap.get(tok.mint) : undefined;
       return auditStaticPoolWithRealOnChain(tok, 'newly_released_strict', undefined, isUltraStrict, jupProf).catch(() => null);
     });
@@ -10920,7 +11102,10 @@ async function dispatchStaticApiFallback(
     const seenStrictMints = new Set<string>();
     const seenSuggestedMints = new Set<string>();
     for (const audited of auditedBatch) {
-      if (!audited) continue;
+      if (!audited) {
+        bumpReject('Insufficient verified buy flow');
+        continue;
+      }
       const { entry } = audited;
       if (followedSet.has(entry.accumulatedByWhale.walletAddress.toLowerCase())) {
         entry.accumulatedByWhale.isFollowed = true;
@@ -10939,7 +11124,10 @@ async function dispatchStaticApiFallback(
         !seenStrictMints.has(entry.mint)
       ) {
         seenStrictMints.add(entry.mint);
+        bumpChain(entry.chainId, 'qualified');
         newlyReleasedEntries.push(entry);
+      } else if (entry.strictFilterReasons?.length) {
+        bumpReject(entry.strictFilterReasons[0]);
       }
       if (
         entry.liquidityUsd < 50_000 &&
@@ -10979,6 +11167,14 @@ async function dispatchStaticApiFallback(
     sortByTrust(suggestedEntries);
     sortPrioritizedNewlyReleased(newlyReleasedEntries);
 
+    const diagByChainList = Array.from(diagByChain.entries())
+      .map(([chainId, stats]) => ({ chainId, ...stats }))
+      .sort((a, b) => b.qualified - a.qualified || b.audited - a.audited || b.discovered - a.discovered);
+    const topRejectionReasons = Array.from(rejectionCounts.entries())
+      .map(([reason, count]) => ({ reason, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 6);
+
     const resp: EarlyWhaleEntryResponse = {
       followedEntries,
       suggestedEntries,
@@ -10991,6 +11187,15 @@ async function dispatchStaticApiFallback(
       newlyReleasedStrictCount: newlyReleasedEntries.filter((e) => e.strictFilterPassed).length,
       minWinRateRequired: isUltraStrict ? 72 : 70,
       minAccumulationUsdRequired: isUltraStrict ? 2000 : 1000,
+      scanDiagnostics: {
+        mode: isUltraStrict ? 'ultra_strict' : 'std',
+        totalDiscovered: tokens.length,
+        totalPassedPrefilter: candidatePools.length,
+        totalAudited: balancedCandidates.length,
+        totalQualified: newlyReleasedEntries.length,
+        byChain: diagByChainList,
+        topRejectionReasons,
+      },
       updatedAt: new Date().toISOString(),
     };
     return jsonResponse(setCached(cacheKey, resp));

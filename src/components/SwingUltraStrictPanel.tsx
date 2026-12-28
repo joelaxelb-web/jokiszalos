@@ -17,6 +17,9 @@ import {
   getSessionAuthHeaders,
   isPumpFunToken,
 } from '../utils/solanaWallet';
+import { recordQualifiedSignals } from '../utils/signalHistory';
+import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
+import { SignalPerformancePanel } from './SignalPerformancePanel';
 
 interface SwingUltraStrictPanelProps {
   refreshRateSec?: number;
@@ -76,6 +79,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [countdownSec, setCountdownSec] = useState(intervalSec);
+    const [signalNonce, setSignalNonce] = useState(0);
 
     const inFlightRef = useRef(false);
     const pendingRef = useRef(false);
@@ -105,6 +109,10 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
         }
         const json = (await res.json()) as EarlyWhaleEntryResponse;
         setData(json);
+        const rec = recordQualifiedSignals(json.newlyReleasedEntries ?? [], 'ultra_strict');
+        if (rec.changed) {
+          setSignalNonce((n) => n + 1);
+        }
         setError(null);
         remainingRef.current = intervalSec;
         setCountdownSec(intervalSec);
@@ -182,7 +190,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-mono text-xs text-emerald-300 whitespace-nowrap tabular-nums">
+            <span className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-mono text-xs text-emerald-300 whitespace-nowrap tabular-nums">
               <RefreshCw className={`h-3 w-3 ${refreshing || loading ? 'animate-spin' : ''}`} />
               <span>
                 {isAutoRefreshPaused
@@ -196,7 +204,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
               type="button"
               onClick={() => void fetchUltraStrict(true, false)}
               disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               <span>Scan Now</span>
@@ -220,11 +228,15 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
             ))}
           </div>
         ) : entries.length === 0 ? (
-          <div className="rounded-lg border border-slate-800 bg-[#090D16] px-4 py-4 text-xs text-slate-400">
-            No tokens currently pass all Swing Fib ultra-strict safety &amp; momentum checks (Anti-Rug &ge;80, Top-10 &le;38% verified, Liq &ge;$20K, MCap $25K–$2.5M, LP/MCap &le;1.4x, anti-honeypot sell check, Jupiter &le;2% impact, WR &ge;72%, Accum &ge;$2K, PF &ge;1.8x, EV &ge;+12%, Trust &ge;76). Scanning every {intervalSec}s so only genuinely safe setups appear.
+          <div className="space-y-3">
+            <div className="rounded-lg border border-slate-800 bg-[#090D16] px-4 py-4 text-xs leading-relaxed text-slate-400">
+              No tokens currently pass all Swing Fib ultra-strict safety &amp; momentum checks (Anti-Rug &ge;80, Top-10 &le;38% verified, Liq &ge;$20K, MCap $25K–$2.5M, LP/MCap &le;1.4x, anti-honeypot sell check, Jupiter &le;2% impact, WR &ge;72%, Accum &ge;$2K, PF &ge;1.8x, EV &ge;+12%, Trust &ge;76). Scanning every {intervalSec}s so only genuinely safe setups appear.
+            </div>
+            <ScanDiagnosticsBar diagnostics={data?.scanDiagnostics} />
           </div>
         ) : (
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+          <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3.5 sm:gap-4 xl:grid-cols-2">
             {entries.slice(0, 6).map((coin) => {
               const chainMeta = getPumpFunChainMeta(coin.chainId, coin.mint);
               const dexLabel = getChainDexLabel(coin.chainId, coin.mint);
@@ -274,6 +286,17 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                           <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
                             {tierLabel}
                           </span>
+                          {coin.evmSecurityVerified && (
+                            <span
+                              className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 whitespace-nowrap"
+                              title="Verified live EVM honeypot, tax & holder check"
+                            >
+                              {coin.evmSecuritySource === 'honeypot_is' ? 'Honeypot.is' : 'GoPlus'} ✓
+                              {typeof coin.evmBuyTaxPct === 'number' || typeof coin.evmSellTaxPct === 'number'
+                                ? ` · B${Math.round(coin.evmBuyTaxPct ?? 0)}/S${Math.round(coin.evmSellTaxPct ?? 0)}%`
+                                : ''}
+                            </span>
+                          )}
                         </div>
                         <p className="font-mono text-[11px] text-slate-400 tabular-nums">
                           Age {coin.pairAgeLabel} · Liq{' '}
@@ -324,7 +347,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                     <button
                       type="button"
                       onClick={() => onInspectFibSymbol(coin.mint || coin.symbol)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 max-w-full min-w-0"
+                      className="inline-flex min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-lg border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25 max-w-full min-w-0"
                     >
                       <BarChart2 className="h-3.5 w-3.5 shrink-0" />
                       <span>Open Fib Chart</span>
@@ -341,7 +364,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                       target="_blank"
                       rel="noopener noreferrer"
                       data-mobile-direct-app="1"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 max-w-full min-w-0"
+                      className="inline-flex min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 max-w-full min-w-0"
                     >
                       <span className="truncate">{dexLabel}</span>
                       <ExternalLink className="h-3 w-3 shrink-0" />
@@ -353,7 +376,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                         target="_blank"
                         rel="noopener noreferrer"
                         data-mobile-direct-app="1"
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 max-w-full min-w-0"
+                        className="inline-flex min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 max-w-full min-w-0"
                       >
                         <span>Pump.fun</span>
                         <ExternalLink className="h-3 w-3 shrink-0" />
@@ -364,7 +387,16 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
               );
             })}
           </div>
+          <ScanDiagnosticsBar diagnostics={data?.scanDiagnostics} compact />
+          </div>
         )}
+
+        <SignalPerformancePanel
+          mode="ultra_strict"
+          refreshNonce={signalNonce}
+          title="Swing Fib Signal ROI & History"
+          onInspectSymbol={onInspectFibSymbol}
+        />
 
         {data?.updatedAt && (
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-mono tabular-nums">

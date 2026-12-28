@@ -9,6 +9,12 @@ import bs58 from 'bs58';
 import nacl from 'tweetnacl';
 import { verifyMessage, verifyTypedData } from 'ethers';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  fetchEvmTokenSecurity,
+  getGoPlusChainId,
+  prefetchEvmTokenSecurityBatch,
+  type EvmTokenSecurityResult,
+} from './src/utils/evmSecurity.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -21364,7 +21370,9 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         }
       ) => {
         const isSolChain = !norm.chainId || norm.chainId === 'solana';
-        const [sec, tradeRes] = await Promise.all([
+        const isEvmCandidate =
+          !isSolChain && isValidEvmAddress(norm.mint) && Boolean(getGoPlusChainId(norm.chainId));
+        const [secRaw, evmSec, tradeRes] = await Promise.all([
           isSolChain
             ? inspectMintAuthoritiesAndHolders(norm.mint)
             : Promise.resolve({
@@ -21372,6 +21380,11 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
                 freezeAuthorityDisabled: true,
                 top10HoldersPct: null as number | null,
               }),
+          isEvmCandidate
+            ? fetchEvmTokenSecurity(norm.chainId, norm.mint).catch(
+                () => null as EvmTokenSecurityResult | null
+              )
+            : Promise.resolve(null as EvmTokenSecurityResult | null),
           options?.prefetchedTrades
             ? Promise.resolve({ trades: options.prefetchedTrades, cached: true })
             : fetchPoolTradesResilient(norm.pairAddress, 0, undefined, norm.chainId).catch(() => ({
@@ -21379,6 +21392,13 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
                 cached: false,
               })),
         ]);
+        const sec = !isSolChain && evmSec
+          ? {
+              mintAuthorityRenounced: !evmSec.isMintable,
+              freezeAuthorityDisabled: !evmSec.hasBlacklist && !evmSec.isHoneypot,
+              top10HoldersPct: evmSec.top10HoldersPct,
+            }
+          : secRaw;
 
         let recentBuyUsd = 0;
         let recentSellUsd = 0;
@@ -21429,39 +21449,68 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         let safetyScore = 0;
         const safetyNotes: string[] = [];
 
-        if (sec.mintAuthorityRenounced) {
-          safetyScore += 32;
-          safetyNotes.push(isSolChain ? 'Mint Disabled ✓' : 'Multi-Chain Contract Verified ✓');
+        if (evmSec?.isHoneypot) {
+          safetyScore = 0;
+          safetyNotes.push(`EVM Honeypot Detected (${evmSec.source}) ✗`);
         } else {
-          safetyNotes.push('Mint Active');
-        }
+          if (sec.mintAuthorityRenounced) {
+            safetyScore += 32;
+            safetyNotes.push(
+              isSolChain
+                ? 'Mint Disabled ✓'
+                : evmSec
+                ? `Non-Mintable (${evmSec.source}) ✓`
+                : 'Multi-Chain Contract ✓'
+            );
+          } else {
+            safetyNotes.push('Mint Active');
+          }
 
-        if (sec.freezeAuthorityDisabled) {
-          safetyScore += 26;
-          safetyNotes.push('Freeze Disabled ✓');
-        } else {
-          safetyNotes.push('Freeze Active');
-        }
+          if (sec.freezeAuthorityDisabled) {
+            safetyScore += 26;
+            safetyNotes.push(
+              isSolChain
+                ? 'Freeze Disabled ✓'
+                : evmSec
+                ? `No Honeypot/Blacklist (${evmSec.source}) ✓`
+                : 'Freeze Disabled ✓'
+            );
+          } else {
+            safetyNotes.push(evmSec?.hasBlacklist ? 'Blacklist Function Active' : 'Freeze Active');
+          }
 
-        if (sec.top10HoldersPct !== null) {
-          if (sec.top10HoldersPct <= 38) safetyScore += 20;
-          else if (sec.top10HoldersPct <= 55) safetyScore += 14;
-          else if (sec.top10HoldersPct <= 70) safetyScore += 6;
-          safetyNotes.push(`Top-10 Holders ${sec.top10HoldersPct}%`);
-        } else {
-          safetyScore += 10;
-        }
+          if (evmSec && (evmSec.buyTaxPct !== null || evmSec.sellTaxPct !== null)) {
+            const bTax = evmSec.buyTaxPct ?? 0;
+            const sTax = evmSec.sellTaxPct ?? 0;
+            safetyNotes.push(`Tax B:${bTax}% / S:${sTax}%`);
+            if (sTax > 10 || bTax > 10) safetyScore -= 20;
+            else if (sTax > 5 || bTax > 5) safetyScore -= 8;
+          }
+          if (evmSec?.canTakeBackOwnership) {
+            safetyScore -= 12;
+            safetyNotes.push('Ownership Reclaimable');
+          }
 
-        if (!devDumpDetected) {
-          safetyScore += 14;
-          safetyNotes.push('No Dev Dump ✓');
-        } else {
-          safetyNotes.push('Heavy Sell Pressure Detected');
-        }
+          if (sec.top10HoldersPct !== null) {
+            if (sec.top10HoldersPct <= 38) safetyScore += 20;
+            else if (sec.top10HoldersPct <= 55) safetyScore += 14;
+            else if (sec.top10HoldersPct <= 70) safetyScore += 6;
+            safetyNotes.push(`Top-10 Holders ${sec.top10HoldersPct}%`);
+          } else {
+            safetyScore += 10;
+          }
 
-        if (norm.liquidityUsd >= 15_000) safetyScore += 8;
-        else if (norm.liquidityUsd >= 8_000) safetyScore += 6;
-        else if (norm.liquidityUsd >= 4_000) safetyScore += 4;
+          if (!devDumpDetected) {
+            safetyScore += 14;
+            safetyNotes.push('No Dev Dump ✓');
+          } else {
+            safetyNotes.push('Heavy Sell Pressure Detected');
+          }
+
+          if (norm.liquidityUsd >= 15_000) safetyScore += 8;
+          else if (norm.liquidityUsd >= 8_000) safetyScore += 6;
+          else if (norm.liquidityUsd >= 4_000) safetyScore += 4;
+        }
 
         const jCheck = options?.jupiterCheck ?? null;
         if (isSolChain && jCheck?.routable && jCheck.singleSideImpactPct <= 4.0) {
@@ -21469,14 +21518,19 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         }
 
         const clampedScore = Math.min(100, Math.max(0, Math.round(safetyScore)));
+        const highEvmTax = Boolean(
+          evmSec && ((evmSec.sellTaxPct ?? 0) > 10 || (evmSec.buyTaxPct ?? 0) > 10)
+        );
         const riskLevel: 'Low' | 'Medium' | 'High' =
+          !evmSec?.isHoneypot &&
+          !highEvmTax &&
           sec.mintAuthorityRenounced &&
           sec.freezeAuthorityDisabled &&
           !devDumpDetected &&
           clampedScore >= 65 &&
           (sec.top10HoldersPct === null || sec.top10HoldersPct <= 58)
             ? 'Low'
-            : clampedScore >= 45 && !devDumpDetected
+            : !evmSec?.isHoneypot && clampedScore >= 45 && !devDumpDetected
             ? 'Medium'
             : 'High';
 
@@ -21565,6 +21619,25 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           strictFailures.push(
             `Whale accumulation $${totalAccumulatedUsd.toLocaleString('en-US')} < $${minAccumReq.toLocaleString('en-US')}`
           );
+        }
+        if (evmSec?.isHoneypot) {
+          strictFailures.push(`EVM honeypot detected (${evmSec.source})`);
+        }
+        if (evmSec) {
+          const maxTax = useUltraStrict ? 5 : 10;
+          if ((evmSec.buyTaxPct ?? 0) > maxTax || (evmSec.sellTaxPct ?? 0) > maxTax) {
+            strictFailures.push(
+              `EVM tax too high (B:${evmSec.buyTaxPct ?? 0}% / S:${evmSec.sellTaxPct ?? 0}% > ${maxTax}%)`
+            );
+          }
+          if (useUltraStrict && evmSec.canTakeBackOwnership) {
+            strictFailures.push('EVM ownership reclaimable');
+          }
+          if (useUltraStrict && evmSec.holderCount !== null && evmSec.holderCount < 50) {
+            strictFailures.push(`EVM holders ${evmSec.holderCount} < 50`);
+          }
+        } else if (useUltraStrict && isEvmCandidate) {
+          strictFailures.push('EVM security unverified (GoPlus/Honeypot)');
         }
         if (!sec.mintAuthorityRenounced) strictFailures.push('Mint authority still active');
         if (!sec.freezeAuthorityDisabled) strictFailures.push('Freeze authority still active');
@@ -21825,6 +21898,13 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           jupiterPriceImpactPct:
             isSolChain && jCheck && jCheck.routable ? jCheck.singleSideImpactPct : undefined,
           jupiterRouteLabel: isSolChain && jCheck && jCheck.routable ? jCheck.routeLabel : undefined,
+          evmSecurityVerified: Boolean(evmSec?.verified),
+          evmIsHoneypot: evmSec?.isHoneypot,
+          evmBuyTaxPct: evmSec?.buyTaxPct ?? null,
+          evmSellTaxPct: evmSec?.sellTaxPct ?? null,
+          evmIsMintable: evmSec?.isMintable,
+          evmIsBlacklisted: evmSec?.hasBlacklist,
+          evmSecuritySource: evmSec?.source,
           stickyRetained: false,
           accumulatedByWhale: enrichedAttribution,
         };
@@ -21942,21 +22022,71 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       });
       const trackedReauditMintSet = new Set(trackedPoolsToReaudit.map((t) => t.mint));
 
+      const diagByChain = new Map<
+        string,
+        { discovered: number; passedPrefilter: number; audited: number; qualified: number }
+      >();
+      const rejectionCounts = new Map<string, number>();
+      const bumpChain = (
+        chainId: string | undefined,
+        field: 'discovered' | 'passedPrefilter' | 'audited' | 'qualified'
+      ) => {
+        const k = (chainId || 'solana').toLowerCase();
+        let rec = diagByChain.get(k);
+        if (!rec) {
+          rec = { discovered: 0, passedPrefilter: 0, audited: 0, qualified: 0 };
+          diagByChain.set(k, rec);
+        }
+        rec[field] += 1;
+      };
+      const bumpReject = (reason: string) => {
+        const cleaned = reason
+          .replace(/\$[\d,]+(?:\.\d+)?\s*(?=<)/g, '')
+          .replace(/\s+\d+(?:\.\d+)?%\s*(?=<|>)/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 52);
+        if (!cleaned) return;
+        rejectionCounts.set(cleaned, (rejectionCounts.get(cleaned) ?? 0) + 1);
+      };
+
       // Default uses previous strict rules; mode=ultra_strict (Swing Fib) enforces ultra-strict safety gates.
       const freshCandidatePools = normalizedDiscPools
         .filter((t) => {
+          bumpChain(t.chainId, 'discovered');
           if (trackedReauditMintSet.has(t.mint)) return false;
           if (t.mint === SOL_MINT || STABLE_MINTS_SET.has(t.mint)) return false;
           const ageHours = t.pairCreatedAt ? (nowMs - t.pairCreatedAt) / 3_600_000 : null;
           const br5 = computeBuyRatio5m(t);
           if (isUltraStrict) {
-            if (t.priceUsd <= 0 || t.liquidityUsd < 20_000 || t.liquidityUsd > 250_000) return false;
-            if (t.marketCap < 25_000 || t.marketCap > 2_500_000) return false;
-            if (t.marketCap > 0 && t.liquidityUsd > t.marketCap * 1.4) return false;
-            if (ageHours !== null && ageHours * 60 < 15) return false;
-            if (t.volume1h < 10_000 || t.txns1hBuys < 30 || t.txns1hSells < 5) return false;
-            if (t.txns1hBuys >= 25 && t.txns1hSells <= 2) return false;
-            if (t.priceChange5m < 1.0 || t.priceChange5m > 24) return false;
+            if (t.priceUsd <= 0 || t.liquidityUsd < 20_000 || t.liquidityUsd > 250_000) {
+              bumpReject('Liquidity outside $20K–$250K');
+              return false;
+            }
+            if (t.marketCap < 25_000 || t.marketCap > 2_500_000) {
+              bumpReject('MCap outside $25K–$2.5M');
+              return false;
+            }
+            if (t.marketCap > 0 && t.liquidityUsd > t.marketCap * 1.4) {
+              bumpReject('LP/MCap ratio >1.4x');
+              return false;
+            }
+            if (ageHours !== null && ageHours * 60 < 15) {
+              bumpReject('Pool age <15m');
+              return false;
+            }
+            if (t.volume1h < 10_000 || t.txns1hBuys < 30 || t.txns1hSells < 5) {
+              bumpReject('1h volume/txns too low');
+              return false;
+            }
+            if (t.txns1hBuys >= 25 && t.txns1hSells <= 2) {
+              bumpReject('Low sell count (honeypot guard)');
+              return false;
+            }
+            if (t.priceChange5m < 1.0 || t.priceChange5m > 24) {
+              bumpReject('5m move outside +1%..+24%');
+              return false;
+            }
             if (
               br5 < 54 ||
               br5 > 86 ||
@@ -21964,24 +22094,70 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
               t.txns5mBuys <= t.txns5mSells ||
               (t.txns5mSells < 1 && t.txns1hSells < 10)
             ) {
+              bumpReject('5m buy flow outside 54%–86%');
               return false;
             }
-            if (t.volume5m < 1_000) return false;
+            if (t.volume5m < 1_000) {
+              bumpReject('5m volume < $1K');
+              return false;
+            }
             const has1hSetup = t.priceChange1h >= 1.5 || (t.priceChange5m >= 3.0 && br5 >= 55);
-            if (t.priceChange1h < 0 || t.priceChange1h > 65 || !has1hSetup) return false;
-            if ((ageHours === null || ageHours > 24) && t.priceChange24h > 150) return false;
-            return t.volumeSpikeRatio >= 0.9 || (br5 >= 56 && t.volume5m >= 2_000);
+            if (t.priceChange1h < 0 || t.priceChange1h > 65 || !has1hSetup) {
+              bumpReject('1h move outside 0%..+65%');
+              return false;
+            }
+            if ((ageHours === null || ageHours > 24) && t.priceChange24h > 150) {
+              bumpReject('24h move extended (>150%)');
+              return false;
+            }
+            const ok = t.volumeSpikeRatio >= 0.9 || (br5 >= 56 && t.volume5m >= 2_000);
+            if (!ok) {
+              bumpReject('Weak volume spike');
+              return false;
+            }
+            bumpChain(t.chainId, 'passedPrefilter');
+            return true;
           }
-          if (t.priceUsd <= 0 || t.liquidityUsd < 10_000 || t.liquidityUsd > 250_000) return false;
-          if (t.marketCap > 2_500_000) return false;
-          if (t.volume1h < 3_000 && t.txns1hBuys < 20) return false;
-          if (t.priceChange5m < 0.8 || t.priceChange5m > 32) return false;
-          if (br5 < 52 || t.txns5mBuys < 4 || t.txns5mBuys <= t.txns5mSells) return false;
-          if (t.volume5m < 500) return false;
+          if (t.priceUsd <= 0 || t.liquidityUsd < 10_000 || t.liquidityUsd > 250_000) {
+            bumpReject('Liquidity outside $10K–$250K');
+            return false;
+          }
+          if (t.marketCap > 2_500_000) {
+            bumpReject('MCap > $2.5M');
+            return false;
+          }
+          if (t.volume1h < 3_000 && t.txns1hBuys < 20) {
+            bumpReject('1h volume < $3K');
+            return false;
+          }
+          if (t.priceChange5m < 0.8 || t.priceChange5m > 32) {
+            bumpReject('5m move outside +0.8%..+32%');
+            return false;
+          }
+          if (br5 < 52 || t.txns5mBuys < 4 || t.txns5mBuys <= t.txns5mSells) {
+            bumpReject('5m buy ratio < 52% or <4 buys');
+            return false;
+          }
+          if (t.volume5m < 500) {
+            bumpReject('5m volume < $500');
+            return false;
+          }
           const has1hSetup = t.priceChange1h >= 1.0 || (t.priceChange5m >= 3.0 && br5 >= 54);
-          if (t.priceChange1h < -2 || t.priceChange1h > 75 || !has1hSetup) return false;
-          if ((ageHours === null || ageHours > 24) && t.priceChange24h > 180) return false;
-          return t.volumeSpikeRatio >= 0.85 || (br5 >= 56 && t.volume5m >= 1_200);
+          if (t.priceChange1h < -2 || t.priceChange1h > 75 || !has1hSetup) {
+            bumpReject('1h trend weak or extended');
+            return false;
+          }
+          if ((ageHours === null || ageHours > 24) && t.priceChange24h > 180) {
+            bumpReject('24h move extended (>180%)');
+            return false;
+          }
+          const ok = t.volumeSpikeRatio >= 0.85 || (br5 >= 56 && t.volume5m >= 1_200);
+          if (!ok) {
+            bumpReject('Weak volume spike');
+            return false;
+          }
+          bumpChain(t.chainId, 'passedPrefilter');
+          return true;
         })
         .sort((a, b) => {
           const getAgeTier = (t: NormalizedTokenMarket) => {
@@ -22016,12 +22192,23 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       const solCandidateMints = candidatePools
         .filter((t) => !t.chainId || t.chainId === 'solana')
         .map((t) => t.mint);
-      const jupProfileMap =
+      const evmCandidateTokens = candidatePools.filter(
+        (t) =>
+          t.chainId &&
+          t.chainId !== 'solana' &&
+          isValidEvmAddress(t.mint) &&
+          getGoPlusChainId(t.chainId)
+      );
+      const [jupProfileMap] = await Promise.all([
         solCandidateMints.length > 0
-          ? await fetchJupiterTokenProfiles(solCandidateMints).catch(
+          ? fetchJupiterTokenProfiles(solCandidateMints).catch(
               () => new Map<string, JupiterTokenV2Profile>()
             )
-          : new Map<string, JupiterTokenV2Profile>();
+          : Promise.resolve(new Map<string, JupiterTokenV2Profile>()),
+        evmCandidateTokens.length > 0
+          ? prefetchEvmTokenSecurityBatch(evmCandidateTokens).catch(() => undefined)
+          : Promise.resolve(undefined),
+      ]);
 
       const discResults: Array<(typeof followedEntries)[number] | null> = new Array(
         candidatePools.length
@@ -22034,6 +22221,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             const idx = candCursor++;
             const tok = candidatePools[idx];
             if (!tok) continue;
+            bumpChain(tok.chainId, 'audited');
             const isSolTok = !tok.chainId || tok.chainId === 'solana';
             const trackedEntry = activeTrackedMintMap.get(tok.mint);
             const jupProf = isSolTok ? jupProfileMap.get(tok.mint) : undefined;
@@ -22302,6 +22490,11 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             }
 
             if (!finalAudited || finalAudited.riskLevel !== 'Low' || !finalAudited.strictFilterPassed) {
+              if (finalAudited?.strictFilterReasons?.length) {
+                bumpReject(finalAudited.strictFilterReasons[0]);
+              } else {
+                bumpReject('Failed safety or buy-flow audit');
+              }
               continue;
             }
             if (
@@ -22312,8 +22505,10 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
               finalAudited.whaleTrustScore < minTrustOut ||
               finalAudited.rugSafetyScore < minSafetyOut
             ) {
+              bumpReject('EV / PF / Trust below minimum');
               continue;
             }
+            bumpChain(finalAudited.chainId, 'qualified');
             discResults[idx] = finalAudited;
           }
         }
@@ -22368,6 +22563,14 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       sortStrictEntries(suggestedEntries);
       sortPrioritizedNewlyReleased(newlyReleasedEntries);
 
+      const diagByChainList = Array.from(diagByChain.entries())
+        .map(([chainId, stats]) => ({ chainId, ...stats }))
+        .sort((a, b) => b.qualified - a.qualified || b.audited - a.audited || b.discovered - a.discovered);
+      const topRejectionReasons = Array.from(rejectionCounts.entries())
+        .map(([reason, count]) => ({ reason, count }))
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 6);
+
       const lowRiskCount = followedEntries.filter((e) => e.riskLevel === 'Low').length;
       const strictQualifiedCount = followedEntries.filter((e) => e.strictFilterPassed).length;
       const newlyReleasedStrictCount = newlyReleasedEntries.filter((e) => e.strictFilterPassed).length;
@@ -22379,8 +22582,17 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         lowRiskCount,
         strictQualifiedCount,
         newlyReleasedStrictCount,
-        minWinRateRequired: MIN_EARLY_WHALE_WIN_RATE_PCT,
-        minAccumulationUsdRequired: MIN_EARLY_WHALE_ACCUMULATION_USD,
+        minWinRateRequired: isUltraStrict ? 72 : MIN_EARLY_WHALE_WIN_RATE_PCT,
+        minAccumulationUsdRequired: isUltraStrict ? 2_000 : MIN_EARLY_WHALE_ACCUMULATION_USD,
+        scanDiagnostics: {
+          mode: isUltraStrict ? 'ultra_strict' : 'std',
+          totalDiscovered: normalizedDiscPools.length,
+          totalPassedPrefilter: candidatePools.length,
+          totalAudited: candidatePools.length,
+          totalQualified: newlyReleasedEntries.length,
+          byChain: diagByChainList,
+          topRejectionReasons,
+        },
         activeChain: rawChain,
         updatedAt: new Date().toISOString(),
       };

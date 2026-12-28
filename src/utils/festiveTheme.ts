@@ -422,17 +422,17 @@ export function findActiveEventForDateKey(dateKey: string): OfficialHolidayEvent
   );
 }
 
-export const STORAGE_HOLIDAY_PREFERENCE_KEY = 'quenvora_holiday_preference_v2';
-export const STORAGE_HOLIDAY_AMBIENT_KEY = 'quenvora_holiday_ambient_v1';
+export const STORAGE_HOLIDAY_PREFERENCE_KEY = 'quenvora_holiday_preference_v3';
+export const STORAGE_HOLIDAY_AMBIENT_KEY = 'quenvora_holiday_ambient_v3';
 
 export function readStoredHolidayPreference(): HolidayDesignPreference {
   try {
     const raw = localStorage.getItem(STORAGE_HOLIDAY_PREFERENCE_KEY);
-    if (raw === 'standard' || raw === 'moonlit_night') return raw;
+    if (raw === 'auto' || raw === 'standard' || raw === 'moonlit_night') return raw;
   } catch {
     // Ignore storage access errors
   }
-  return 'auto';
+  return 'standard';
 }
 
 export function writeStoredHolidayPreference(pref: HolidayDesignPreference): void {
@@ -446,11 +446,11 @@ export function writeStoredHolidayPreference(pref: HolidayDesignPreference): voi
 export function readStoredHolidayAmbientEnabled(): boolean {
   try {
     const raw = localStorage.getItem(STORAGE_HOLIDAY_AMBIENT_KEY);
-    if (raw === 'false') return false;
+    if (raw === 'true') return true;
   } catch {
     // Ignore storage access errors
   }
-  return true;
+  return false;
 }
 
 export function writeStoredHolidayAmbientEnabled(enabled: boolean): void {
