@@ -15847,17 +15847,21 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
   function loadWhaleEarlyConfig(): StoredWhaleEarlyConfig {
     const def = getDefaultWhaleEarlyConfig();
     try {
-      if (fs.existsSync(WHALE_EARLY_CONFIG_PATH)) {
-        const raw = fs.readFileSync(WHALE_EARLY_CONFIG_PATH, 'utf8');
-        const parsed = JSON.parse(raw) as Partial<StoredWhaleEarlyConfig>;
-        return {
+      const readRes = safeReadJsonWithRepair<Partial<StoredWhaleEarlyConfig>>(WHALE_EARLY_CONFIG_PATH);
+      if (readRes.data && typeof readRes.data === 'object' && !Array.isArray(readRes.data)) {
+        const parsed = readRes.data;
+        const clean: StoredWhaleEarlyConfig = {
           ...def,
           ...parsed,
           minWhaleWinRatePct:
-            typeof parsed.minWhaleWinRatePct === 'number'
+            typeof parsed.minWhaleWinRatePct === 'number' && Number.isFinite(parsed.minWhaleWinRatePct)
               ? parsed.minWhaleWinRatePct
               : def.minWhaleWinRatePct,
         };
+        if (readRes.repaired || readRes.source === 'backup') {
+          atomicWriteJsonFile(WHALE_EARLY_CONFIG_PATH, clean, { backup: true });
+        }
+        return clean;
       }
     } catch {
       // Fallback to default config
@@ -16207,9 +16211,9 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
 
   function loadWalletProfiles(): Record<string, StoredWalletProfile> {
     try {
-      if (fs.existsSync(WALLET_PROFILES_STORE_PATH)) {
-        const raw = fs.readFileSync(WALLET_PROFILES_STORE_PATH, 'utf8');
-        const rawJson = JSON.parse(raw) as unknown;
+      const readRes = safeReadJsonWithRepair<unknown>(WALLET_PROFILES_STORE_PATH);
+      if (readRes.source !== 'missing' && readRes.data !== null) {
+        const rawJson = readRes.data;
         const decrypted = decryptVaultJson<Record<string, Partial<StoredWalletProfile>>>(rawJson);
         const parsed =
           decrypted ??

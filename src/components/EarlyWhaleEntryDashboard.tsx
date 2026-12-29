@@ -61,7 +61,6 @@ import {
   isTokenStrictlySlBanned,
   runAndLogDualBrainValidation,
 } from '../utils/systemBrain';
-import { SmartMoneyInflowRadar } from './SmartMoneyInflowRadar';
 
 interface EarlyWhaleEntryDashboardProps {
   selectedChain?: PumpFunChainId;
@@ -1510,21 +1509,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                   {visibleNewlyReleasedEntries.length} passed strict filter
                 </span>
               </div>
-
-              <SmartMoneyInflowRadar
-                coins={allRawCandidates}
-                onInspectCoin={(coin) =>
-                  onOpenChart({
-                    mint: coin.mint,
-                    pairAddress: coin.pairAddress,
-                    symbol: coin.symbol,
-                    name: coin.name,
-                    priceUsd: coin.priceUsd,
-                    url: coin.url,
-                    chainId: coin.chainId,
-                  })
-                }
-              />
 
               {visibleNewlyReleasedEntries.length > 0 ? (
                 <div className="space-y-3">
