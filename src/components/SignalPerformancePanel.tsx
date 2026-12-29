@@ -5,6 +5,9 @@ import {
   BellOff,
   History,
   RefreshCw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   TrendingUp,
 } from 'lucide-react';
@@ -21,6 +24,18 @@ import {
 } from '../utils/signalHistory';
 import { ADAPTIVE_UPDATE_EVENT } from '../utils/adaptiveLearning';
 import {
+  CIRCUIT_BREAKER_EVENT,
+  evaluateDailyCircuitBreaker,
+  loadCircuitBreakerConfig,
+  saveCircuitBreakerConfig,
+  type CircuitBreakerConfig,
+} from '../utils/circuitBreaker';
+import {
+  loadDailyDigestPref,
+  saveDailyDigestPref,
+  sendDailyTelegramDigest,
+} from '../utils/telegramDigest';
+import {
   formatPrice,
   formatSignedPct,
   getPumpFunChainMeta,
@@ -33,27 +48,50 @@ interface SignalPerformancePanelProps {
   onInspectSymbol?: (symbolOrMint: string) => void;
 }
 
-const OUTCOME_META: Record<
-  RecordedSignal['outcome'],
-  { label: string; className: string }
-> = {
-  tp2_hit: {
-    label: 'TP2 +50%',
-    className: 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300',
-  },
-  tp1_hit: {
-    label: 'TP1 +25%',
-    className: 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200',
-  },
-  sl_hit: {
-    label: 'SL Hit',
-    className: 'border-rose-500/45 bg-rose-500/15 text-rose-300',
-  },
-  active: {
+function getExecutionBadge(sig: RecordedSignal): { label: string; className: string; title?: string } {
+  if (sig.outcome === 'tp2_hit') {
+    return {
+      label: 'TP2 +50%',
+      className: 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300',
+    };
+  }
+  if (sig.outcome === 'sl_hit') {
+    return {
+      label: 'SL · 48H BAN',
+      className: 'border-rose-500/45 bg-rose-500/15 text-rose-300',
+      title: 'Stop-loss triggered and isolated for 48 hours',
+    };
+  }
+  if (sig.outcome === 'tp1_hit') {
+    if (sig.closeReason === 'tp1_trailing_exit') {
+      return {
+        label: 'TRAILING LOCK',
+        className: 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200',
+        title: 'Closed via protected trailing profit floor while hunting TP2',
+      };
+    }
+    if (sig.tp2HuntActive && !sig.closedAt) {
+      const floorText =
+        typeof sig.trailingFloorPriceUsd === 'number'
+          ? ` (floor ${formatPrice(sig.trailingFloorPriceUsd)})`
+          : '';
+      return {
+        label: 'HUNTING TP2',
+        className: 'border-amber-500/45 bg-amber-500/15 text-amber-200',
+        title: `TP1 reached — trailing toward TP2 with protected profit floor${floorText}`,
+      };
+    }
+    return {
+      label: 'TP1 LOCKED',
+      className: 'border-emerald-500/45 bg-emerald-500/12 text-emerald-300',
+      title: 'Closed immediately at TP1 to lock consistent profit',
+    };
+  }
+  return {
     label: 'Active',
     className: 'border-slate-700 bg-slate-800/80 text-slate-300',
-  },
-};
+  };
+}
 
 function formatSignalAge(ts: number): string {
   const diffMin = Math.max(1, Math.round((Date.now() - ts) / 60_000));
@@ -74,6 +112,48 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
     const [updating, setUpdating] = useState(false);
     const [expanded, setExpanded] = useState(false);
     const [alertsOn, setAlertsOn] = useState<boolean>(() => isTpSlAlertsEnabled());
+    const [cbConfig, setCbConfig] = useState<CircuitBreakerConfig>(() => loadCircuitBreakerConfig());
+    const [sendingDigest, setSendingDigest] = useState(false);
+    const [digestMsg, setDigestMsg] = useState<{ text: string; ok: boolean } | null>(null);
+    const [autoDigest, setAutoDigest] = useState<boolean>(() => loadDailyDigestPref().autoEnabled);
+
+    useEffect(() => {
+      const syncCb = () => setCbConfig(loadCircuitBreakerConfig());
+      window.addEventListener(CIRCUIT_BREAKER_EVENT, syncCb);
+      return () => window.removeEventListener(CIRCUIT_BREAKER_EVENT, syncCb);
+    }, []);
+
+    const handleUpdateCb = (patch: Partial<CircuitBreakerConfig>) => {
+      setCbConfig(saveCircuitBreakerConfig({ ...cbConfig, ...patch }));
+    };
+
+    const handleSendDigest = useCallback(async () => {
+      setSendingDigest(true);
+      setDigestMsg(null);
+      try {
+        const res = await sendDailyTelegramDigest(loadSignalHistory());
+        setDigestMsg({ text: res.message, ok: res.sent });
+      } finally {
+        setSendingDigest(false);
+      }
+    }, []);
+
+    const handleToggleAutoDigest = () => {
+      const next = !autoDigest;
+      setAutoDigest(next);
+      const prev = loadDailyDigestPref();
+      saveDailyDigestPref({ ...prev, autoEnabled: next });
+    };
+
+    // Optional once-per-day auto Telegram digest when enabled and signals exist
+    useEffect(() => {
+      if (!autoDigest || signals.length === 0) return;
+      const pref = loadDailyDigestPref();
+      const today = new Date();
+      const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+      if (pref.lastSentDayKey === todayKey || today.getHours() < 20) return;
+      void sendDailyTelegramDigest(loadSignalHistory());
+    }, [autoDigest, signals.length]);
 
     const handleToggleAlerts = () => {
       const next = !alertsOn;
@@ -228,12 +308,21 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
       };
     }, [chainSignals]);
 
+    const circuitStatus = useMemo(
+      () => evaluateDailyCircuitBreaker(loadSignalHistory(), Date.now(), cbConfig),
+      [signals, cbConfig]
+    );
+
     const visibleSignals = useMemo(() => {
+      const isClosedSig = (s: RecordedSignal) =>
+        s.outcome === 'tp2_hit' ||
+        s.outcome === 'sl_hit' ||
+        (s.outcome === 'tp1_hit' && Boolean(s.closedAt || s.closedAtTp1));
       if (statusFilter === 'active') {
-        return chainSignals.filter((s) => s.outcome === 'active' || s.outcome === 'tp1_hit');
+        return chainSignals.filter((s) => !isClosedSig(s));
       }
       if (statusFilter === 'closed') {
-        return chainSignals.filter((s) => s.outcome === 'tp2_hit' || s.outcome === 'sl_hit');
+        return chainSignals.filter(isClosedSig);
       }
       return chainSignals;
     }, [chainSignals, statusFilter]);
@@ -324,6 +413,16 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
             </button>
             <button
               type="button"
+              onClick={() => void handleSendDigest()}
+              disabled={sendingDigest}
+              title="Send 24h ROI & win-rate summary to Telegram"
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-45"
+            >
+              <Send className={`h-3 w-3 ${sendingDigest ? 'animate-pulse' : ''}`} />
+              <span>Daily Digest</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void handleRefreshLive()}
               disabled={updating || signals.length === 0}
               className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#0F1623] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:border-cyan-500/45 disabled:opacity-40"
@@ -338,6 +437,113 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
             >
               {expanded ? 'Hide Log' : 'View Log'}
             </button>
+          </div>
+        </div>
+
+        {digestMsg && (
+          <div
+            className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-[11px] ${
+              digestMsg.ok
+                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+            }`}
+          >
+            <span>{digestMsg.text}</span>
+            <button
+              type="button"
+              onClick={() => setDigestMsg(null)}
+              className="font-mono text-[10px] underline underline-offset-2 opacity-80"
+            >
+              OK
+            </button>
+          </div>
+        )}
+
+        {/* Daily Max-Loss Circuit Breaker Strip */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11px] ${
+            circuitStatus.tripped
+              ? 'border-rose-500/45 bg-rose-500/12 text-rose-100'
+              : 'border-slate-800/80 bg-[#0F1623] text-slate-300'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            {circuitStatus.tripped ? (
+              <ShieldAlert className="h-3.5 w-3.5 text-rose-300 shrink-0" />
+            ) : (
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+            )}
+            <span className="font-medium">
+              {circuitStatus.tripped
+                ? `New Signals Paused · ${circuitStatus.reason}`
+                : `Daily Guard: ${circuitStatus.slHitsToday}/${cbConfig.maxDailySlHits} SL · Today ${formatSignedPct(circuitStatus.netRoiTodayPct)}`}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+            <label className="inline-flex items-center gap-1 text-slate-400">
+              <span>SL</span>
+              <select
+                aria-label="Max daily stop-loss hits"
+                value={cbConfig.maxDailySlHits}
+                onChange={(e) => handleUpdateCb({ maxDailySlHits: Number(e.target.value) })}
+                className="rounded border border-slate-700 bg-[#090D16] px-1 py-0.5 text-slate-200"
+              >
+                {[1, 2, 3, 4, 5, 6].map((n) => (
+                  <option key={n} value={n}>{n}</option>
+                ))}
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1 text-slate-400">
+              <span>Max</span>
+              <select
+                aria-label="Max daily net loss percent"
+                value={cbConfig.maxDailyNetLossPct}
+                onChange={(e) => handleUpdateCb({ maxDailyNetLossPct: Number(e.target.value) })}
+                className="rounded border border-slate-700 bg-[#090D16] px-1 py-0.5 text-slate-200"
+              >
+                {[-15, -25, -35, -50].map((v) => (
+                  <option key={v} value={v}>{v}%</option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={handleToggleAutoDigest}
+              className={`rounded border px-1.5 py-0.5 transition-colors ${
+                autoDigest
+                  ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
+                  : 'border-slate-700 bg-[#090D16] text-slate-400 hover:text-slate-200'
+              }`}
+              title="Automatically send daily ROI digest to Telegram after 20:00 local time"
+            >
+              Auto 24h: {autoDigest ? 'ON' : 'OFF'}
+            </button>
+            {circuitStatus.tripped ? (
+              <button
+                type="button"
+                onClick={() => handleUpdateCb({ manualResumeDayKey: circuitStatus.dayKey })}
+                className="rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 text-amber-200 hover:bg-amber-500/25"
+              >
+                Resume
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateCb({
+                    enabled: !cbConfig.enabled,
+                    manualResumeDayKey: null,
+                  })
+                }
+                className={`rounded border px-1.5 py-0.5 ${
+                  cbConfig.enabled
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                    : 'border-slate-700 bg-[#090D16] text-slate-400'
+                }`}
+              >
+                {cbConfig.enabled ? 'ON' : 'OFF'}
+              </button>
+            )}
           </div>
         </div>
 
@@ -629,7 +835,7 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
               <div className="space-y-2 max-h-80 overflow-y-auto pr-0.5">
                 {visibleSignals.slice(0, 30).map((sig) => {
                   const chainMeta = getPumpFunChainMeta(sig.chainId, sig.mint);
-                  const outcome = OUTCOME_META[sig.outcome];
+                  const outcome = getExecutionBadge(sig);
                   return (
                     <div
                       key={sig.id}
@@ -646,10 +852,19 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
                             {chainMeta.shortLabel}
                           </span>
                           <span
+                            title={outcome.title}
                             className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${outcome.className}`}
                           >
                             {outcome.label}
                           </span>
+                          {typeof sig.tp2PotentialScore === 'number' && sig.tp2PotentialScore >= 70 && (
+                            <span
+                              title="Live chart continuation score for TP2"
+                              className="rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[9px] text-cyan-300 tabular-nums"
+                            >
+                              TP2 {sig.tp2PotentialScore}
+                            </span>
+                          )}
                           <span className="font-mono text-[10px] text-slate-500 tabular-nums">
                             {formatSignalAge(sig.recordedAt)} ago
                           </span>

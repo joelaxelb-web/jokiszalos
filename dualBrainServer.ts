@@ -113,10 +113,16 @@ function cleanStr(v: unknown, maxLen = 80): string {
   return v.trim().slice(0, maxLen);
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
 function cleanNum(v: unknown, fallback = 0, min = -1e9, max = 1e12): number {
   if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
   return Math.max(min, Math.min(max, v));
 }
+
+const MAX_SANITY_ROI_PCT = 500;
 
 function createEmptyVault(): DualBrainVaultState {
   return {
@@ -258,42 +264,267 @@ function synthesizeBrain1Theories(observations: DualBrainObservation[]): Brain1T
   return ranked.slice(0, MAX_BRAIN1_THEORIES);
 }
 
-function readJsonFileSafe(filePath: string): DualBrainVaultState | null {
+function sanitizeObservation(raw: unknown): { obs: DualBrainObservation | null; repaired: boolean } {
+  if (!isPlainObject(raw)) return { obs: null, repaired: true };
+  const key = cleanStr(raw.key, 200);
+  const mint = normKey(cleanStr(raw.mint, 120));
+  const outcome = raw.outcome === 'win' || raw.outcome === 'loss' ? raw.outcome : null;
+  if (!key || !mint || !outcome) return { obs: null, repaired: true };
+  let repaired = key !== raw.key || mint !== raw.mint;
+  const rawRoi = typeof raw.roiPct === 'number' && Number.isFinite(raw.roiPct) ? raw.roiPct : 0;
+  const rawPeak = typeof raw.peakRoiPct === 'number' && Number.isFinite(raw.peakRoiPct) ? raw.peakRoiPct : Math.max(0, rawRoi);
+  const rawDd = typeof raw.drawdownPct === 'number' && Number.isFinite(raw.drawdownPct) ? raw.drawdownPct : 0;
+  const roiPct = Math.max(-100, Math.min(MAX_SANITY_ROI_PCT, rawRoi));
+  const peakRoiPct = Math.max(-100, Math.min(MAX_SANITY_ROI_PCT, rawPeak));
+  const drawdownPct = Math.max(-100, Math.min(0, rawDd));
+  if (roiPct !== rawRoi || peakRoiPct !== rawPeak || drawdownPct !== rawDd) repaired = true;
+  const recordedAt = cleanNum(raw.recordedAt, Date.now(), 0, Date.now() + 60_000);
+  if (recordedAt !== raw.recordedAt) repaired = true;
+  const features = Array.isArray(raw.features)
+    ? Array.from(new Set(raw.features.filter((f): f is string => typeof f === 'string' && f.trim().length > 0))).slice(0, 24)
+    : [];
+  if (!Array.isArray(raw.features) || features.length !== raw.features.length) repaired = true;
+  return {
+    repaired,
+    obs: {
+      key,
+      mint,
+      pairAddress: cleanStr(raw.pairAddress, 120) ? normKey(cleanStr(raw.pairAddress, 120)) : undefined,
+      symbol: cleanStr(raw.symbol, 32) || 'TOKEN',
+      chainId: normChain(cleanStr(raw.chainId, 24) || 'solana'),
+      mode: raw.mode === 'ultra_strict' ? 'ultra_strict' : 'std',
+      outcome,
+      roiPct: Number(roiPct.toFixed(2)),
+      peakRoiPct: Number(peakRoiPct.toFixed(2)),
+      drawdownPct: Number(drawdownPct.toFixed(2)),
+      ...(typeof raw.liquidityUsd === 'number' && Number.isFinite(raw.liquidityUsd) && raw.liquidityUsd > 0
+        ? { liquidityUsd: raw.liquidityUsd }
+        : {}),
+      ...(typeof raw.marketCap === 'number' && Number.isFinite(raw.marketCap) && raw.marketCap > 0
+        ? { marketCap: raw.marketCap }
+        : {}),
+      features,
+      recordedAt,
+      source: raw.source === 'server_247' ? 'server_247' : 'client',
+    },
+  };
+}
+
+function sanitizeSlCooldowns(raw: unknown): { map: Record<string, DualBrainSlCooldownRef>; repaired: boolean } {
+  const map: Record<string, DualBrainSlCooldownRef> = {};
+  if (!isPlainObject(raw)) return { map, repaired: raw !== undefined };
+  let repaired = false;
+  for (const [k, entry] of Object.entries(raw)) {
+    if (!isPlainObject(entry)) {
+      repaired = true;
+      continue;
+    }
+    const mint = cleanStr(entry.mint, 120);
+    const nk = normKey(mint || k);
+    if (!nk || !mint) {
+      repaired = true;
+      continue;
+    }
+    if (nk !== k) repaired = true;
+    const slAt = cleanNum(entry.slAt, 0, 0, Date.now() + 60_000);
+    const expiresAt = cleanNum(entry.expiresAt, 0, 0, Date.now() + REPEAT_SL_COOLDOWN_MS * 2);
+    if (slAt <= 0 || expiresAt <= 0) {
+      repaired = true;
+      continue;
+    }
+    const roiPct = cleanNum(entry.roiPct, -12, -100, MAX_SANITY_ROI_PCT);
+    const hits = Math.max(1, Math.round(cleanNum(entry.hits, 1, 1, 10_000)));
+    if (roiPct !== entry.roiPct || hits !== entry.hits) repaired = true;
+    map[nk] = {
+      mint,
+      pairAddress: cleanStr(entry.pairAddress, 120) ? normKey(cleanStr(entry.pairAddress, 120)) : undefined,
+      chainId: normChain(cleanStr(entry.chainId, 24) || 'solana'),
+      symbol: cleanStr(entry.symbol, 32) || 'TOKEN',
+      slAt,
+      expiresAt,
+      roiPct,
+      hits,
+    };
+  }
+  return { map, repaired };
+}
+
+function sanitizeTrackedSignals(raw: unknown): { map: Record<string, TrackedSignalEntry>; repaired: boolean } {
+  const map: Record<string, TrackedSignalEntry> = {};
+  if (!isPlainObject(raw)) return { map, repaired: raw !== undefined };
+  let repaired = false;
+  const allowedOutcomes = new Set<TrackedSignalEntry['outcome']>(['active', 'tp1_hit', 'tp2_hit', 'sl_hit', 'expired']);
+  for (const [k, s] of Object.entries(raw)) {
+    if (!isPlainObject(s)) {
+      repaired = true;
+      continue;
+    }
+    const id = cleanStr(s.id, 160) || k;
+    const mint = cleanStr(s.mint, 120);
+    const entryPriceUsd = cleanNum(s.entryPriceUsd, 0, 0, 1e9);
+    if (!id || !mint || entryPriceUsd <= 0) {
+      repaired = true;
+      continue;
+    }
+    if (id !== k) repaired = true;
+    const currentPriceUsd = cleanNum(s.currentPriceUsd, entryPriceUsd, 0, 1e9) || entryPriceUsd;
+    const highPriceUsd = Math.max(entryPriceUsd, cleanNum(s.highPriceUsd, entryPriceUsd, 0, 1e9), currentPriceUsd);
+    const lowPriceUsd = Math.min(entryPriceUsd, cleanNum(s.lowPriceUsd, entryPriceUsd, 0, 1e9) || entryPriceUsd, currentPriceUsd);
+    if (highPriceUsd !== s.highPriceUsd || lowPriceUsd !== s.lowPriceUsd) repaired = true;
+    const outcome: TrackedSignalEntry['outcome'] =
+      typeof s.outcome === 'string' && allowedOutcomes.has(s.outcome as TrackedSignalEntry['outcome'])
+        ? (s.outcome as TrackedSignalEntry['outcome'])
+        : 'active';
+    if (outcome !== s.outcome) repaired = true;
+    map[id] = {
+      id,
+      mint,
+      pairAddress: cleanStr(s.pairAddress, 120) || undefined,
+      chainId: normChain(cleanStr(s.chainId, 24) || 'solana'),
+      symbol: cleanStr(s.symbol, 32) || 'TOKEN',
+      mode: s.mode === 'ultra_strict' ? 'ultra_strict' : 'std',
+      entryPriceUsd,
+      currentPriceUsd,
+      highPriceUsd,
+      lowPriceUsd,
+      tp1PriceUsd: cleanNum(s.tp1PriceUsd, entryPriceUsd * 1.25, 0, 1e9) || entryPriceUsd * 1.25,
+      tp2PriceUsd: cleanNum(s.tp2PriceUsd, entryPriceUsd * 1.5, 0, 1e9) || entryPriceUsd * 1.5,
+      slPriceUsd: cleanNum(s.slPriceUsd, entryPriceUsd * 0.88, 0, 1e9) || entryPriceUsd * 0.88,
+      roiPct: cleanNum(s.roiPct, 0, -100, MAX_SANITY_ROI_PCT),
+      peakRoiPct: cleanNum(s.peakRoiPct, 0, -100, MAX_SANITY_ROI_PCT),
+      maxDrawdownPct: Math.min(0, cleanNum(s.maxDrawdownPct, 0, -100, 0)),
+      liquidityUsd: cleanNum(s.liquidityUsd, 0, 0, 1e12),
+      marketCap: cleanNum(s.marketCap, 0, 0, 1e13),
+      pairAgeHours:
+        typeof s.pairAgeHours === 'number' && Number.isFinite(s.pairAgeHours) ? Math.max(0, s.pairAgeHours) : null,
+      priceChange5m: cleanNum(s.priceChange5m, 0, -99, 5000),
+      buyRatio5m: cleanNum(s.buyRatio5m, 50, 0, 100),
+      safetyScore: cleanNum(s.safetyScore, 0, 0, 100),
+      trustScore: cleanNum(s.trustScore, 0, 0, 100),
+      top10HoldersPct:
+        typeof s.top10HoldersPct === 'number' && Number.isFinite(s.top10HoldersPct)
+          ? Math.max(0, Math.min(100, s.top10HoldersPct))
+          : null,
+      expectedPct: cleanNum(s.expectedPct, 10, -100, 1000),
+      profitFactor: cleanNum(s.profitFactor, 1.5, 0, 50),
+      source: s.source === 'server_247' ? 'server_247' : 'client',
+      recordedAt: cleanNum(s.recordedAt, Date.now(), 0, Date.now() + 60_000),
+      lastCheckedAt: cleanNum(s.lastCheckedAt, Date.now(), 0, Date.now() + 60_000),
+      outcome,
+    };
+  }
+  return { map, repaired };
+}
+
+function readJsonFileSafe(filePath: string): { state: DualBrainVaultState; repaired: boolean } | null {
   try {
     if (!fs.existsSync(filePath)) return null;
-    const raw = fs.readFileSync(filePath, 'utf8');
-    if (!raw.trim()) return null;
-    const parsed = JSON.parse(raw) as Partial<DualBrainVaultState>;
-    if (!parsed || typeof parsed !== 'object') return null;
-    return {
-      version: 1,
-      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-      lastCycleAt: typeof parsed.lastCycleAt === 'number' ? parsed.lastCycleAt : 0,
-      lastDiscoveryAt: typeof parsed.lastDiscoveryAt === 'number' ? parsed.lastDiscoveryAt : 0,
-      observations: Array.isArray(parsed.observations) ? parsed.observations : [],
-      slCooldowns: parsed.slCooldowns && typeof parsed.slCooldowns === 'object' ? parsed.slCooldowns : {},
-      trackedSignals: parsed.trackedSignals && typeof parsed.trackedSignals === 'object' ? parsed.trackedSignals : {},
-      brain1Theories: Array.isArray(parsed.brain1Theories) ? parsed.brain1Theories : [],
-      consensus:
-        parsed.consensus && typeof parsed.consensus === 'object' && parsed.consensus.version === 1
-          ? {
-              ...createEmptyConsensus(),
-              ...parsed.consensus,
-              strategyAdjustments: {
-                ...createEmptyConsensus().strategyAdjustments,
-                ...(parsed.consensus.strategyAdjustments ?? {}),
-              },
-              forgottenMints: parsed.consensus.forgottenMints ?? {},
-              forgottenPairs: parsed.consensus.forgottenPairs ?? {},
-              forgottenSymbols: parsed.consensus.forgottenSymbols ?? {},
-              oneStrikeLocks: parsed.consensus.oneStrikeLocks ?? {},
-              counterVetoes: parsed.consensus.counterVetoes ?? {},
-              counterCautions: parsed.consensus.counterCautions ?? {},
-              challengedBoostWeights: parsed.consensus.challengedBoostWeights ?? {},
-            }
-          : createEmptyConsensus(),
-      debateHistory: Array.isArray(parsed.debateHistory) ? parsed.debateHistory : [],
+    let raw = fs.readFileSync(filePath, 'utf8');
+    let repaired = false;
+    if (raw.charCodeAt(0) === 0xfeff) {
+      raw = raw.slice(1);
+      repaired = true;
+    }
+    if (raw.includes('\0')) {
+      raw = raw.replace(/\0/g, '');
+      repaired = true;
+    }
+    raw = raw.trim();
+    if (!raw) return null;
+
+    let parsedRaw: unknown;
+    try {
+      parsedRaw = JSON.parse(raw);
+    } catch {
+      const start = raw.indexOf('{');
+      const end = raw.lastIndexOf('}');
+      if (start >= 0 && end > start) {
+        parsedRaw = JSON.parse(raw.slice(start, end + 1));
+        repaired = true;
+      } else {
+        return null;
+      }
+    }
+    if (!isPlainObject(parsedRaw)) return null;
+    const parsed = parsedRaw as Partial<DualBrainVaultState>;
+
+    const obsSeen = new Set<string>();
+    const observations: DualBrainObservation[] = [];
+    if (Array.isArray(parsed.observations)) {
+      for (const item of parsed.observations) {
+        const res = sanitizeObservation(item);
+        if (res.repaired) repaired = true;
+        if (!res.obs || obsSeen.has(res.obs.key)) {
+          repaired = true;
+          continue;
+        }
+        obsSeen.add(res.obs.key);
+        observations.push(res.obs);
+      }
+    } else if (parsed.observations !== undefined) {
+      repaired = true;
+    }
+
+    const cdRes = sanitizeSlCooldowns(parsed.slCooldowns);
+    if (cdRes.repaired) repaired = true;
+
+    const trackedRes = sanitizeTrackedSignals(parsed.trackedSignals);
+    if (trackedRes.repaired) repaired = true;
+
+    const baseConsensus = createEmptyConsensus();
+    const rawConsensus = isPlainObject(parsed.consensus) && parsed.consensus.version === 1 ? parsed.consensus : null;
+    if (!rawConsensus) repaired = true;
+    const pickObj = <T extends Record<string, any>>(v: unknown): T => {
+      if (isPlainObject(v)) return v as T;
+      if (v !== undefined) repaired = true;
+      return {} as T;
     };
+
+    const debateHistory = Array.isArray(parsed.debateHistory)
+      ? parsed.debateHistory.filter((d): d is DebateRoundRecord => isPlainObject(d) && typeof d.round === 'number' && Array.isArray(d.topExchanges))
+      : [];
+    if (!Array.isArray(parsed.debateHistory) || debateHistory.length !== parsed.debateHistory.length) {
+      repaired = true;
+    }
+
+    const brain1Theories = Array.isArray(parsed.brain1Theories)
+      ? parsed.brain1Theories.filter((t): t is Brain1TheorySummary => isPlainObject(t) && typeof t.signature === 'string')
+      : [];
+    if (!Array.isArray(parsed.brain1Theories) || brain1Theories.length !== parsed.brain1Theories.length) {
+      repaired = true;
+    }
+
+    const state: DualBrainVaultState = {
+      version: 1,
+      updatedAt: typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt) ? parsed.updatedAt : Date.now(),
+      lastCycleAt: typeof parsed.lastCycleAt === 'number' && Number.isFinite(parsed.lastCycleAt) ? parsed.lastCycleAt : 0,
+      lastDiscoveryAt: typeof parsed.lastDiscoveryAt === 'number' && Number.isFinite(parsed.lastDiscoveryAt) ? parsed.lastDiscoveryAt : 0,
+      observations,
+      slCooldowns: cdRes.map,
+      trackedSignals: trackedRes.map,
+      brain1Theories,
+      consensus: rawConsensus
+        ? {
+            ...baseConsensus,
+            ...(rawConsensus as Partial<DualBrainConsensus>),
+            strategyAdjustments: {
+              ...baseConsensus.strategyAdjustments,
+              ...(isPlainObject(rawConsensus.strategyAdjustments)
+                ? (rawConsensus.strategyAdjustments as Partial<DualBrainConsensus['strategyAdjustments']>)
+                : {}),
+            },
+            forgottenMints: pickObj(rawConsensus.forgottenMints),
+            forgottenPairs: pickObj(rawConsensus.forgottenPairs),
+            forgottenSymbols: pickObj(rawConsensus.forgottenSymbols),
+            oneStrikeLocks: pickObj(rawConsensus.oneStrikeLocks),
+            counterVetoes: pickObj(rawConsensus.counterVetoes),
+            counterCautions: pickObj(rawConsensus.counterCautions),
+            challengedBoostWeights: pickObj(rawConsensus.challengedBoostWeights),
+          }
+        : baseConsensus,
+      debateHistory,
+    };
+    return { state, repaired };
   } catch {
     return null;
   }
@@ -301,30 +532,58 @@ function readJsonFileSafe(filePath: string): DualBrainVaultState | null {
 
 function getVault(): DualBrainVaultState {
   if (vault) return vault;
-  vault = readJsonFileSafe(VAULT_PATH) ?? readJsonFileSafe(VAULT_BAK_PATH) ?? createEmptyVault();
+  const primary = readJsonFileSafe(VAULT_PATH);
+  if (primary) {
+    vault = primary.state;
+    if (primary.repaired) {
+      runDebateStep(vault, Date.now());
+      saveVault();
+    }
+    return vault;
+  }
+  const backup = readJsonFileSafe(VAULT_BAK_PATH);
+  if (backup) {
+    vault = backup.state;
+    runDebateStep(vault, Date.now());
+    saveVault();
+    return vault;
+  }
+  vault = createEmptyVault();
   return vault;
 }
 
 function saveVault(): void {
-  const v = getVault();
+  const v = vault;
+  if (!v) return;
   v.updatedAt = Date.now();
+  const tmpPath = `${VAULT_PATH}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o755 });
     }
     const serialized = JSON.stringify(v);
-    const tmpPath = `${VAULT_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, serialized, 'utf8');
+    if (!serialized || serialized[0] !== '{') {
+      throw new Error('Refusing to write non-object dual-brain vault payload.');
+    }
+    fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o644 });
     if (fs.existsSync(VAULT_PATH)) {
       try {
-        fs.copyFileSync(VAULT_PATH, VAULT_BAK_PATH);
+        const existingRaw = fs.readFileSync(VAULT_PATH, 'utf8').trim();
+        if (existingRaw) {
+          JSON.parse(existingRaw);
+          fs.copyFileSync(VAULT_PATH, VAULT_BAK_PATH);
+        }
       } catch {
-        // Non-fatal backup error
+        // Do not overwrite clean backup with corrupt primary file
       }
     }
     fs.renameSync(tmpPath, VAULT_PATH);
   } catch {
-    // Non-fatal disk persistence error; keep running in memory
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Ignore temp cleanup failure
+    }
   }
 }
 
@@ -384,6 +643,17 @@ function upsertObservation(v: DualBrainVaultState, obs: DualBrainObservation): b
     const tp1Idx = v.observations.findIndex((o) => o.key === `${baseId}:tp1_hit`);
     if (tp1Idx >= 0) {
       v.observations[tp1Idx] = obs;
+      return true;
+    }
+  }
+  // Ensure a single trade never counts as both a win and a loss
+  if (obs.key.endsWith(':sl_hit')) {
+    const baseId = obs.key.slice(0, -':sl_hit'.length);
+    const prevWinIdx = v.observations.findIndex(
+      (o) => o.key === `${baseId}:tp1_hit` || o.key === `${baseId}:tp2_hit`
+    );
+    if (prevWinIdx >= 0) {
+      v.observations[prevWinIdx] = obs;
       return true;
     }
   }
@@ -496,13 +766,22 @@ async function updateOpenTrackedSignals(v: DualBrainVaultState, now: number): Pr
       if (pair?.marketCap || pair?.fdv) sig.marketCap = cleanNum(pair.marketCap ?? pair.fdv, sig.marketCap);
 
       const prevOutcome = sig.outcome;
-      if (sig.lowPriceUsd <= sig.slPriceUsd || sig.roiPct <= -12) {
+      if (sig.outcome === 'tp1_hit') {
+        // Protect TP1 profits with a trailing floor (+15% or 92% of TP1) instead of letting it round-trip to SL
+        const trailingFloor = Math.max(sig.entryPriceUsd * 1.15, sig.tp1PriceUsd * 0.92);
+        if (sig.highPriceUsd >= sig.tp2PriceUsd || sig.peakRoiPct >= 50) {
+          sig.outcome = 'tp2_hit';
+        } else if (price <= trailingFloor) {
+          sig.outcome = 'expired';
+          sig.roiPct = Number((((Math.max(price, trailingFloor) - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2));
+        }
+      } else if (sig.lowPriceUsd <= sig.slPriceUsd || sig.roiPct <= -12) {
         sig.outcome = 'sl_hit';
       } else if (sig.highPriceUsd >= sig.tp2PriceUsd || sig.peakRoiPct >= 50) {
         sig.outcome = 'tp2_hit';
-      } else if (sig.outcome === 'active' && (sig.highPriceUsd >= sig.tp1PriceUsd || sig.peakRoiPct >= 25)) {
+      } else if (sig.highPriceUsd >= sig.tp1PriceUsd || sig.peakRoiPct >= 25) {
         sig.outcome = 'tp1_hit';
-      } else if (now - sig.recordedAt > SHADOW_SIGNAL_MAX_AGE_MS && sig.outcome === 'active') {
+      } else if (now - sig.recordedAt > SHADOW_SIGNAL_MAX_AGE_MS) {
         sig.outcome = 'expired';
       }
 
@@ -704,7 +983,7 @@ export async function runDualBrainDaemonTick(): Promise<void> {
     const discovered = await discoverLiveShadowCandidates(v, now);
     // Always convene a fresh periodic debate round so rolling decay/expiry & forgotten audits stay sharp 24/7
     runDebateStep(v, now);
-    if (pricesChanged || discovered || v.consensus.generation % 5 === 1 || v.observations.length > 0) {
+    if (pricesChanged || discovered || v.consensus.generation % 5 === 1 || now - v.updatedAt > 10 * 60_000) {
       saveVault();
     }
   } catch {
@@ -744,8 +1023,8 @@ function mergeClientSyncPayload(body: Record<string, unknown>): CompiledBrainSyn
     const symbol = cleanStr(s.symbol, 24) || 'TOKEN';
     const pairAddress = cleanStr(s.pairAddress, 80) || undefined;
     const outcome = cleanStr(s.outcome, 20);
-    const roiPct = cleanNum(s.roiPct, 0, -100, 10_000);
-    const peakRoiPct = cleanNum(s.peakRoiPct, 0, -100, 10_000);
+    const roiPct = cleanNum(s.roiPct, 0, -100, MAX_SANITY_ROI_PCT);
+    const peakRoiPct = cleanNum(s.peakRoiPct, 0, -100, MAX_SANITY_ROI_PCT);
     const drawdownPct = Math.min(0, cleanNum(s.maxDrawdownPct, 0, -100, 0));
     const entryPriceUsd = cleanNum(s.entryPriceUsd, 0, 0, 1e9);
     const liquidityUsd = cleanNum(s.liquidityUsd, 0, 0, 1e12);

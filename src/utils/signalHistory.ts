@@ -10,6 +10,7 @@ import {
 import { scheduleDualBrainPush } from './dualBrainClientSync';
 import { dispatchTelegramSignalAlert, pushAlertInboxItem } from './alertInbox';
 import { assessChartContinuation } from './counterBrain';
+import { evaluateDailyCircuitBreaker } from './circuitBreaker';
 
 export type SignalMode = 'std' | 'ultra_strict';
 export type SignalOutcome = 'active' | 'tp1_hit' | 'tp2_hit' | 'sl_hit';
@@ -498,6 +499,12 @@ export function recordQualifiedSignals(
         marketCap: coin.marketCap,
       })
     ) {
+      continue;
+    }
+
+    // Daily max-loss circuit breaker: pause NEW entries when daily SL or net-loss limit is reached
+    // (existing open positions above continue to be updated for TP1 profit locks and SL protection)
+    if (evaluateDailyCircuitBreaker(next, now).tripped) {
       continue;
     }
 

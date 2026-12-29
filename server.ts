@@ -15576,6 +15576,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       | 'swing_fib_oversold'
       | 'tpsl_hit'
       | 'strict_signal'
+      | 'daily_digest'
       | 'test';
     symbol: string;
     messagePreview: string;
@@ -16680,6 +16681,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       'swing_fib_oversold',
       'tpsl_hit',
       'strict_signal',
+      'daily_digest',
       'test',
     ]);
     const out: StoredTelegramLog[] = [];
@@ -24723,7 +24725,8 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         | 'copy_trade_signal'
         | 'early_whale_entry'
         | 'tpsl_hit'
-        | 'strict_signal';
+        | 'strict_signal'
+        | 'daily_digest';
       mint?: string;
       symbol?: string;
       name?: string;
@@ -24758,7 +24761,9 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     const chainLabel =
       typeof chainId === 'string' && chainId.trim() ? ` · ${escapeTelegramHtml(chainId.trim().toUpperCase())}` : '';
     const header =
-      kind === 'tpsl_hit'
+      kind === 'daily_digest'
+        ? `📈 <b>[QUENVORA DAILY ROI DIGEST]</b>`
+        : kind === 'tpsl_hit'
         ? `📣 <b>[SIGNAL TP/SL HIT${chainLabel}] · ${escapeTelegramHtml(symbol)}</b>${inWatchlist ? ' ⭐ <i>[WATCHLIST]</i>' : ''}`
         : kind === 'strict_signal'
         ? `✨ <b>[NEW STRICT SIGNAL${chainLabel}] · ${escapeTelegramHtml(symbol)}</b>${inWatchlist ? ' ⭐ <i>[WATCHLIST]</i>' : ''}`
@@ -24790,16 +24795,26 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         ? `<a href="https://etherscan.io/token/${escapeTelegramHtml(mint)}">Etherscan</a>`
         : `<a href="https://solscan.io/token/${escapeTelegramHtml(mint)}">Solscan</a>`;
 
-    const html = [
-      header,
-      name ? `🪙 Token: ${escapeTelegramHtml(name)}` : '',
-      priceUsd ? `💵 Price: <b>${formatUsdTelegram(priceUsd)}</b>` : '',
-      note ? `⚡ ${escapeTelegramHtml(note)}` : '',
-      watchlistFooter,
-      `${safeHref ? `<a href="${escapeTelegramHtml(safeHref)}">DexScreener</a> · ` : ''}${explorerLink}`,
-    ]
-      .filter(Boolean)
-      .join('\n');
+    const html =
+      kind === 'daily_digest'
+        ? [
+            header,
+            note ? escapeTelegramHtml(note) : '',
+            watchlistFooter,
+            `<a href="https://quenvora.web.id">Open Quenvora</a>`,
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : [
+            header,
+            name ? `🪙 Token: ${escapeTelegramHtml(name)}` : '',
+            priceUsd ? `💵 Price: <b>${formatUsdTelegram(priceUsd)}</b>` : '',
+            note ? `⚡ ${escapeTelegramHtml(note)}` : '',
+            watchlistFooter,
+            `${safeHref ? `<a href="${escapeTelegramHtml(safeHref)}">DexScreener</a> · ` : ''}${explorerLink}`,
+          ]
+            .filter(Boolean)
+            .join('\n');
 
     const sent = await sendTelegramHtmlPush({
       chatId: telegramSubscription.chatId,
@@ -28685,7 +28700,10 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
   function normalizeNewsUrlKey(rawUrl: string): string {
     try {
       const u = new URL(rawUrl.trim());
-      if (u.hostname.includes('news.google.com') || u.hostname.includes('bing.com')) {
+      if (u.hostname.includes('bing.com') && u.pathname.includes('/search')) {
+        return '';
+      }
+      if (u.hostname.includes('news.google.com') && u.pathname.includes('/rss/search')) {
         return '';
       }
       u.hash = '';
@@ -28699,10 +28717,10 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
   }
 
   function makeNewsArchiveKey(item: Pick<InternalXWireItem, 'title' | 'url'>): string {
+    const urlKey = normalizeNewsUrlKey(item.url);
+    if (urlKey && urlKey.length >= 16) return `u:${urlKey}`;
     const titleKey = normalizeHeadlineDedupeKey(item.title);
     if (titleKey && titleKey.length >= 10) return `t:${titleKey}`;
-    const urlKey = normalizeNewsUrlKey(item.url);
-    if (urlKey) return `u:${urlKey}`;
     return `t:${titleKey || item.url.slice(0, 80)}`;
   }
 
@@ -28751,7 +28769,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
   }
 
   function isSafeNewsWireId(id: unknown): id is string {
-    return typeof id === 'string' && /^[A-Za-z0-9_.:/-]{6,128}$/.test(id) && !id.includes(' ');
+    return typeof id === 'string' && /^[A-Za-z0-9_.:-]{6,128}$/.test(id);
   }
 
   function sanitizeNewsWireItem(
@@ -28840,6 +28858,9 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           )
         ).slice(0, 12)
       : [];
+    if (!Array.isArray(it.matchedCoins) || matchedCoins.length !== it.matchedCoins.length) {
+      repaired = true;
+    }
 
     const cleanSummary = cleanNewsTextField(it.summary) || cleanTitle;
     if (typeof it.summary !== 'string' || cleanSummary !== it.summary) repaired = true;
@@ -28865,7 +28886,8 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         : undefined;
     if (it.xProfileUrl && !cleanProfileUrl) repaired = true;
 
-    let id = it.id;
+    let id = typeof it.id === 'string' ? it.id.replace(/[^A-Za-z0-9_.:-]+/g, '-').replace(/^-|-$/g, '').slice(0, 128) : undefined;
+    if (id !== it.id) repaired = true;
     if (!isSafeNewsWireId(id) || seenIds.has(id)) {
       id = makeUniqueNewsWireId(platform, cleanedUrl, cleanTitle);
       if (seenIds.has(id)) {
@@ -28959,6 +28981,14 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       const sorted = Array.from(xNewsArchiveMap.values())
         .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
         .slice(0, NEWS_ARCHIVE_MAX_ITEMS);
+      // Keep in-memory map aligned with persisted slice
+      if (xNewsArchiveMap.size > NEWS_ARCHIVE_MAX_ITEMS) {
+        xNewsArchiveMap.clear();
+        for (const it of sorted) {
+          const k = makeNewsArchiveKey(it);
+          if (k) xNewsArchiveMap.set(k, it);
+        }
+      }
       atomicWriteJsonFile(
         NEWS_ARCHIVE_FILE_PATH,
         {
@@ -29050,6 +29080,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       items?: unknown[];
     }>(NEWS_ARCHIVE_FILE_PATH);
     const items = newsRead.data?.items;
+    const seenUrls = new Set<string>();
     const needsNewsRepair =
       newsRead.source !== 'primary' ||
       newsRead.repaired ||
@@ -29060,6 +29091,9 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         const r = raw as { id?: unknown; url?: unknown; title?: unknown };
         const t = typeof r.title === 'string' ? r.title : '';
         const u = typeof r.url === 'string' ? r.url : '';
+        const uk = normalizeNewsUrlKey(u);
+        if (uk && seenUrls.has(uk)) return true;
+        if (uk) seenUrls.add(uk);
         return (
           !isSafeNewsWireId(r.id) ||
           /CDATA|[<>]/i.test(u) ||
@@ -29070,9 +29104,15 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     if (needsNewsRepair && xNewsArchiveMap.size > 0) {
       const seenIds = new Set<string>();
       const cleaned = new Map<string, InternalXWireItem>();
-      for (const [k, v] of xNewsArchiveMap.entries()) {
+      for (const v of xNewsArchiveMap.values()) {
         const { item } = sanitizeNewsWireItem(v, seenIds);
-        if (item) cleaned.set(k, item);
+        if (!item) continue;
+        const key = makeNewsArchiveKey(item);
+        if (!key) continue;
+        const prev = cleaned.get(key);
+        if (!prev || scoreNewsWireItem(item) > scoreNewsWireItem(prev)) {
+          cleaned.set(key, item);
+        }
       }
       xNewsArchiveMap.clear();
       for (const [k, v] of cleaned.entries()) xNewsArchiveMap.set(k, v);
@@ -29222,8 +29262,12 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         }
       );
 
+      const safePostSlug = postSlug
+        ? postSlug.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-|-$/g, '')
+        : crypto.createHash('sha1').update(cleanBody).digest('hex').slice(0, 12);
+
       out.push({
-        id: `tgx-${handleSlug}-${postSlug || Buffer.from(cleanBody).toString('base64').slice(0, 10)}`,
+        id: `tgx-${handleSlug}-${safePostSlug}`,
         coinSymbol: primaryCoin,
         matchedCoins,
         platform: 'X (Twitter)',
