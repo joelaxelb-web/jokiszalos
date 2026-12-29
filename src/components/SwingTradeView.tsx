@@ -71,6 +71,8 @@ import type {
 } from '../types/solana';
 import { computeShortTermTrendlines } from '../utils/chartTrendlines';
 import { formatCompactUsd, formatPrice, formatSignedPct, getSessionAuthHeaders } from '../utils/solanaWallet';
+import { ADAPTIVE_UPDATE_EVENT } from '../utils/adaptiveLearning';
+import { evaluateCandidateWithSystemBrain } from '../utils/systemBrain';
 import { SwingUltraStrictPanel } from './SwingUltraStrictPanel';
 
 interface SwingTradeViewProps {
@@ -2784,9 +2786,17 @@ export const SwingTradeView: React.FC<SwingTradeViewProps> = ({
     return () => window.clearInterval(id);
   }, [selectedSymbol, timeframe, directionMode, refreshRateSec, isAutoRefreshPaused, fetchLiveCoin]);
 
+  const [brainTick, setBrainTick] = useState(0);
+  useEffect(() => {
+    const onBrainUpdate = () => setBrainTick((n) => n + 1);
+    window.addEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+    return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+  }, []);
+
   const candidates = scannerData?.candidates ?? [];
 
   const filteredCandidates = useMemo(() => {
+    void brainTick;
     const q = searchInput.trim().toUpperCase();
     const list = candidates.filter((c) => {
       if (q) {
@@ -2869,27 +2879,45 @@ export const SwingTradeView: React.FC<SwingTradeViewProps> = ({
       return true;
     });
 
-    return [...list].sort((a, b) => {
-      if (sortMode === 'oversold') {
-        const aExt = a.direction === 'SHORT' ? 100 - a.stochasticK : a.stochasticK;
-        const bExt = b.direction === 'SHORT' ? 100 - b.stochasticK : b.stochasticK;
-        const aRsiExt = a.direction === 'SHORT' ? 100 - a.rsi14 : a.rsi14;
-        const bRsiExt = b.direction === 'SHORT' ? 100 - b.rsi14 : b.rsi14;
-        return aExt - bExt || aRsiExt - bRsiExt;
+    const isSearching = q.length > 0;
+    const scored = list.flatMap((c) => {
+      if (!isSearching) {
+        const ev = evaluateCandidateWithSystemBrain({
+          mint: c.mintAddress || c.pairAddress || c.symbol,
+          symbol: c.symbol,
+          chainId: c.chainId,
+          liquidityUsd: c.liquidityUsd,
+          safetyScore: c.swingScore,
+        });
+        if (ev.blocked) return [];
+        return [{ c, delta: ev.scoreDelta }];
       }
-      if (sortMode === 'volume') {
-        return b.volume24hUsd - a.volume24hUsd;
-      }
-      if (sortMode === 'platforms') {
-        const countDiff =
-          (b.verifiedPlatformCount ?? b.verifiedPlatforms?.length ?? 1) -
-          (a.verifiedPlatformCount ?? a.verifiedPlatforms?.length ?? 1);
-        if (countDiff !== 0) return countDiff;
-        return b.swingScore - a.swingScore;
-      }
-      return b.swingScore - a.swingScore;
+      return [{ c, delta: 0 }];
     });
-  }, [candidates, filterMode, minVolumeFilter, platformFilter, rsiFilterMode, searchInput, sortMode]);
+
+    return scored
+      .sort((a, b) => {
+        if (sortMode === 'oversold') {
+          const aExt = a.c.direction === 'SHORT' ? 100 - a.c.stochasticK : a.c.stochasticK;
+          const bExt = b.c.direction === 'SHORT' ? 100 - b.c.stochasticK : b.c.stochasticK;
+          const aRsiExt = a.c.direction === 'SHORT' ? 100 - a.c.rsi14 : a.c.rsi14;
+          const bRsiExt = b.c.direction === 'SHORT' ? 100 - b.c.rsi14 : b.c.rsi14;
+          return aExt - bExt || aRsiExt - bRsiExt;
+        }
+        if (sortMode === 'volume') {
+          return b.c.volume24hUsd - a.c.volume24hUsd;
+        }
+        if (sortMode === 'platforms') {
+          const countDiff =
+            (b.c.verifiedPlatformCount ?? b.c.verifiedPlatforms?.length ?? 1) -
+            (a.c.verifiedPlatformCount ?? a.c.verifiedPlatforms?.length ?? 1);
+          if (countDiff !== 0) return countDiff;
+          return b.c.swingScore + b.delta - (a.c.swingScore + a.delta);
+        }
+        return b.c.swingScore + b.delta - (a.c.swingScore + a.delta);
+      })
+      .map((x) => x.c);
+  }, [candidates, filterMode, minVolumeFilter, platformFilter, rsiFilterMode, searchInput, sortMode, brainTick]);
 
   const rsiFilterCounts = useMemo(() => {
     let oversold = 0;

@@ -20,6 +20,7 @@ import {
   prefetchSolanaRugCheckBatch,
   type SolanaRugCheckResult,
 } from './src/utils/solanaSecurity.ts';
+import { mountDualBrainDaemon } from './dualBrainServer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15573,6 +15574,8 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       | 'whale_early_safe'
       | 'early_whale_entry'
       | 'swing_fib_oversold'
+      | 'tpsl_hit'
+      | 'strict_signal'
       | 'test';
     symbol: string;
     messagePreview: string;
@@ -15607,7 +15610,9 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       | 'portfolio_activity'
       | 'whale_early_safe'
       | 'early_whale_entry'
-      | 'swing_fib_oversold';
+      | 'swing_fib_oversold'
+      | 'tpsl_hit'
+      | 'strict_signal';
     note?: string;
     tradeSide?: 'buy' | 'sell' | 'transfer';
     walletAddress?: string;
@@ -16673,6 +16678,8 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       'whale_early_safe',
       'early_whale_entry',
       'swing_fib_oversold',
+      'tpsl_hit',
+      'strict_signal',
       'test',
     ]);
     const out: StoredTelegramLog[] = [];
@@ -24708,16 +24715,19 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       return res.json({ skipped: true, reason: 'Telegram subscription belongs to another wallet.' });
     }
 
-    const { kind, mint, symbol, name, priceUsd, note, url } = req.body as {
+    const { kind, mint, symbol, name, chainId, priceUsd, note, url } = req.body as {
       kind?:
         | 'volume_spike'
         | 'price_target'
         | 'whale_repeat_buy'
         | 'copy_trade_signal'
-        | 'early_whale_entry';
+        | 'early_whale_entry'
+        | 'tpsl_hit'
+        | 'strict_signal';
       mint?: string;
       symbol?: string;
       name?: string;
+      chainId?: string;
       priceUsd?: number;
       note?: string;
       url?: string;
@@ -24736,7 +24746,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     if (kind === 'whale_repeat_buy' && !telegramSubscription.notifyWhaleRepeat) {
       return res.json({ skipped: true });
     }
-    if (kind === 'early_whale_entry' && !telegramSubscription.notifyFollowedWhales) {
+    if ((kind === 'early_whale_entry' || kind === 'strict_signal') && !telegramSubscription.notifyFollowedWhales) {
       return res.json({ skipped: true });
     }
 
@@ -24745,8 +24755,14 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     }
 
     const inWatchlist = telegramSubscription.watchlistMints.includes(mint);
+    const chainLabel =
+      typeof chainId === 'string' && chainId.trim() ? ` · ${escapeTelegramHtml(chainId.trim().toUpperCase())}` : '';
     const header =
-      kind === 'early_whale_entry'
+      kind === 'tpsl_hit'
+        ? `📣 <b>[SIGNAL TP/SL HIT${chainLabel}] · ${escapeTelegramHtml(symbol)}</b>${inWatchlist ? ' ⭐ <i>[WATCHLIST]</i>' : ''}`
+        : kind === 'strict_signal'
+        ? `✨ <b>[NEW STRICT SIGNAL${chainLabel}] · ${escapeTelegramHtml(symbol)}</b>${inWatchlist ? ' ⭐ <i>[WATCHLIST]</i>' : ''}`
+        : kind === 'early_whale_entry'
         ? `🚨🐋 <b>[EARLY WHALE ENTRY · LIQUIDITY &lt;$50K] · ${escapeTelegramHtml(symbol)}</b>${inWatchlist ? ' ⭐ <i>[WATCHLIST]</i>' : ''}`
         : kind === 'whale_repeat_buy'
         ? `🐋🛡️ <b>[WHALE ACTIVITY · ANTI-RUG ACCUMULATION] · ${escapeTelegramHtml(symbol)}</b>${inWatchlist ? ' ⭐ <i>[WATCHLIST]</i>' : ''}`
@@ -24764,13 +24780,23 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     const safeHref =
       typeof url === 'string' && /^https?:\/\//i.test(url.trim()) ? url.trim() : '';
 
+    const normalizedChain = typeof chainId === 'string' ? chainId.trim().toLowerCase() : 'solana';
+    const explorerLink =
+      normalizedChain === 'base'
+        ? `<a href="https://basescan.org/token/${escapeTelegramHtml(mint)}">BaseScan</a>`
+        : normalizedChain === 'bsc'
+        ? `<a href="https://bscscan.com/token/${escapeTelegramHtml(mint)}">BscScan</a>`
+        : normalizedChain === 'ethereum' || normalizedChain === 'eth'
+        ? `<a href="https://etherscan.io/token/${escapeTelegramHtml(mint)}">Etherscan</a>`
+        : `<a href="https://solscan.io/token/${escapeTelegramHtml(mint)}">Solscan</a>`;
+
     const html = [
       header,
       name ? `🪙 Token: ${escapeTelegramHtml(name)}` : '',
       priceUsd ? `💵 Price: <b>${formatUsdTelegram(priceUsd)}</b>` : '',
       note ? `⚡ ${escapeTelegramHtml(note)}` : '',
       watchlistFooter,
-      `${safeHref ? `<a href="${escapeTelegramHtml(safeHref)}">DexScreener</a> · ` : ''}<a href="https://solscan.io/token/${escapeTelegramHtml(mint)}">Solscan</a>`,
+      `${safeHref ? `<a href="${escapeTelegramHtml(safeHref)}">DexScreener</a> · ` : ''}${explorerLink}`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -32668,6 +32694,9 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
     lastIdleMonitorTickAt = now;
     void runTelegramMonitorTick();
   }, 3_000);
+
+  // Start 24/7 autonomous dual-brain debate daemon & opaque sync endpoints (runs even when devices are off)
+  mountDualBrainDaemon(app);
 
   // Ensure unknown or malformed /api/* requests NEVER fall through to SPA HTML (<!doctype html>)
   app.use('/api', (_req, res) => {

@@ -7,14 +7,17 @@ import {
 } from './signalHistory';
 import {
   evaluateWithSystemBrain,
-  isTokenInSlCooldown,
+  getDualBrainStrategyAdjustments,
+  getRealtimeOutcomeHeuristic,
+  isTokenStrictlySlBanned,
 } from './systemBrain';
+import { judgeCandidateAgainstConstitution } from './counterBrain';
 
 const ADAPTIVE_PREF_KEY = 'quenvora_adaptive_learning_v1';
 export const ADAPTIVE_UPDATE_EVENT = 'qv:adaptive-learning-updated';
 const REPEAT_SL_COOLDOWN_MS = 48 * 3_600_000;
 
-export type AdaptivePosture = 'normal' | 'defensive' | 'strict_guard';
+export type AdaptivePosture = 'normal' | 'defensive' | 'strict_guard' | 'lockdown_guard';
 
 export interface AdaptiveLearningPreferences {
   stdEnabled: boolean;
@@ -67,6 +70,9 @@ export interface AdaptiveProfile {
   cappedMaxMove5mPct: number | null;
   raisedMinBuyRatio5mPct: number | null;
   avoidEarlyAgeHours: number | null;
+  raisedMinProfitFactor: number | null;
+  cappedMaxTop10Pct: number | null;
+  rollingWinRatePct: number | null;
   weakChainBoosts: Record<string, { safetyBoost: number; trustBoost: number; evBoost: number }>;
   strongBuckets: BucketPerformance[];
   weakBuckets: BucketPerformance[];
@@ -240,9 +246,17 @@ export function buildAdaptiveProfile(
   const modeSignals = all.filter((s) => s.mode === mode);
   const stats = computeSignalStats(modeSignals);
 
-  const decided = modeSignals.filter(
+  const modeDecided = modeSignals.filter(
     (s) => s.outcome === 'tp1_hit' || s.outcome === 'tp2_hit' || s.outcome === 'sl_hit'
   );
+  // Pool cross-mode decided outcomes when a single mode has limited history so win-rate learning ramps up faster
+  const crossDecided =
+    modeDecided.length >= 6
+      ? modeDecided
+      : all.filter(
+          (s) => s.outcome === 'tp1_hit' || s.outcome === 'tp2_hit' || s.outcome === 'sl_hit'
+        );
+  const decided = crossDecided;
 
   // 1) Repeat-SL token cooldown (48h)
   const slMap = new Map<string, BlockedTokenRule>();
@@ -291,7 +305,30 @@ export function buildAdaptiveProfile(
     });
   }
 
-  if (stats.currentSlStreak >= 3) {
+  const realtimeHeuristic = getRealtimeOutcomeHeuristic();
+  const rollingSorted = [...decided].sort(
+    (a, b) => (b.closedAt ?? b.recordedAt) - (a.closedAt ?? a.recordedAt)
+  );
+  const rollingWindow = rollingSorted.slice(0, 10);
+  const rollingWins = rollingWindow.filter(
+    (s) => s.outcome === 'tp1_hit' || s.outcome === 'tp2_hit'
+  ).length;
+  const rollingWinRatePct =
+    rollingWindow.length > 0 ? Number(((rollingWins / rollingWindow.length) * 100).toFixed(1)) : null;
+
+  if (
+    stats.currentSlStreak >= 4 ||
+    realtimeHeuristic.strictTightenLevel >= 3 ||
+    (rollingWindow.length >= 6 && rollingWinRatePct !== null && rollingWinRatePct < 35)
+  ) {
+    posture = 'lockdown_guard';
+    minSafetyBoost = 10;
+    minTrustBoost = 8;
+    minEvBoost = 5;
+  } else if (
+    stats.currentSlStreak >= 3 ||
+    realtimeHeuristic.strictTightenLevel >= 2
+  ) {
     posture = 'strict_guard';
     minSafetyBoost = 8;
     minTrustBoost = 6;
@@ -302,7 +339,11 @@ export function buildAdaptiveProfile(
       title: `Drawdown circuit breaker (${stats.currentSlStreak}x SL streak)`,
       detail: 'Raised min Safety +8, Trust +6, and EV +4% until a winning setup closes.',
     });
-  } else if (stats.currentSlStreak >= 2 || (decided.length >= 4 && stats.avgDrawdownPct <= -9)) {
+  } else if (
+    stats.currentSlStreak >= 2 ||
+    realtimeHeuristic.strictTightenLevel >= 1 ||
+    (decided.length >= 4 && stats.avgDrawdownPct <= -9)
+  ) {
     posture = 'defensive';
     minSafetyBoost = 4;
     minTrustBoost = 4;
@@ -418,6 +459,70 @@ export function buildAdaptiveProfile(
     });
   }
 
+  // Profit Factor floor tightening when lower-PF entries repeatedly hit SL
+  let raisedMinProfitFactor: number | null = null;
+  const basePfCutoff = mode === 'ultra_strict' ? 2.0 : 1.8;
+  const lowPfDecided = decided.filter(
+    (s) => typeof s.profitFactor === 'number' && s.profitFactor < basePfCutoff
+  );
+  const lowPfLosses = lowPfDecided.filter((s) => s.outcome === 'sl_hit').length;
+  if (lowPfDecided.length >= 2 && lowPfLosses / lowPfDecided.length >= 0.55) {
+    raisedMinProfitFactor = basePfCutoff;
+  }
+
+  // Top-10 holder concentration cap tightening when concentrated pools dump into SL
+  let cappedMaxTop10Pct: number | null = null;
+  const wideHolders = decided.filter(
+    (s) => typeof s.top10HoldersPct === 'number' && s.top10HoldersPct > 35
+  );
+  const wideHolderLosses = wideHolders.filter((s) => s.outcome === 'sl_hit').length;
+  if (wideHolders.length >= 2 && wideHolderLosses >= 2 && wideHolderLosses / wideHolders.length >= 0.55) {
+    cappedMaxTop10Pct = posture === 'lockdown_guard' ? 30 : 35;
+  }
+
+  // Merge Brain 2 adversarial strategy critiques (strictly additive — never loosens baseline or Brain 1)
+  const dualAdj = getDualBrainStrategyAdjustments(mode);
+  minSafetyBoost = Math.max(minSafetyBoost, dualAdj.extraSafetyBoost);
+  minTrustBoost = Math.max(minTrustBoost, dualAdj.extraTrustBoost);
+  minEvBoost = Math.max(minEvBoost, dualAdj.extraEvBoost);
+  if (dualAdj.minProfitFactorFloor !== null) {
+    raisedMinProfitFactor =
+      raisedMinProfitFactor === null
+        ? dualAdj.minProfitFactorFloor
+        : Math.max(raisedMinProfitFactor, dualAdj.minProfitFactorFloor);
+  }
+  if (dualAdj.maxTop10Cap !== null) {
+    cappedMaxTop10Pct =
+      cappedMaxTop10Pct === null
+        ? dualAdj.maxTop10Cap
+        : Math.min(cappedMaxTop10Pct, dualAdj.maxTop10Cap);
+  }
+  if (dualAdj.maxMove5mCap !== null) {
+    cappedMaxMove5mPct =
+      cappedMaxMove5mPct === null
+        ? dualAdj.maxMove5mCap
+        : Math.min(cappedMaxMove5mPct, dualAdj.maxMove5mCap);
+  }
+  if (dualAdj.minLiquidityUsd !== null && mode === 'std') {
+    raisedMinLiquidityUsd =
+      raisedMinLiquidityUsd === null
+        ? dualAdj.minLiquidityUsd
+        : Math.max(raisedMinLiquidityUsd, dualAdj.minLiquidityUsd);
+  }
+  if (dualAdj.avoidEarlyAgeHours !== null) {
+    avoidEarlyAgeHours =
+      avoidEarlyAgeHours === null
+        ? dualAdj.avoidEarlyAgeHours
+        : Math.max(avoidEarlyAgeHours, dualAdj.avoidEarlyAgeHours);
+  }
+  if (dualAdj.strictTightenLevel >= 3 && posture !== 'lockdown_guard') {
+    posture = 'lockdown_guard';
+  } else if (dualAdj.strictTightenLevel >= 2 && posture === 'normal') {
+    posture = 'strict_guard';
+  } else if (dualAdj.strictTightenLevel >= 1 && posture === 'normal') {
+    posture = 'defensive';
+  }
+
   return {
     mode,
     enabled,
@@ -434,6 +539,9 @@ export function buildAdaptiveProfile(
     cappedMaxMove5mPct,
     raisedMinBuyRatio5mPct,
     avoidEarlyAgeHours,
+    raisedMinProfitFactor,
+    cappedMaxTop10Pct,
+    rollingWinRatePct,
     weakChainBoosts,
     strongBuckets,
     weakBuckets,
@@ -446,13 +554,47 @@ export function evaluateCoinWithAdaptiveLearning(
   coin: EarlyWhaleEntryCoin,
   profile: AdaptiveProfile
 ): AdaptiveCoinEvaluation {
-  // 0) Global persistent 48h SL cooldown (applies across ALL modes & sections, even if visible history was cleared)
-  if (isTokenInSlCooldown(coin.mint)) {
+  // 0) Global persistent 48h SL ban (mint, pairAddress, or micro-cap symbol relaunch across ALL modes & sections)
+  if (
+    isTokenStrictlySlBanned({
+      mint: coin.mint,
+      pairAddress: coin.pairAddress,
+      symbol: coin.symbol,
+      chainId: coin.chainId,
+      marketCap: coin.marketCap,
+    })
+  ) {
     return {
       allowed: false,
       blockedReason: `SL cooldown (${coin.symbol} hit SL)`,
       scoreDelta: -100,
       tags: [{ label: 'SL Cooldown', tone: 'warn' }],
+    };
+  }
+
+  // 0b) Constitutional Judge gate: foundational rules CANNOT be bypassed even if adaptive learning is toggled off
+  const judgeVerdict = judgeCandidateAgainstConstitution({
+    mode: profile.mode,
+    mint: coin.mint,
+    pairAddress: coin.pairAddress,
+    symbol: coin.symbol,
+    chainId: coin.chainId,
+    riskLevel: coin.riskLevel,
+    mintAuthorityRenounced: coin.mintAuthorityRenounced,
+    freezeAuthorityDisabled: coin.freezeAuthorityDisabled,
+    devDumpDetected: coin.devDumpDetected,
+    safetyScore: coin.rugSafetyScore,
+    trustScore: coin.whaleTrustScore,
+    expectedPct: coin.expectancy?.expectedPct,
+    profitFactor: coin.expectancy?.profitFactor,
+    liquidityUsd: coin.liquidityUsd,
+  });
+  if (!judgeVerdict.compliant) {
+    return {
+      allowed: false,
+      blockedReason: `Core rule guard (${judgeVerdict.violatedRules[0]})`,
+      scoreDelta: -100,
+      tags: [],
     };
   }
 
@@ -477,13 +619,19 @@ export function evaluateCoinWithAdaptiveLearning(
   }
 
   // 1b) Companion self-learning brain evaluation (strictly additive — never loosens core rules)
-  const brainEval = evaluateWithSystemBrain(coin);
+  const brainEval = evaluateWithSystemBrain(coin, profile.mode);
   if (brainEval.blocked) {
     return {
       allowed: false,
       blockedReason:
-        brainEval.blockKind === 'sl_cooldown'
+        brainEval.blockKind === 'sl_cooldown' ||
+        brainEval.blockKind === 'symbol_relaunch_guard' ||
+        brainEval.blockKind === 'forgotten_coin'
           ? `SL cooldown (${coin.symbol} hit SL)`
+          : brainEval.blockKind === 'constitutional_violation'
+          ? `Core rule guard (${coin.symbol})`
+          : brainEval.blockKind === 'one_strike_repeat'
+          ? `1-strike mistake lock (${coin.symbol})`
           : 'Companion caution filter',
       scoreDelta: brainEval.scoreDelta,
       tags: [],
@@ -584,6 +732,34 @@ export function evaluateCoinWithAdaptiveLearning(
       allowed: false,
       blockedReason: `Auto-Learn EV +${evPct.toFixed(1)}% < +${reqEv}%`,
       scoreDelta: -20,
+      tags: [],
+    };
+  }
+
+  const pfVal = coin.expectancy?.profitFactor;
+  if (
+    profile.raisedMinProfitFactor !== null &&
+    typeof pfVal === 'number' &&
+    pfVal > 0 &&
+    pfVal < profile.raisedMinProfitFactor
+  ) {
+    return {
+      allowed: false,
+      blockedReason: `PF ${pfVal.toFixed(2)}x < ${profile.raisedMinProfitFactor.toFixed(1)}x`,
+      scoreDelta: -22,
+      tags: [],
+    };
+  }
+
+  if (
+    profile.cappedMaxTop10Pct !== null &&
+    typeof coin.top10HoldersPct === 'number' &&
+    coin.top10HoldersPct > profile.cappedMaxTop10Pct
+  ) {
+    return {
+      allowed: false,
+      blockedReason: `Top-10 ${coin.top10HoldersPct.toFixed(0)}% > ${profile.cappedMaxTop10Pct}%`,
+      scoreDelta: -22,
       tags: [],
     };
   }

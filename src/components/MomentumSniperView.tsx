@@ -39,6 +39,8 @@ import {
   evaluateCoinExpectancyProfile,
   validateStrategyNotificationExpectancy,
 } from '../utils/expectancy';
+import { ADAPTIVE_UPDATE_EVENT } from '../utils/adaptiveLearning';
+import { evaluateCandidateWithSystemBrain } from '../utils/systemBrain';
 import { PriceSparkline } from './PriceSparkline';
 import { DismissedCoinsManager } from './DismissedCoinsManager';
 
@@ -171,32 +173,50 @@ export const MomentumSniperView: React.FC<MomentumSniperViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [minLiquidity, maxMcap, activeChain, refreshRateSec, isAutoRefreshPaused]);
 
+  const [brainTick, setBrainTick] = useState(0);
+  useEffect(() => {
+    const onBrainUpdate = () => setBrainTick((n) => n + 1);
+    window.addEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+    return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+  }, []);
+
   const dismissedMintSet = useMemo(
     () => new Set(dismissedCoins.map((c) => c.mint)),
     [dismissedCoins]
   );
 
   const filteredCandidates = useMemo(() => {
-    return candidates.filter((c) => {
-      if (dismissedMintSet.has(c.mint)) return false;
-      if (filterTab === 'early') return c.snipePhase === 'Early Breakout' || (c.priceChange1h > 0 && c.priceChange1h <= 55 && c.snipeScore >= 60);
-      if (filterTab === 'high_score') return c.snipeScore >= 65;
-      if (filterTab === 'spike') return c.volumeSpikeRatio >= 2.0;
-      return true;
-    });
-  }, [candidates, dismissedMintSet, filterTab]);
+    void brainTick;
+    const scored: Array<{ c: SnipeCandidate; delta: number }> = [];
+    for (const c of candidates) {
+      if (dismissedMintSet.has(c.mint)) continue;
+      if (filterTab === 'early' && !(c.snipePhase === 'Early Breakout' || (c.priceChange1h > 0 && c.priceChange1h <= 55 && c.snipeScore >= 60))) continue;
+      if (filterTab === 'high_score' && c.snipeScore < 65) continue;
+      if (filterTab === 'spike' && c.volumeSpikeRatio < 2.0) continue;
+      const ev = evaluateCandidateWithSystemBrain({
+        mint: c.mint,
+        pairAddress: c.pairAddress,
+        symbol: c.symbol,
+        chainId: c.chainId,
+        liquidityUsd: c.liquidityUsd,
+        marketCap: c.marketCap,
+        priceChange5m: c.priceChange5m,
+        buyRatio5m: c.buyRatio5m,
+        safetyScore: typeof c.safetyScore === 'number' ? c.safetyScore : undefined,
+        expectedPct: c.expectancy?.expectedPct,
+        profitFactor: c.expectancy?.profitFactor,
+      });
+      if (ev.blocked) continue;
+      scored.push({ c, delta: ev.scoreDelta });
+    }
+    return scored
+      .sort((a, b) => b.c.snipeScore + b.delta - (a.c.snipeScore + a.delta))
+      .map((s) => s.c);
+  }, [candidates, dismissedMintSet, filterTab, brainTick]);
 
   const activeCandidate = useMemo(() => {
-    const fromFiltered = filteredCandidates.find((c) => c.mint === selectedMint);
-    if (fromFiltered) return fromFiltered;
-    if (dismissedMintSet.size > 0) return filteredCandidates[0] ?? null;
-    return (
-      candidates.find((c) => c.mint === selectedMint) ??
-      filteredCandidates[0] ??
-      candidates[0] ??
-      null
-    );
-  }, [candidates, filteredCandidates, selectedMint, dismissedMintSet.size]);
+    return filteredCandidates.find((c) => c.mint === selectedMint) ?? filteredCandidates[0] ?? null;
+  }, [filteredCandidates, selectedMint]);
 
   // Run on-chain SPL Mint Security Audit whenever selected token changes
   useEffect(() => {

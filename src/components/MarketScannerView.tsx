@@ -51,6 +51,8 @@ import {
   shortenAddress,
 } from '../utils/solanaWallet';
 import { evaluateCoinExpectancyProfile } from '../utils/expectancy';
+import { ADAPTIVE_UPDATE_EVENT } from '../utils/adaptiveLearning';
+import { evaluateCandidateWithSystemBrain } from '../utils/systemBrain';
 import { analyzeMarketTokenTrendBias } from '../utils/trendStructureAnalysis';
 import { downloadCsvFile } from '../utils/csvExport';
 import { MarketHeatmap } from './MarketHeatmap';
@@ -1128,21 +1130,52 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
     [antiRugRiskByMint]
   );
 
+  const [brainTick, setBrainTick] = useState(0);
+  useEffect(() => {
+    const onBrainUpdate = () => setBrainTick((n) => n + 1);
+    window.addEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+    return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+  }, []);
+
   const dismissedMintSet = useMemo(
     () => new Set(dismissedCoins.map((c) => c.mint)),
     [dismissedCoins]
   );
 
   const visibleMarketTokens = useMemo(() => {
-    if (dismissedMintSet.size === 0) return tokens;
-    return tokens.filter((t) => !dismissedMintSet.has(t.mint));
-  }, [tokens, dismissedMintSet]);
+    void brainTick;
+    const base =
+      dismissedMintSet.size === 0 ? tokens : tokens.filter((t) => !dismissedMintSet.has(t.mint));
+    return base;
+  }, [tokens, dismissedMintSet, brainTick]);
 
   const newListingsItems = useMemo(() => {
-    const items = newListingsData?.items ?? [];
-    if (dismissedMintSet.size === 0) return items;
-    return items.filter((item) => !dismissedMintSet.has(item.mint));
-  }, [newListingsData, dismissedMintSet]);
+    void brainTick;
+    const items = (newListingsData?.items ?? []).filter((item) => !dismissedMintSet.has(item.mint));
+    const scored: Array<{ item: NewListingTokenItem; scoreDelta: number }> = [];
+    for (const item of items) {
+      const check = evaluateCandidateWithSystemBrain({
+        mint: item.mint,
+        pairAddress: item.pairAddress,
+        symbol: item.symbol,
+        chainId: item.chainId,
+        liquidityUsd: item.liquidityUsd,
+        marketCap: item.marketCap,
+        pairAgeHours: item.ageMinutes / 60,
+        priceChange5m: item.priceChange5m,
+        buyRatio5m: item.buyRatio1h,
+        safetyScore: item.rugSafetyScore,
+        top10HoldersPct: item.top10HoldersPct,
+        expectedPct: item.expectancy?.expectedPct,
+        profitFactor: item.expectancy?.profitFactor,
+      });
+      if (check.blocked) continue;
+      scored.push({ item, scoreDelta: check.scoreDelta });
+    }
+    return scored
+      .sort((a, b) => b.scoreDelta - a.scoreDelta || a.item.ageMinutes - b.item.ageMinutes)
+      .map((s) => s.item);
+  }, [newListingsData, dismissedMintSet, brainTick]);
 
   const newListingByMint = useMemo(() => {
     const map = new Map<string, NewListingTokenItem>();
@@ -1208,9 +1241,40 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
   ]);
 
   const filteredTokens = useMemo(() => {
-    if (!hideHighRisk) return baseMatchedTokens;
-    return baseMatchedTokens.filter((t) => !getTokenSecurity(t).isHighRisk);
-  }, [baseMatchedTokens, hideHighRisk, getTokenSecurity]);
+    void brainTick;
+    if (filter === 'watchlist') return baseMatchedTokens;
+    const isSearching = searchQuery.trim().length > 0;
+    const allowed: Array<{ tok: SolanaTokenMarket; delta: number }> = [];
+    for (const tok of baseMatchedTokens) {
+      if (filter !== 'new_listings' && !isSearching) {
+        const buy5m =
+          tok.txns5mBuys + tok.txns5mSells > 0
+            ? (tok.txns5mBuys / (tok.txns5mBuys + tok.txns5mSells)) * 100
+            : tok.buyRatio1h;
+        const ev = evaluateCandidateWithSystemBrain({
+          mint: tok.mint,
+          pairAddress: tok.pairAddress,
+          symbol: tok.symbol,
+          chainId: tok.chainId,
+          liquidityUsd: tok.liquidityUsd,
+          marketCap: tok.marketCap,
+          priceChange5m: tok.priceChange5m,
+          buyRatio5m: buy5m,
+          safetyScore: typeof tok.safetyScore === 'number' ? tok.safetyScore : undefined,
+        });
+        if (ev.blocked) continue;
+        allowed.push({ tok, delta: ev.scoreDelta });
+      } else {
+        allowed.push({ tok, delta: 0 });
+      }
+    }
+    const baseList =
+      filter === 'smart_entry' || filter === 'trending' || filter === 'spikes'
+        ? allowed.sort((a, b) => b.delta - a.delta).map((x) => x.tok)
+        : allowed.map((x) => x.tok);
+    if (!hideHighRisk) return baseList;
+    return baseList.filter((t) => !getTokenSecurity(t).isHighRisk);
+  }, [baseMatchedTokens, hideHighRisk, getTokenSecurity, filter, searchQuery, brainTick]);
 
   const effectiveRowCap = useMemo(() => {
     if (searchQuery.trim().length > 0) return Math.max(visibleRowLimit, 30);
@@ -1235,14 +1299,37 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
   );
 
   const smartEntryCandidates = useMemo(() => {
-    return visibleMarketTokens
-      .filter((t) => t.smartEntrySignal?.meetsSmartEntry)
+    void brainTick;
+    const scored: Array<{ t: SolanaTokenMarket; delta: number }> = [];
+    for (const t of visibleMarketTokens) {
+      if (!t.smartEntrySignal?.meetsSmartEntry) continue;
+      const buy5m =
+        t.txns5mBuys + t.txns5mSells > 0
+          ? (t.txns5mBuys / (t.txns5mBuys + t.txns5mSells)) * 100
+          : t.buyRatio1h;
+      const ev = evaluateCandidateWithSystemBrain({
+        mint: t.mint,
+        pairAddress: t.pairAddress,
+        symbol: t.symbol,
+        chainId: t.chainId,
+        liquidityUsd: t.liquidityUsd,
+        marketCap: t.marketCap,
+        priceChange5m: t.priceChange5m,
+        buyRatio5m: buy5m,
+        safetyScore: typeof t.safetyScore === 'number' ? t.safetyScore : undefined,
+      });
+      if (ev.blocked) continue;
+      scored.push({ t, delta: ev.scoreDelta });
+    }
+    return scored
       .sort(
         (a, b) =>
-          (b.smartEntrySignal?.smartEntryScore ?? 0) -
-          (a.smartEntrySignal?.smartEntryScore ?? 0)
-      );
-  }, [visibleMarketTokens]);
+          (b.t.smartEntrySignal?.smartEntryScore ?? 0) +
+          b.delta -
+          ((a.t.smartEntrySignal?.smartEntryScore ?? 0) + a.delta)
+      )
+      .map((s) => s.t);
+  }, [visibleMarketTokens, brainTick]);
 
   const activeToken = useMemo(() => {
     const fromVisible = filteredTokens.find((t) => t.mint === selectedMint);

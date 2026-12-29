@@ -33,6 +33,8 @@ import {
   shortenAddress,
 } from '../utils/solanaWallet';
 import { evaluateCoinExpectancyProfile } from '../utils/expectancy';
+import { ADAPTIVE_UPDATE_EVENT } from '../utils/adaptiveLearning';
+import { evaluateCandidateWithSystemBrain } from '../utils/systemBrain';
 import { DismissedCoinsManager } from './DismissedCoinsManager';
 
 interface WhaleEarlyEntryPanelProps {
@@ -182,14 +184,42 @@ export const WhaleEarlyEntryPanel: React.FC<WhaleEarlyEntryPanelProps> = ({
   const [followingAddr, setFollowingAddr] = useState<string | null>(null);
   const [addedWatchlist, setAddedWatchlist] = useState<Set<string>>(new Set());
 
+  const [brainTick, setBrainTick] = useState(0);
+  useEffect(() => {
+    const onBrainUpdate = () => setBrainTick((n) => n + 1);
+    window.addEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+    return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+  }, []);
+
   const dismissedMintSet = React.useMemo(
     () => new Set(dismissedCoins.map((c) => c.mint)),
     [dismissedCoins]
   );
-  const visibleCandidates = React.useMemo(
-    () => candidates.filter((c) => !dismissedMintSet.has(c.mint)),
-    [candidates, dismissedMintSet]
-  );
+  const visibleCandidates = React.useMemo(() => {
+    void brainTick;
+    const scored: Array<{ c: WhaleEarlySafeCandidate; delta: number }> = [];
+    for (const c of candidates) {
+      if (dismissedMintSet.has(c.mint)) continue;
+      const ev = evaluateCandidateWithSystemBrain({
+        mint: c.mint,
+        pairAddress: c.pairAddress,
+        symbol: c.symbol,
+        chainId: c.chainId,
+        liquidityUsd: c.liquidityUsd,
+        marketCap: c.marketCap,
+        pairAgeHours: c.pairAgeHours,
+        pairCreatedAt: c.pairCreatedAt,
+        priceChange5m: c.priceChange5m,
+        safetyScore: c.rugSafetyScore,
+        top10HoldersPct: c.top10HoldersPct,
+      });
+      if (ev.blocked) continue;
+      scored.push({ c, delta: ev.scoreDelta });
+    }
+    return scored
+      .sort((a, b) => b.delta - a.delta || b.c.rugSafetyScore - a.c.rugSafetyScore)
+      .map((s) => s.c);
+  }, [candidates, dismissedMintSet, brainTick]);
 
   const inFlightRef = useRef(false);
 

@@ -41,6 +41,8 @@ import {
   shortenAddress,
 } from '../utils/solanaWallet';
 import { validateStrategyNotificationExpectancy } from '../utils/expectancy';
+import { ADAPTIVE_UPDATE_EVENT } from '../utils/adaptiveLearning';
+import { isTokenStrictlySlBanned } from '../utils/systemBrain';
 import { WhalePnlLeaderboard } from './WhalePnlLeaderboard';
 
 interface CopyTradingViewProps {
@@ -255,18 +257,40 @@ export const CopyTradingView: React.FC<CopyTradingViewProps> = ({
     };
   }, [whales, strategies]);
 
+  const [brainTick, setBrainTick] = useState(0);
+  useEffect(() => {
+    const onBrainUpdate = () => setBrainTick((n) => n + 1);
+    window.addEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+    return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+  }, []);
+
   const availableSorTokens = useMemo(() => {
+    void brainTick;
     const map = new Map<string, { mint: string; symbol: string; name: string }>();
     for (const s of strategies) {
       for (const tok of s.focusTokens) {
-        if (!map.has(tok.mint)) {
+        if (
+          !isTokenStrictlySlBanned({
+            mint: tok.mint,
+            pairAddress: tok.pairAddress,
+            symbol: tok.symbol,
+          }) &&
+          !map.has(tok.mint)
+        ) {
           map.set(tok.mint, { mint: tok.mint, symbol: tok.symbol, name: tok.name });
         }
       }
     }
     for (const w of whales) {
       for (const tok of w.activeTokens) {
-        if (!map.has(tok.mint)) {
+        if (
+          !isTokenStrictlySlBanned({
+            mint: tok.mint,
+            pairAddress: tok.pairAddress,
+            symbol: tok.symbol,
+          }) &&
+          !map.has(tok.mint)
+        ) {
           map.set(tok.mint, { mint: tok.mint, symbol: tok.symbol, name: tok.name });
         }
       }

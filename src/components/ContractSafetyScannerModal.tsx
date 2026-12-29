@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { fetchEvmTokenSecurity, getGoPlusChainId, isValidEvmAddress } from '../utils/evmSecurity';
 import { fetchSolanaRugCheckSecurity } from '../utils/solanaSecurity';
+import { evaluateCandidateWithSystemBrain } from '../utils/systemBrain';
 import {
   buildChainDexTradeUrl,
   buildPumpFunTradeUrl,
@@ -295,6 +296,31 @@ export const ContractSafetyScannerModal: React.FC<ContractSafetyScannerModalProp
       } else {
         warnCount += 1;
         risks.push('No active DEX liquidity pair found yet.');
+      }
+
+      const buys1h = Number(bestPair?.txns?.h1?.buys ?? 0);
+      const sells1h = Number(bestPair?.txns?.h1?.sells ?? 0);
+      const buyRatio1h = buys1h + sells1h > 0 ? (buys1h / (buys1h + sells1h)) * 100 : undefined;
+      const brainCheck = evaluateCandidateWithSystemBrain({
+        mint: clean,
+        symbol: bestPair?.baseToken?.symbol,
+        chainId: detectedChain,
+        liquidityUsd: liq,
+        marketCap: Number(bestPair?.marketCap ?? bestPair?.fdv ?? 0),
+        priceChange5m: Number(bestPair?.priceChange?.m5 ?? 0),
+        buyRatio5m: buyRatio1h,
+        safetyScore: badCount > 0 ? 45 : warnCount >= 2 ? 68 : 84,
+      });
+      if (brainCheck.blocked) {
+        badCount += 1;
+        risks.push(
+          brainCheck.blockKind === 'sl_cooldown' || brainCheck.blockKind === 'symbol_relaunch_guard'
+            ? 'Recent stop-loss drawdown recorded on this token or ticker — avoid re-entry.'
+            : 'Historical risk profile shows elevated drawdown probability — trade with caution.'
+        );
+      } else if (brainCheck.scoreDelta <= -6) {
+        warnCount += 1;
+        risks.push('Elevated drawdown conditions detected compared to stronger setups.');
       }
 
       const verdict: ScanReport['verdict'] =

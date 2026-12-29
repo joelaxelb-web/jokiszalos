@@ -5,6 +5,7 @@ import App from './App.tsx';
 import './index.css';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import { installApiFallbackTransport } from './utils/staticApiFallback';
+import { startSilentDualBrainSync } from './utils/dualBrainClientSync';
 import {
   applyHolidayThemeToDocument,
   readStoredHolidayPreference,
@@ -20,6 +21,7 @@ const initialHolidayResolution = resolveScheduledHolidayForDate(
 );
 applyHolidayThemeToDocument(initialHolidayResolution.effectiveTheme);
 installApiFallbackTransport();
+startSilentDualBrainSync();
 
 createRoot(document.getElementById('root')!).render(
   <AppErrorBoundary>

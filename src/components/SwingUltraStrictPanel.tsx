@@ -24,12 +24,14 @@ import {
   recordQualifiedSignals,
   refreshSignalPricesLive,
   syncExistingHistoryToBrain,
+  updateOpenSignalsFromLiveCoins,
 } from '../utils/signalHistory';
 import {
   ADAPTIVE_UPDATE_EVENT,
   buildAdaptiveProfile,
   evaluateCoinWithAdaptiveLearning,
 } from '../utils/adaptiveLearning';
+import { isTokenStrictlySlBanned } from '../utils/systemBrain';
 import { ContractSafetyScannerModal } from './ContractSafetyScannerModal';
 import { QuickPositionSizer } from './QuickPositionSizer';
 import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
@@ -151,13 +153,25 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
         }
         const json = (await res.json()) as EarlyWhaleEntryResponse;
         setData(json);
+        const openCheckChanged = updateOpenSignalsFromLiveCoins(
+          json.newlyReleasedEntries ?? [],
+          'ultra_strict'
+        );
         const liveProfile = buildAdaptiveProfile('ultra_strict');
         const toRecord = (json.newlyReleasedEntries ?? []).filter(
-          (c) => evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
+          (c) =>
+            !isTokenStrictlySlBanned({
+              mint: c.mint,
+              pairAddress: c.pairAddress,
+              symbol: c.symbol,
+              chainId: c.chainId,
+              marketCap: c.marketCap,
+            }) && evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
         );
         const rec = recordQualifiedSignals(toRecord, 'ultra_strict');
-        if (rec.changed) {
+        if (rec.changed || openCheckChanged) {
           setSignalNonce((n) => n + 1);
+          setAdaptiveNonce((n) => n + 1);
         }
         setError(null);
         remainingRef.current = intervalSec;
@@ -210,6 +224,17 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
       const list = data?.newlyReleasedEntries ?? [];
       const surviving: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
       for (const coin of list) {
+        if (
+          isTokenStrictlySlBanned({
+            mint: coin.mint,
+            pairAddress: coin.pairAddress,
+            symbol: coin.symbol,
+            chainId: coin.chainId,
+            marketCap: coin.marketCap,
+          })
+        ) {
+          continue;
+        }
         const evalRes = evaluateCoinWithAdaptiveLearning(coin, adaptiveProfile);
         if (evalRes.allowed) {
           surviving.push({ coin, scoreDelta: evalRes.scoreDelta });
@@ -227,12 +252,14 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
         if (ageH !== null && ageH <= 72) return 1;
         return 0;
       };
+      const getWrComposite = (item: EarlyWhaleEntryCoin) =>
+        (deltaMap.get(item.mint) ?? 0) * 1.5 + getTier(item) * 2;
       return surviving
         .map((s) => s.coin)
         .sort(
           (a, b) =>
+            getWrComposite(b) - getWrComposite(a) ||
             getTier(b) - getTier(a) ||
-            (deltaMap.get(b.mint) ?? 0) - (deltaMap.get(a.mint) ?? 0) ||
             (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
         );
     }, [data?.newlyReleasedEntries, adaptiveProfile]);

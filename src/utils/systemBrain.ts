@@ -1,8 +1,23 @@
 import type { EarlyWhaleEntryCoin } from '../types/solana';
 import type { RecordedSignal } from './signalHistory';
+import {
+  createEmptyConsensus,
+  enforceConstitutionOnAdjustments,
+  isCoinForgotten,
+  judgeCandidateAgainstConstitution,
+  runDualBrainDebate,
+  runDualBrainValidationAudit,
+  type CompiledBrainSyncSnapshot,
+  type ConstitutionMode,
+  type DualBrainConsensus,
+  type StrategyCritiqueAdjustments,
+  type ValidationAuditReport,
+} from './counterBrain';
+import { pushAlertInboxItem } from './alertInbox';
 
 const BRAIN_STORAGE_KEY = 'quenvora_system_brain_v1';
 const REPEAT_SL_COOLDOWN_MS = 48 * 3_600_000;
+const SYMBOL_RELAUNCH_COOLDOWN_MS = 12 * 3_600_000;
 const MAX_OBSERVATIONS = 400;
 const MAX_THEORIES = 100;
 const BAYES_PRIOR_WR = 0.55;
@@ -13,6 +28,7 @@ export type BrainTheoryRole = 'companion_boost' | 'companion_caution' | 'compani
 
 export interface SlCooldownEntry {
   mint: string;
+  pairAddress?: string;
   chainId: string;
   symbol: string;
   slAt: number;
@@ -24,12 +40,16 @@ export interface SlCooldownEntry {
 export interface BrainObservation {
   key: string; // dedupe key: signalId:outcome
   mint: string;
+  pairAddress?: string;
+  symbol?: string;
   chainId: string;
   mode: string;
   outcome: BrainOutcome;
   roiPct: number;
   peakRoiPct: number;
   drawdownPct: number;
+  liquidityUsd?: number;
+  marketCap?: number;
   features: string[];
   recordedAt: number;
 }
@@ -56,15 +76,59 @@ export interface SystemBrainState {
   slCooldowns: Record<string, SlCooldownEntry>;
   observations: BrainObservation[];
   theories: Record<string, BrainTheory>;
+  consensus: DualBrainConsensus;
+  serverSyncSnapshot?: CompiledBrainSyncSnapshot | null;
   updatedAt: number;
 }
 
 export interface BrainEvaluation {
   blocked: boolean;
-  blockKind: 'sl_cooldown' | 'companion_veto' | null;
+  blockKind:
+    | 'sl_cooldown'
+    | 'symbol_relaunch_guard'
+    | 'forgotten_coin'
+    | 'constitutional_violation'
+    | 'one_strike_repeat'
+    | 'companion_veto'
+    | 'counter_veto'
+    | null;
   scoreDelta: number;
   matchedBoosts: number;
   matchedCautions: number;
+}
+
+export interface GenericBrainCandidateInput {
+  mode?: ConstitutionMode;
+  enforceStrictConstitution?: boolean;
+  riskLevel?: string | null;
+  mintAuthorityRenounced?: boolean | null;
+  freezeAuthorityDisabled?: boolean | null;
+  devDumpDetected?: boolean | null;
+  mint?: string | null;
+  pairAddress?: string | null;
+  symbol?: string | null;
+  chainId?: string | null;
+  liquidityUsd?: number | null;
+  marketCap?: number | null;
+  pairAgeHours?: number | null;
+  pairCreatedAt?: number | null;
+  priceChange5m?: number | null;
+  buyRatio5m?: number | null;
+  safetyScore?: number | null;
+  trustScore?: number | null;
+  top10HoldersPct?: number | null;
+  expectedPct?: number | null;
+  profitFactor?: number | null;
+  solLpLockedPct?: number | null;
+}
+
+export interface RealtimeOutcomeHeuristic {
+  rollingSamples: number;
+  rollingWinRatePct: number;
+  rollingAvgRoiPct: number;
+  rollingAvgDrawdownPct: number;
+  strictTightenLevel: 0 | 1 | 2 | 3;
+  scoreDelta: number;
 }
 
 let memoryBrain: SystemBrainState | null = null;
@@ -78,6 +142,8 @@ function createEmptyBrain(): SystemBrainState {
     slCooldowns: {},
     observations: [],
     theories: {},
+    consensus: createEmptyConsensus(),
+    serverSyncSnapshot: null,
     updatedAt: Date.now(),
   };
 }
@@ -121,6 +187,24 @@ export function loadSystemBrain(): SystemBrainState {
       observations: Array.isArray(parsed.observations) ? parsed.observations : [],
       theories:
         parsed.theories && typeof parsed.theories === 'object' ? { ...parsed.theories } : {},
+      consensus:
+        parsed.consensus && typeof parsed.consensus === 'object' && parsed.consensus.version === 1
+          ? {
+              ...createEmptyConsensus(),
+              ...parsed.consensus,
+              strategyAdjustments: {
+                ...createEmptyConsensus().strategyAdjustments,
+                ...(parsed.consensus.strategyAdjustments ?? {}),
+              },
+              forgottenMints: parsed.consensus.forgottenMints ?? {},
+              forgottenPairs: parsed.consensus.forgottenPairs ?? {},
+              forgottenSymbols: parsed.consensus.forgottenSymbols ?? {},
+              counterVetoes: parsed.consensus.counterVetoes ?? {},
+              counterCautions: parsed.consensus.counterCautions ?? {},
+              challengedBoostWeights: parsed.consensus.challengedBoostWeights ?? {},
+            }
+          : createEmptyConsensus(),
+      serverSyncSnapshot: parsed.serverSyncSnapshot ?? null,
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
     };
     pruneExpiredCooldowns(state);
@@ -146,6 +230,17 @@ function saveSystemBrain(state: SystemBrainState): void {
     } catch {
       // Ignore storage quota errors
     }
+  }
+}
+
+export function emitBrainUpdatedEvent(mode?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent('qv:adaptive-learning-updated', { detail: { mode: mode ?? 'all' } })
+    );
+  } catch {
+    // Ignore event errors in non-DOM contexts
   }
 }
 
@@ -241,22 +336,31 @@ export function extractFeatureTokens(input: {
 }
 
 function deriveRole(
+  signature: string,
   order: 1 | 2,
   total: number,
   losses: number,
   smoothedWr: number,
-  avgRoiPct: number
+  avgRoiPct: number,
+  avgDrawdownPct: number
 ): BrainTheoryRole {
+  const isSingleChainOnly = order === 1 && signature.startsWith('ch:');
   if (order === 2 && losses >= 3 && smoothedWr <= 0.34 && avgRoiPct < -3) {
     return 'companion_veto';
   }
-  if (order === 1 && losses >= 4 && smoothedWr <= 0.3 && avgRoiPct < -4) {
+  if (order === 2 && losses >= 2 && smoothedWr <= 0.42 && avgDrawdownPct <= -11) {
+    return 'companion_veto';
+  }
+  if (!isSingleChainOnly && order === 1 && losses >= 4 && smoothedWr <= 0.3 && avgRoiPct < -4) {
+    return 'companion_veto';
+  }
+  if (!isSingleChainOnly && order === 1 && losses >= 3 && smoothedWr <= 0.36 && avgDrawdownPct <= -12) {
     return 'companion_veto';
   }
   if (total >= 2 && smoothedWr >= 0.64 && avgRoiPct > 2) {
     return 'companion_boost';
   }
-  if (losses >= 2 && smoothedWr <= 0.44) {
+  if (losses >= 2 && (smoothedWr <= 0.44 || avgDrawdownPct <= -9.5)) {
     return 'companion_caution';
   }
   return 'neutral';
@@ -304,7 +408,7 @@ function synthesizeTheories(state: SystemBrainState): void {
     const avgRoiPct = val.roiSum / total;
     const avgDrawdownPct = val.ddSum / total;
     const confidence = Math.min(1, total / 8);
-    const role = deriveRole(val.order, total, val.losses, smoothedWr, avgRoiPct);
+    const role = deriveRole(signature, val.order, total, val.losses, smoothedWr, avgRoiPct, avgDrawdownPct);
     if (role === 'neutral' && total < 4) continue;
     ranked.push({
       signature,
@@ -336,10 +440,20 @@ function synthesizeTheories(state: SystemBrainState): void {
     nextTheories[t.signature] = t;
   }
   state.theories = nextTheories;
+
+  // Immediately convene Brain 2 (adversarial devil's advocate) on the exact same dataset
+  state.consensus = runDualBrainDebate({
+    observations: state.observations,
+    brain1Theories: Object.values(state.theories),
+    slCooldowns: state.slCooldowns,
+    previousConsensus: state.consensus,
+    now,
+  });
 }
 
 export function lockTokenSlCooldown(params: {
   mint: string;
+  pairAddress?: string;
   chainId?: string;
   symbol?: string;
   roiPct?: number;
@@ -353,12 +467,19 @@ export function lockTokenSlCooldown(params: {
   const expiresAt = slAt + REPEAT_SL_COOLDOWN_MS;
   if (expiresAt <= now) return false;
 
+  const normPair = normMint(params.pairAddress || '');
   const existing = state.slCooldowns[key];
-  if (existing && existing.expiresAt >= expiresAt && existing.slAt >= slAt) {
+  if (
+    existing &&
+    existing.expiresAt >= expiresAt &&
+    existing.slAt >= slAt &&
+    (!normPair || existing.pairAddress === normPair)
+  ) {
     return false;
   }
   state.slCooldowns[key] = {
     mint: params.mint,
+    pairAddress: normPair || existing?.pairAddress,
     chainId: (params.chainId || existing?.chainId || 'solana').toLowerCase(),
     symbol: params.symbol || existing?.symbol || 'TOKEN',
     slAt: Math.max(slAt, existing?.slAt ?? 0),
@@ -367,6 +488,7 @@ export function lockTokenSlCooldown(params: {
     hits: (existing?.hits ?? 0) + 1,
   };
   saveSystemBrain(state);
+  emitBrainUpdatedEvent();
   return true;
 }
 
@@ -382,6 +504,215 @@ export function isTokenInSlCooldown(mint: string): boolean {
     return false;
   }
   return true;
+}
+
+export function isPairInSlCooldown(pairAddress?: string | null): boolean {
+  const key = normMint(pairAddress || '');
+  if (!key) return false;
+  const state = loadSystemBrain();
+  const now = Date.now();
+  for (const entry of Object.values(state.slCooldowns)) {
+    if (!entry || entry.expiresAt <= now) continue;
+    if (entry.pairAddress && normMint(entry.pairAddress) === key) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function getDualBrainStrategyAdjustments(
+  mode: ConstitutionMode = 'std'
+): StrategyCritiqueAdjustments {
+  const state = loadSystemBrain();
+  const local = enforceConstitutionOnAdjustments(
+    state.consensus?.strategyAdjustments ?? createEmptyConsensus().strategyAdjustments,
+    mode
+  );
+  const remoteRaw = state.serverSyncSnapshot?.adj;
+  if (!remoteRaw) return local;
+  const remote = enforceConstitutionOnAdjustments(remoteRaw, mode);
+
+  const pickMin = (a: number | null, b: number | null): number | null => {
+    if (a === null) return b;
+    if (b === null) return a;
+    return Math.min(a, b);
+  };
+  const pickMax = (a: number | null, b: number | null): number | null => {
+    if (a === null) return b;
+    if (b === null) return a;
+    return Math.max(a, b);
+  };
+
+  return enforceConstitutionOnAdjustments(
+    {
+      extraSafetyBoost: Math.max(local.extraSafetyBoost, remote.extraSafetyBoost),
+      extraTrustBoost: Math.max(local.extraTrustBoost, remote.extraTrustBoost),
+      extraEvBoost: Math.max(local.extraEvBoost, remote.extraEvBoost),
+      minProfitFactorFloor: pickMax(local.minProfitFactorFloor, remote.minProfitFactorFloor),
+      maxTop10Cap: pickMin(local.maxTop10Cap, remote.maxTop10Cap),
+      maxMove5mCap: pickMin(local.maxMove5mCap, remote.maxMove5mCap),
+      minLiquidityUsd: pickMax(local.minLiquidityUsd, remote.minLiquidityUsd),
+      avoidEarlyAgeHours: pickMax(local.avoidEarlyAgeHours, remote.avoidEarlyAgeHours),
+      strictTightenLevel: Math.max(local.strictTightenLevel, remote.strictTightenLevel) as 0 | 1 | 2 | 3,
+    },
+    mode
+  );
+}
+
+export function isTokenForgottenByDualBrain(input: {
+  mint?: string | null;
+  pairAddress?: string | null;
+  symbol?: string | null;
+  chainId?: string | null;
+  marketCap?: number | null;
+}): boolean {
+  const state = loadSystemBrain();
+  const now = Date.now();
+  if (state.consensus && isCoinForgotten(state.consensus, input, now)) {
+    return true;
+  }
+  const snap = state.serverSyncSnapshot;
+  if (snap) {
+    const mk = normMint(input.mint || '');
+    if (mk && snap.forgetMints.some((e) => e.exp > now && normMint(e.k) === mk)) return true;
+    const pk = normMint(input.pairAddress || '');
+    if (pk && snap.forgetPairs.some((e) => e.exp > now && normMint(e.k) === pk)) return true;
+    const sym = normSymbol(input.symbol);
+    if (sym && sym.length >= 3 && !MAJOR_TICKERS.has(sym)) {
+      const mcap = typeof input.marketCap === 'number' && Number.isFinite(input.marketCap) ? input.marketCap : null;
+      if (mcap === null || mcap < 5_000_000) {
+        const famKey = `${(input.chainId || 'solana').toLowerCase()}:${sym}`;
+        if (snap.forgetSymbols.some((e) => e.exp > now && e.k === famKey)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isTokenStrictlySlBanned(input: {
+  mint?: string | null;
+  pairAddress?: string | null;
+  symbol?: string | null;
+  chainId?: string | null;
+  marketCap?: number | null;
+}): boolean {
+  if (input.mint && isTokenInSlCooldown(input.mint)) return true;
+  if (input.pairAddress && isPairInSlCooldown(input.pairAddress)) return true;
+  if (isTokenForgottenByDualBrain(input)) return true;
+  if (
+    input.symbol &&
+    typeof input.marketCap === 'number' &&
+    input.marketCap > 0 &&
+    input.marketCap < 5_000_000 &&
+    isSymbolInRecentSlGuard(input.symbol, input.chainId)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** Merge compiled 24/7 server dual-brain snapshot additively (never weakens local bans). */
+export function hydrateBrainFromServerSnapshot(snapshot: CompiledBrainSyncSnapshot): boolean {
+  if (!snapshot || snapshot.v !== 1) return false;
+  const state = loadSystemBrain();
+  const now = Date.now();
+  let changed = false;
+
+  for (const ban of Array.isArray(snapshot.bans) ? snapshot.bans : []) {
+    if (!ban || !ban.m || typeof ban.exp !== 'number' || ban.exp <= now) continue;
+    const key = normMint(ban.m);
+    if (!key) continue;
+    const existing = state.slCooldowns[key];
+    if (
+      !existing ||
+      ban.exp > existing.expiresAt ||
+      (ban.p && !existing.pairAddress) ||
+      (ban.h ?? 1) > existing.hits
+    ) {
+      state.slCooldowns[key] = {
+        mint: ban.m,
+        pairAddress: normMint(ban.p || '') || existing?.pairAddress,
+        chainId: (ban.c || existing?.chainId || 'solana').toLowerCase(),
+        symbol: ban.s || existing?.symbol || 'TOKEN',
+        slAt: Math.max(ban.at || 0, existing?.slAt ?? 0) || now,
+        expiresAt: Math.max(ban.exp, existing?.expiresAt ?? 0),
+        roiPct: typeof ban.r === 'number' ? ban.r : existing?.roiPct ?? -12,
+        hits: Math.max(ban.h || 1, existing?.hits ?? 1),
+      };
+      changed = true;
+    }
+  }
+
+  const prevSnap = state.serverSyncSnapshot;
+  if (
+    !prevSnap ||
+    snapshot.gen !== prevSnap.gen ||
+    snapshot.ts > prevSnap.ts ||
+    snapshot.obsCount !== prevSnap.obsCount
+  ) {
+    state.serverSyncSnapshot = snapshot;
+    changed = true;
+  }
+
+  if (changed) {
+    saveSystemBrain(state);
+    emitBrainUpdatedEvent();
+  }
+  return changed;
+}
+
+export function getRealtimeOutcomeHeuristic(
+  input?: GenericBrainCandidateInput
+): RealtimeOutcomeHeuristic {
+  const state = loadSystemBrain();
+  const recent = state.observations.slice(0, 20);
+  if (recent.length === 0) {
+    return {
+      rollingSamples: 0,
+      rollingWinRatePct: 0,
+      rollingAvgRoiPct: 0,
+      rollingAvgDrawdownPct: 0,
+      strictTightenLevel: 0,
+      scoreDelta: 0,
+    };
+  }
+  let wins = 0;
+  let roiSum = 0;
+  let ddSum = 0;
+  for (const obs of recent) {
+    if (obs.outcome === 'win') wins += 1;
+    roiSum += obs.roiPct;
+    ddSum += obs.drawdownPct;
+  }
+  const rollingWinRatePct = (wins / recent.length) * 100;
+  const rollingAvgRoiPct = roiSum / recent.length;
+  const rollingAvgDrawdownPct = ddSum / recent.length;
+
+  const adj = getDualBrainStrategyAdjustments();
+  let strictTightenLevel: 0 | 1 | 2 | 3 = 0;
+  if (recent.length >= 6 && (rollingWinRatePct < 35 || rollingAvgDrawdownPct <= -12)) {
+    strictTightenLevel = 3;
+  } else if (recent.length >= 4 && (rollingWinRatePct < 45 || rollingAvgDrawdownPct <= -9.5)) {
+    strictTightenLevel = 2;
+  } else if (recent.length >= 2 && (rollingWinRatePct < 55 || rollingAvgDrawdownPct <= -7.5)) {
+    strictTightenLevel = 1;
+  }
+  if (adj.strictTightenLevel > strictTightenLevel) {
+    strictTightenLevel = adj.strictTightenLevel;
+  }
+
+  let scoreDelta = 0;
+  if (input) {
+    scoreDelta = evaluateCandidateWithSystemBrain(input).scoreDelta;
+  }
+  return {
+    rollingSamples: recent.length,
+    rollingWinRatePct: Number(rollingWinRatePct.toFixed(1)),
+    rollingAvgRoiPct: Number(rollingAvgRoiPct.toFixed(2)),
+    rollingAvgDrawdownPct: Number(rollingAvgDrawdownPct.toFixed(2)),
+    strictTightenLevel,
+    scoreDelta,
+  };
 }
 
 export function getActiveSlCooldownMints(): Set<string> {
@@ -446,12 +777,16 @@ export function recordBrainObservation(sig: RecordedSignal): boolean {
   const obs: BrainObservation = {
     key: obsKey,
     mint: normMint(sig.mint),
+    pairAddress: normMint(sig.pairAddress || '') || undefined,
+    symbol: sig.symbol || undefined,
     chainId: (sig.chainId || 'solana').toLowerCase(),
     mode: sig.mode,
     outcome,
     roiPct: sig.roiPct,
     peakRoiPct: sig.peakRoiPct,
     drawdownPct: Number(drawdownPct.toFixed(2)),
+    liquidityUsd: typeof sig.liquidityUsd === 'number' ? sig.liquidityUsd : undefined,
+    marketCap: typeof sig.marketCap === 'number' ? sig.marketCap : undefined,
     features,
     recordedAt: sig.closedAt ?? sig.lastUpdatedAt ?? Date.now(),
   };
@@ -476,6 +811,7 @@ export function recordBrainObservation(sig: RecordedSignal): boolean {
       const prev = state.slCooldowns[mintKey];
       state.slCooldowns[mintKey] = {
         mint: sig.mint,
+        pairAddress: normMint(sig.pairAddress || '') || prev?.pairAddress,
         chainId: (sig.chainId || 'solana').toLowerCase(),
         symbol: sig.symbol,
         slAt: Math.max(slAt, prev?.slAt ?? 0),
@@ -488,6 +824,7 @@ export function recordBrainObservation(sig: RecordedSignal): boolean {
 
   synthesizeTheories(state);
   saveSystemBrain(state);
+  emitBrainUpdatedEvent(sig.mode);
   return true;
 }
 
@@ -501,6 +838,7 @@ export function syncSignalsIntoSystemBrain(signals: RecordedSignal[]): boolean {
     if (s.outcome === 'sl_hit' || hitSlByPrice) {
       const locked = lockTokenSlCooldown({
         mint: s.mint,
+        pairAddress: s.pairAddress,
         chainId: s.chainId,
         symbol: s.symbol,
         roiPct: s.roiPct,
@@ -516,8 +854,46 @@ export function syncSignalsIntoSystemBrain(signals: RecordedSignal[]): boolean {
   return changed;
 }
 
-export function evaluateWithSystemBrain(coin: EarlyWhaleEntryCoin): BrainEvaluation {
-  if (isTokenInSlCooldown(coin.mint)) {
+function normSymbol(symbol?: string | null): string {
+  return (symbol || '').trim().toLowerCase().replace(/^\$/, '');
+}
+
+const MAJOR_TICKERS = new Set([
+  'btc', 'eth', 'sol', 'bnb', 'usdc', 'usdt', 'dai', 'wbtc', 'weth', 'wsol', 'avax', 'sui', 'arb', 'op', 'matic',
+]);
+
+export function isSymbolInRecentSlGuard(symbol?: string | null, chainId?: string | null): boolean {
+  const sym = normSymbol(symbol);
+  if (!sym || sym.length < 3 || MAJOR_TICKERS.has(sym)) return false;
+  const ch = (chainId || 'solana').toLowerCase();
+  const state = loadSystemBrain();
+  const now = Date.now();
+  for (const entry of Object.values(state.slCooldowns)) {
+    if (!entry || entry.expiresAt <= now) continue;
+    if (
+      entry.chainId === ch &&
+      normSymbol(entry.symbol) === sym &&
+      now - entry.slAt <= SYMBOL_RELAUNCH_COOLDOWN_MS
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function evaluateCandidateWithSystemBrain(
+  input: GenericBrainCandidateInput
+): BrainEvaluation {
+  if (input.mint && isTokenInSlCooldown(input.mint)) {
+    return {
+      blocked: true,
+      blockKind: 'sl_cooldown',
+      scoreDelta: -100,
+      matchedBoosts: 0,
+      matchedCautions: 0,
+    };
+  }
+  if (input.pairAddress && isPairInSlCooldown(input.pairAddress)) {
     return {
       blocked: true,
       blockKind: 'sl_cooldown',
@@ -527,9 +903,77 @@ export function evaluateWithSystemBrain(coin: EarlyWhaleEntryCoin): BrainEvaluat
     };
   }
 
+  // Block copycat micro-cap relaunches sharing exact symbol + chain shortly after an SL hit
+  if (
+    input.symbol &&
+    typeof input.marketCap === 'number' &&
+    input.marketCap > 0 &&
+    input.marketCap < 5_000_000 &&
+    isSymbolInRecentSlGuard(input.symbol, input.chainId)
+  ) {
+    return {
+      blocked: true,
+      blockKind: 'symbol_relaunch_guard',
+      scoreDelta: -85,
+      matchedBoosts: 0,
+      matchedCautions: 1,
+    };
+  }
+
+  // 1b) Brain 2 long-term forgotten-coin vault (repeat offenders, catastrophic rugs, copycat families)
+  if (isTokenForgottenByDualBrain(input)) {
+    return {
+      blocked: true,
+      blockKind: 'forgotten_coin',
+      scoreDelta: -100,
+      matchedBoosts: 0,
+      matchedCautions: 1,
+    };
+  }
+
+  // 1c) Brain 2 Judge gate: foundational developer rules CANNOT be violated by Brain 1 or Brain 2
+  const judgeVerdict = judgeCandidateAgainstConstitution({
+    mode: input.mode ?? 'std',
+    mint: input.mint,
+    pairAddress: input.pairAddress,
+    symbol: input.symbol,
+    chainId: input.chainId,
+    mintAuthorityRenounced: input.mintAuthorityRenounced,
+    freezeAuthorityDisabled: input.freezeAuthorityDisabled,
+    devDumpDetected: input.devDumpDetected,
+    ...(input.enforceStrictConstitution
+      ? {
+          riskLevel: input.riskLevel,
+          safetyScore: input.safetyScore,
+          trustScore: input.trustScore,
+          expectedPct: input.expectedPct,
+          profitFactor: input.profitFactor,
+          liquidityUsd: input.liquidityUsd,
+        }
+      : {}),
+  });
+  if (!judgeVerdict.compliant) {
+    return {
+      blocked: true,
+      blockKind: 'constitutional_violation',
+      scoreDelta: -100,
+      matchedBoosts: 0,
+      matchedCautions: judgeVerdict.violatedRules.length,
+    };
+  }
+
   const state = loadSystemBrain();
   const theories = Object.values(state.theories);
-  if (theories.length === 0) {
+  const consensus = state.consensus;
+  const snap = state.serverSyncSnapshot;
+  const hasCounterVetoes =
+    Object.keys(consensus?.counterVetoes ?? {}).length > 0 || (snap?.vetoSigs?.length ?? 0) > 0;
+  const hasCounterCautions =
+    Object.keys(consensus?.counterCautions ?? {}).length > 0 || (snap?.cautionSigs?.length ?? 0) > 0;
+  const hasOneStrike =
+    Object.keys(consensus?.oneStrikeLocks ?? {}).length > 0 || (snap?.oneStrikeSigs?.length ?? 0) > 0;
+
+  if (theories.length === 0 && !hasCounterVetoes && !hasCounterCautions && !hasOneStrike) {
     return {
       blocked: false,
       blockKind: null,
@@ -540,30 +984,48 @@ export function evaluateWithSystemBrain(coin: EarlyWhaleEntryCoin): BrainEvaluat
   }
 
   const ageH =
-    coin.pairAgeHours ??
-    (coin.pairCreatedAt ? (Date.now() - coin.pairCreatedAt) / 3_600_000 : null);
+    typeof input.pairAgeHours === 'number' && Number.isFinite(input.pairAgeHours)
+      ? input.pairAgeHours
+      : typeof input.pairCreatedAt === 'number' && input.pairCreatedAt > 0
+      ? (Date.now() - input.pairCreatedAt) / 3_600_000
+      : null;
+
   const featSet = new Set(
     extractFeatureTokens({
-      chainId: coin.chainId,
-      liquidityUsd: coin.liquidityUsd,
-      marketCap: coin.marketCap,
+      chainId: input.chainId ?? undefined,
+      liquidityUsd: typeof input.liquidityUsd === 'number' ? input.liquidityUsd : undefined,
+      marketCap: typeof input.marketCap === 'number' ? input.marketCap : undefined,
       pairAgeHours: ageH,
-      priceChange5m: coin.priceChange5m,
-      buyRatio5m: coin.buyRatio5m,
-      safetyScore: coin.rugSafetyScore,
-      trustScore: coin.whaleTrustScore,
-      top10HoldersPct: coin.top10HoldersPct,
-      expectedPct: coin.expectancy?.expectedPct,
-      profitFactor: coin.expectancy?.profitFactor,
-      solLpLockedPct: coin.solLpLockedPct,
+      priceChange5m: typeof input.priceChange5m === 'number' ? input.priceChange5m : undefined,
+      buyRatio5m: typeof input.buyRatio5m === 'number' ? input.buyRatio5m : undefined,
+      safetyScore: typeof input.safetyScore === 'number' ? input.safetyScore : undefined,
+      trustScore: typeof input.trustScore === 'number' ? input.trustScore : undefined,
+      top10HoldersPct: input.top10HoldersPct ?? null,
+      expectedPct: typeof input.expectedPct === 'number' ? input.expectedPct : undefined,
+      profitFactor: typeof input.profitFactor === 'number' ? input.profitFactor : undefined,
+      solLpLockedPct: input.solLpLockedPct ?? null,
     })
   );
+
+  // 1d) Otak 1 one-strike mistake memory: never fall into the exact same risky mistake twice!
+  const strikeHit = findMatchingOneStrikeLock(featSet, state);
+  if (strikeHit) {
+    return {
+      blocked: true,
+      blockKind: 'one_strike_repeat',
+      scoreDelta: -75,
+      matchedBoosts: 0,
+      matchedCautions: 1,
+    };
+  }
 
   let scoreDelta = 0;
   let matchedBoosts = 0;
   let matchedCautions = 0;
   let vetoHit = false;
+  let counterVetoHit = false;
 
+  // Brain 1 evaluation — with Brain 2 adversarial boost dampening/cancellation applied
   for (const theory of theories) {
     const parts = theory.signature.split('+');
     if (!parts.every((p) => featSet.has(p))) continue;
@@ -573,31 +1035,254 @@ export function evaluateWithSystemBrain(coin: EarlyWhaleEntryCoin): BrainEvaluat
       break;
     }
     if (theory.role === 'companion_boost') {
-      const weight = theory.order === 2 ? 6 : 3.5;
-      scoreDelta += weight * theory.confidence;
+      const localMult = consensus?.challengedBoostWeights?.[theory.signature];
+      const remoteMult = snap?.dampenedBoosts?.[theory.signature];
+      let boostMult = 1;
+      if (typeof localMult === 'number') boostMult = Math.min(boostMult, localMult);
+      if (typeof remoteMult === 'number') boostMult = Math.min(boostMult, remoteMult);
+      if (boostMult <= 0) {
+        matchedCautions += 1;
+        continue;
+      }
+      const weight = theory.order === 2 ? 6.5 : 3.5;
+      scoreDelta += weight * theory.confidence * boostMult;
       matchedBoosts += 1;
     } else if (theory.role === 'companion_caution') {
-      const weight = theory.order === 2 ? 5.5 : 3;
+      const weight = theory.order === 2 ? 6 : 3;
       scoreDelta -= weight * theory.confidence;
       matchedCautions += 1;
     }
   }
 
-  if (vetoHit) {
+  // Brain 2 independent counter-veto & loss-cluster caution evaluation (local + 24/7 server)
+  if (!vetoHit) {
+    for (const sig of Object.keys(consensus?.counterVetoes ?? {})) {
+      if (sig.split('+').every((p) => featSet.has(p))) {
+        counterVetoHit = true;
+        break;
+      }
+    }
+  }
+  if (!vetoHit && !counterVetoHit && snap?.vetoSigs) {
+    for (const sig of snap.vetoSigs) {
+      if (sig.split('+').every((p) => featSet.has(p))) {
+        counterVetoHit = true;
+        break;
+      }
+    }
+  }
+
+  if (vetoHit || counterVetoHit) {
     return {
       blocked: true,
-      blockKind: 'companion_veto',
-      scoreDelta: -60,
+      blockKind: counterVetoHit ? 'counter_veto' : 'companion_veto',
+      scoreDelta: -65,
       matchedBoosts,
       matchedCautions: matchedCautions + 1,
     };
   }
 
+  const appliedCautions = new Set<string>();
+  for (const [sig, c] of Object.entries(consensus?.counterCautions ?? {})) {
+    if (!sig.split('+').every((p) => featSet.has(p))) continue;
+    appliedCautions.add(sig);
+    scoreDelta -= Math.max(2, Math.min(10, c.order * 3 + Math.abs(c.avgDrawdownPct) * 0.25));
+    matchedCautions += 1;
+  }
+  if (snap?.cautionSigs) {
+    for (const c of snap.cautionSigs) {
+      if (appliedCautions.has(c.sig)) continue;
+      if (!c.sig.split('+').every((p) => featSet.has(p))) continue;
+      scoreDelta -= Math.max(2, Math.min(10, c.w));
+      matchedCautions += 1;
+    }
+  }
+
   return {
     blocked: false,
     blockKind: null,
-    scoreDelta: Math.round(Math.max(-20, Math.min(24, scoreDelta))),
+    scoreDelta: Math.round(Math.max(-28, Math.min(24, scoreDelta))),
     matchedBoosts,
     matchedCautions,
+  };
+}
+
+export function evaluateWithSystemBrain(
+  coin: EarlyWhaleEntryCoin,
+  mode: ConstitutionMode = 'std'
+): BrainEvaluation {
+  return evaluateCandidateWithSystemBrain({
+    mode,
+    enforceStrictConstitution: true,
+    riskLevel: coin.riskLevel,
+    mintAuthorityRenounced: coin.mintAuthorityRenounced,
+    freezeAuthorityDisabled: coin.freezeAuthorityDisabled,
+    devDumpDetected: coin.devDumpDetected,
+    mint: coin.mint,
+    pairAddress: coin.pairAddress,
+    symbol: coin.symbol,
+    chainId: coin.chainId,
+    liquidityUsd: coin.liquidityUsd,
+    marketCap: coin.marketCap,
+    pairAgeHours: coin.pairAgeHours,
+    pairCreatedAt: coin.pairCreatedAt,
+    priceChange5m: coin.priceChange5m,
+    buyRatio5m: coin.buyRatio5m,
+    safetyScore: coin.rugSafetyScore,
+    trustScore: coin.whaleTrustScore,
+    top10HoldersPct: coin.top10HoldersPct,
+    expectedPct: coin.expectancy?.expectedPct,
+    profitFactor: coin.expectancy?.profitFactor,
+    solLpLockedPct: coin.solLpLockedPct,
+  });
+}
+
+function findMatchingOneStrikeLock(featSet: Set<string>, state: SystemBrainState): string | null {
+  const now = Date.now();
+  for (const [sig, entry] of Object.entries(state.consensus?.oneStrikeLocks ?? {})) {
+    if (!entry || entry.expiresAt <= now) continue;
+    if (sig.split('+').every((p) => featSet.has(p))) return sig;
+  }
+  const remote = state.serverSyncSnapshot?.oneStrikeSigs;
+  if (Array.isArray(remote)) {
+    for (const entry of remote) {
+      if (!entry || entry.exp <= now) continue;
+      if (entry.sig.split('+').every((p) => featSet.has(p))) return entry.sig;
+    }
+  }
+  return null;
+}
+
+/**
+ * Automated Dual-Brain Validation Routine:
+ * Flags any strategy deviation or banned SL-hit / forgotten / rule-violating candidate
+ * against foundational developer rules, and logs Judge verdicts into the Alert Inbox.
+ */
+export function runAndLogDualBrainValidation(
+  coins: EarlyWhaleEntryCoin[],
+  mode: ConstitutionMode = 'std',
+  logToInbox = true
+): ValidationAuditReport {
+  const state = loadSystemBrain();
+  const rawAdj = getDualBrainStrategyAdjustments(mode);
+  const candidates = coins.slice(0, 60).map((coin) => {
+    const ageH =
+      coin.pairAgeHours ??
+      (coin.pairCreatedAt ? (Date.now() - coin.pairCreatedAt) / 3_600_000 : null);
+    const featSet = new Set(
+      extractFeatureTokens({
+        chainId: coin.chainId,
+        liquidityUsd: coin.liquidityUsd,
+        marketCap: coin.marketCap,
+        pairAgeHours: ageH,
+        priceChange5m: coin.priceChange5m,
+        buyRatio5m: coin.buyRatio5m,
+        safetyScore: coin.rugSafetyScore,
+        trustScore: coin.whaleTrustScore,
+        top10HoldersPct: coin.top10HoldersPct,
+        expectedPct: coin.expectancy?.expectedPct,
+        profitFactor: coin.expectancy?.profitFactor,
+        solLpLockedPct: coin.solLpLockedPct,
+      })
+    );
+    const isSlBanned =
+      isTokenInSlCooldown(coin.mint) || isPairInSlCooldown(coin.pairAddress);
+    const isForgotten = isTokenForgottenByDualBrain({
+      mint: coin.mint,
+      pairAddress: coin.pairAddress,
+      symbol: coin.symbol,
+      chainId: coin.chainId,
+      marketCap: coin.marketCap,
+    });
+    const matchedOneStrikeSig = findMatchingOneStrikeLock(featSet, state);
+
+    return {
+      mint: coin.mint,
+      pairAddress: coin.pairAddress,
+      symbol: coin.symbol,
+      chainId: coin.chainId,
+      riskLevel: coin.riskLevel,
+      mintAuthorityRenounced: coin.mintAuthorityRenounced,
+      freezeAuthorityDisabled: coin.freezeAuthorityDisabled,
+      devDumpDetected: coin.devDumpDetected,
+      safetyScore: coin.rugSafetyScore,
+      trustScore: coin.whaleTrustScore,
+      expectedPct: coin.expectancy?.expectedPct,
+      profitFactor: coin.expectancy?.profitFactor,
+      liquidityUsd: coin.liquidityUsd,
+      isSlBanned,
+      isForgotten,
+      matchedOneStrikeSig,
+    };
+  });
+
+  const report = runDualBrainValidationAudit({
+    mode,
+    adjustments: rawAdj,
+    candidates,
+  });
+
+  if (logToInbox && typeof window !== 'undefined') {
+    const bucket6h = Math.floor(Date.now() / (6 * 3_600_000));
+    // Log up to top 5 critical/new verdicts per 6h bucket so inbox stays crisp & noise-free
+    for (const v of report.verdicts.slice(0, 5)) {
+      pushAlertInboxItem({
+        id: `${v.id}:${bucket6h}`,
+        kind: 'judge_verdict',
+        symbol: v.symbol,
+        mint: v.mint || '',
+        chainId: v.chainId,
+        title: v.title,
+        detail: v.detail,
+        createdAt: v.timestamp,
+      });
+    }
+  }
+
+  return report;
+}
+
+export function getLocalDualBrainPanelData() {
+  const state = loadSystemBrain();
+  const c = state.consensus ?? createEmptyConsensus();
+  const activeCooldowns = Object.values(state.slCooldowns ?? {}).filter(
+    (e) => e && e.expiresAt > Date.now()
+  );
+  const oneStrikeList = Object.values(c.oneStrikeLocks ?? {})
+    .filter((e) => e && e.expiresAt > Date.now())
+    .sort((a, b) => b.lockedAt - a.lockedAt);
+  const remoteStrikes = (state.serverSyncSnapshot?.oneStrikeSigs ?? []).filter(
+    (e) => e && e.exp > Date.now()
+  );
+  const mergedStrikeCount = new Set([
+    ...oneStrikeList.map((e) => e.signature),
+    ...remoteStrikes.map((e) => e.sig),
+  ]).size;
+
+  const forgottenCount = new Set([
+    ...Object.keys(c.forgottenMints ?? {}),
+    ...(state.serverSyncSnapshot?.forgetMints ?? []).map((e) => e.k),
+  ]).size;
+
+  return {
+    round: Math.max(c.lastRound?.round ?? 0, state.serverSyncSnapshot?.gen ?? 0),
+    updatedAt: Math.max(c.updatedAt ?? 0, state.serverSyncSnapshot?.ts ?? 0),
+    observations: Math.max(state.observations.length, state.serverSyncSnapshot?.obsCount ?? 0),
+    wins: state.totalWins,
+    losses: state.totalLosses,
+    posture: c.lastRound?.consensusPosture ?? 'balanced',
+    constitutionIntact: c.lastRound?.constitutionIntact ?? true,
+    activeSlBanCount: activeCooldowns.length,
+    forgottenCount,
+    oneStrikeCount: mergedStrikeCount,
+    oneStrikeList: oneStrikeList.slice(0, 8),
+    counterVetoCount: Math.max(
+      Object.keys(c.counterVetoes ?? {}).length,
+      state.serverSyncSnapshot?.vetoSigs?.length ?? 0
+    ),
+    judgeRemindersCount: c.lastRound?.judgeRemindersCount ?? 0,
+    judgeBlockedCount: c.lastRound?.judgeViolationsBlockedCount ?? 0,
+    exchanges: c.lastRound?.topExchanges ?? [],
+    adjustments: getDualBrainStrategyAdjustments('std'),
   };
 }

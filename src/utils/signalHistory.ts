@@ -1,11 +1,14 @@
 import type { EarlyWhaleEntryCoin } from '../types/solana';
 import { playOutcomeAlertChime } from './sound';
 import {
-  isTokenInSlCooldown,
+  emitBrainUpdatedEvent,
+  isTokenStrictlySlBanned,
   lockTokenSlCooldown,
   recordBrainObservation,
   syncSignalsIntoSystemBrain,
 } from './systemBrain';
+import { scheduleDualBrainPush } from './dualBrainClientSync';
+import { dispatchTelegramSignalAlert, pushAlertInboxItem } from './alertInbox';
 
 export type SignalMode = 'std' | 'ultra_strict';
 export type SignalOutcome = 'active' | 'tp1_hit' | 'tp2_hit' | 'sl_hit';
@@ -92,30 +95,58 @@ export function setTpSlAlertsEnabled(enabled: boolean): void {
 function notifySignalOutcome(sig: {
   id: string;
   symbol: string;
+  mint?: string;
   chainId: string;
+  priceUsd?: number;
   roiPct: number;
   outcome: SignalOutcome;
 }): void {
-  if (typeof window === 'undefined' || !isTpSlAlertsEnabled()) return;
+  if (typeof window === 'undefined') return;
   if (sig.outcome !== 'tp1_hit' && sig.outcome !== 'tp2_hit' && sig.outcome !== 'sl_hit') return;
   const dedupeKey = `${sig.id}:${sig.outcome}`;
   if (notifiedOutcomeKeys.has(dedupeKey)) return;
   notifiedOutcomeKeys.add(dedupeKey);
 
   const isTp = sig.outcome === 'tp1_hit' || sig.outcome === 'tp2_hit';
+  const label =
+    sig.outcome === 'tp2_hit'
+      ? 'TP2 Hit (+50%)'
+      : sig.outcome === 'tp1_hit'
+      ? 'TP1 Hit (+25%)'
+      : 'Stop-Loss Hit';
+  const sign = sig.roiPct >= 0 ? '+' : '';
+  const detail = `${sig.chainId.toUpperCase()} signal ROI ${sign}${sig.roiPct.toFixed(1)}%`;
+
+  pushAlertInboxItem({
+    id: dedupeKey,
+    kind: isTp ? 'tp_hit' : 'sl_hit',
+    symbol: sig.symbol,
+    mint: sig.mint || '',
+    chainId: sig.chainId,
+    title: `${sig.symbol} · ${label}`,
+    detail,
+    priceUsd: sig.priceUsd,
+    roiPct: sig.roiPct,
+  });
+
+  if (!isTpSlAlertsEnabled()) return;
   playOutcomeAlertChime(isTp ? 'tp' : 'sl');
+
+  if (sig.mint) {
+    dispatchTelegramSignalAlert({
+      kind: 'tpsl_hit',
+      mint: sig.mint,
+      symbol: sig.symbol,
+      chainId: sig.chainId,
+      priceUsd: sig.priceUsd,
+      note: `${label} · ROI ${sign}${sig.roiPct.toFixed(1)}%`,
+    });
+  }
 
   try {
     if ('Notification' in window && Notification.permission === 'granted') {
-      const label =
-        sig.outcome === 'tp2_hit'
-          ? 'TP2 Hit (+50%)'
-          : sig.outcome === 'tp1_hit'
-          ? 'TP1 Hit (+25%)'
-          : 'Stop-Loss Hit';
-      const sign = sig.roiPct >= 0 ? '+' : '';
       new Notification(`${sig.symbol} · ${label}`, {
-        body: `${sig.chainId.toUpperCase()} signal ROI ${sign}${sig.roiPct.toFixed(1)}%`,
+        body: detail,
         tag: dedupeKey,
       });
     }
@@ -148,6 +179,7 @@ export function saveSignalHistory(signals: RecordedSignal[]): void {
   if (typeof window === 'undefined') return;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(signals.slice(0, MAX_SIGNALS)));
+    scheduleDualBrainPush();
   } catch {
     // Ignore storage quota errors
   }
@@ -253,6 +285,7 @@ export function recordQualifiedSignals(
         if (outcome === 'sl_hit') {
           lockTokenSlCooldown({
             mint: cur.mint,
+            pairAddress: cur.pairAddress || coin.pairAddress,
             chainId: cur.chainId,
             symbol: cur.symbol,
             roiPct,
@@ -264,17 +297,28 @@ export function recordQualifiedSignals(
           notifySignalOutcome({
             id: cur.id,
             symbol: cur.symbol,
+            mint: cur.mint,
             chainId: cur.chainId,
+            priceUsd: coin.priceUsd,
             roiPct,
             outcome,
           });
+          emitBrainUpdatedEvent(mode);
         }
         changed = true;
       }
       continue;
     }
 
-    if (isTokenInSlCooldown(coin.mint)) {
+    if (
+      isTokenStrictlySlBanned({
+        mint: coin.mint,
+        pairAddress: coin.pairAddress,
+        symbol: coin.symbol,
+        chainId,
+        marketCap: coin.marketCap,
+      })
+    ) {
       continue;
     }
 
@@ -327,6 +371,30 @@ export function recordQualifiedSignals(
       recordedAt: now,
       lastUpdatedAt: now,
     });
+    const modeLabel = mode === 'ultra_strict' ? 'Ultra-Strict Swing' : 'Strict Selection';
+    pushAlertInboxItem({
+      id: `sig:${mode}:${chainId}:${coin.mint.toLowerCase()}:${Math.floor(now / (6 * 3_600_000))}`,
+      kind: 'strict_signal',
+      symbol: coin.symbol,
+      mint: coin.mint,
+      chainId,
+      title: `${coin.symbol} · ${modeLabel}`,
+      detail: `${chainId.toUpperCase()} · Safety ${coin.rugSafetyScore}/100 · Target +25% / +50%`,
+      priceUsd: coin.priceUsd,
+      url: coin.url,
+    });
+    if (isTpSlAlertsEnabled()) {
+      dispatchTelegramSignalAlert({
+        kind: 'strict_signal',
+        mint: coin.mint,
+        symbol: coin.symbol,
+        name: coin.name,
+        chainId,
+        priceUsd: coin.priceUsd,
+        note: `${modeLabel} · Safety ${coin.rugSafetyScore}/100 · TP1 +25% / TP2 +50% / SL -12%`,
+        url: coin.url,
+      });
+    }
     changed = true;
   }
 
@@ -335,6 +403,115 @@ export function recordQualifiedSignals(
     saveSignalHistory(trimmed);
   }
   return { signals: trimmed, changed };
+}
+
+/**
+ * Updates prices & outcomes ONLY for already-open signals using live scan quotes
+ * so stop-loss breaches lock into the 48h ban within seconds without logging banned tokens.
+ */
+export function updateOpenSignalsFromLiveCoins(
+  coins: Array<{
+    mint: string;
+    pairAddress?: string;
+    chainId?: string;
+    priceUsd: number;
+  }>,
+  mode?: SignalMode
+): boolean {
+  if (!Array.isArray(coins) || coins.length === 0) return false;
+  const all = loadSignalHistory();
+  if (all.length === 0) return false;
+  const quoteByMint = new Map<string, number>();
+  const quoteByPair = new Map<string, number>();
+  for (const c of coins) {
+    if (!Number.isFinite(c.priceUsd) || c.priceUsd <= 0) continue;
+    if (c.mint) quoteByMint.set(c.mint.toLowerCase(), c.priceUsd);
+    if (c.pairAddress) quoteByPair.set(c.pairAddress.toLowerCase(), c.priceUsd);
+  }
+  if (quoteByMint.size === 0 && quoteByPair.size === 0) return false;
+
+  const now = Date.now();
+  let changed = false;
+  let outcomeChanged = false;
+  const next = all.map((sig) => {
+    if (mode && sig.mode !== mode) return sig;
+    if (sig.outcome === 'tp2_hit' || sig.outcome === 'sl_hit') return sig;
+    const livePrice =
+      quoteByMint.get(sig.mint.toLowerCase()) ??
+      (sig.pairAddress ? quoteByPair.get(sig.pairAddress.toLowerCase()) : undefined);
+    if (!livePrice || livePrice <= 0) return sig;
+    const high = Math.max(sig.highPriceUsd, livePrice);
+    const low = Math.min(sig.lowPriceUsd, livePrice);
+    const roiPct = Number((((livePrice - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2));
+    const peakRoiPct = Number((((high - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2));
+    const maxDrawdownPct = Number(
+      Math.min(0, ((low - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2)
+    );
+    const outcome = evaluateOutcome({
+      entryPriceUsd: sig.entryPriceUsd,
+      currentPriceUsd: livePrice,
+      highPriceUsd: high,
+      lowPriceUsd: low,
+      tp1PriceUsd: sig.tp1PriceUsd,
+      tp2PriceUsd: sig.tp2PriceUsd,
+      slPriceUsd: sig.slPriceUsd,
+      prevOutcome: sig.outcome,
+    });
+    if (
+      Math.abs(livePrice - sig.currentPriceUsd) <= sig.currentPriceUsd * 0.0005 &&
+      outcome === sig.outcome
+    ) {
+      return sig;
+    }
+    changed = true;
+    const updatedSig: RecordedSignal = {
+      ...sig,
+      currentPriceUsd: livePrice,
+      highPriceUsd: high,
+      lowPriceUsd: low,
+      roiPct,
+      peakRoiPct,
+      maxDrawdownPct,
+      outcome,
+      lastUpdatedAt: now,
+      closedAt:
+        outcome !== sig.outcome && (outcome === 'tp2_hit' || outcome === 'sl_hit')
+          ? now
+          : sig.closedAt,
+    };
+    if (outcome === 'sl_hit') {
+      lockTokenSlCooldown({
+        mint: sig.mint,
+        pairAddress: sig.pairAddress,
+        chainId: sig.chainId,
+        symbol: sig.symbol,
+        roiPct,
+        slAt: updatedSig.closedAt ?? now,
+      });
+    }
+    if (outcome !== sig.outcome) {
+      outcomeChanged = true;
+      recordBrainObservation(updatedSig);
+      notifySignalOutcome({
+        id: sig.id,
+        symbol: sig.symbol,
+        mint: sig.mint,
+        chainId: sig.chainId,
+        priceUsd: updatedSig.currentPriceUsd,
+        roiPct,
+        outcome,
+      });
+    }
+    return updatedSig;
+  });
+
+  if (changed) {
+    saveSignalHistory(next);
+    if (outcomeChanged) {
+      emitBrainUpdatedEvent(mode);
+    }
+  }
+  return outcomeChanged || changed;
 }
 
 export async function refreshSignalPricesLive(mode?: SignalMode): Promise<RecordedSignal[]> {
@@ -439,6 +616,7 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
     if (outcome === 'sl_hit') {
       lockTokenSlCooldown({
         mint: sig.mint,
+        pairAddress: sig.pairAddress,
         chainId: sig.chainId,
         symbol: sig.symbol,
         roiPct,
@@ -450,10 +628,13 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
       notifySignalOutcome({
         id: sig.id,
         symbol: sig.symbol,
+        mint: sig.mint,
         chainId: sig.chainId,
+        priceUsd: updatedSig.currentPriceUsd,
         roiPct,
         outcome,
       });
+      emitBrainUpdatedEvent(sig.mode);
     }
     return updatedSig;
   });

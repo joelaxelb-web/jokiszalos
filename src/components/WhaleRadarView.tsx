@@ -54,6 +54,8 @@ import {
   PUMPFUN_CHAIN_LIST,
   shortenAddress,
 } from '../utils/solanaWallet';
+import { ADAPTIVE_UPDATE_EVENT } from '../utils/adaptiveLearning';
+import { evaluateCandidateWithSystemBrain } from '../utils/systemBrain';
 import { TokenChartPanel } from './TokenChartPanel';
 import { WHALE_BEHAVIOR_TAG_PRESETS, WhaleWatcherList } from './WhaleWatcherList';
 import { WhaleLeaderboard } from './WhaleLeaderboard';
@@ -290,33 +292,49 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
   const isWhaleSmartMoney = (w: Whale2xCandidate['topWhales'][number]) =>
     (w.winRatePct ?? 0) > 70 && (w.pnl30dUsd ?? 0) > 0;
 
+  const [brainTick, setBrainTick] = useState(0);
+  useEffect(() => {
+    const onBrainUpdate = () => setBrainTick((n) => n + 1);
+    window.addEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+    return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+  }, []);
+
   const dismissedMintSet = useMemo(
     () => new Set(dismissedCoins.map((c) => c.mint)),
     [dismissedCoins]
   );
 
   const filteredCandidates = useMemo(() => {
-    return candidates.filter((c) => {
-      if (dismissedMintSet.has(c.mint)) return false;
-      if (smartMoneyOnly && !c.topWhales.some(isWhaleSmartMoney)) return false;
-      if (filterTab === 'routine') return c.routineWhaleCount >= 1;
-      if (filterTab === 'discount') return c.priceChange24h <= 15;
-      if (filterTab === 'high_2x') return c.upside2xScore >= 70;
-      return true;
-    });
-  }, [candidates, dismissedMintSet, filterTab, smartMoneyOnly]);
+    void brainTick;
+    const scored: Array<{ c: Whale2xCandidate; delta: number }> = [];
+    for (const c of candidates) {
+      if (dismissedMintSet.has(c.mint)) continue;
+      if (smartMoneyOnly && !c.topWhales.some(isWhaleSmartMoney)) continue;
+      if (filterTab === 'routine' && c.routineWhaleCount < 1) continue;
+      if (filterTab === 'discount' && c.priceChange24h > 15) continue;
+      if (filterTab === 'high_2x' && c.upside2xScore < 70) continue;
+      const ev = evaluateCandidateWithSystemBrain({
+        mint: c.mint,
+        pairAddress: c.pairAddress,
+        symbol: c.symbol,
+        chainId: c.chainId,
+        liquidityUsd: c.liquidityUsd,
+        marketCap: c.marketCap,
+        priceChange5m: c.priceChange5m,
+        buyRatio5m: c.buyRatio1h,
+        safetyScore: typeof c.safetyScore === 'number' ? c.safetyScore : undefined,
+      });
+      if (ev.blocked) continue;
+      scored.push({ c, delta: ev.scoreDelta });
+    }
+    return scored
+      .sort((a, b) => b.c.upside2xScore + b.delta - (a.c.upside2xScore + a.delta))
+      .map((s) => s.c);
+  }, [candidates, dismissedMintSet, filterTab, smartMoneyOnly, brainTick]);
 
   const activeCandidate = useMemo(() => {
-    const matchedInFiltered = filteredCandidates.find((c) => c.mint === selectedMint);
-    if (matchedInFiltered) return matchedInFiltered;
-    if (smartMoneyOnly || dismissedMintSet.size > 0) return filteredCandidates[0] ?? null;
-    return (
-      candidates.find((c) => c.mint === selectedMint) ??
-      filteredCandidates[0] ??
-      candidates[0] ??
-      null
-    );
-  }, [candidates, filteredCandidates, selectedMint, smartMoneyOnly, dismissedMintSet.size]);
+    return filteredCandidates.find((c) => c.mint === selectedMint) ?? filteredCandidates[0] ?? null;
+  }, [filteredCandidates, selectedMint]);
 
   const followedAddressSet = useMemo(
     () => new Set(followedWhales.map((fw) => fw.walletAddress)),

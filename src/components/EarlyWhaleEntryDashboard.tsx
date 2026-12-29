@@ -50,12 +50,18 @@ import {
   recordQualifiedSignals,
   refreshSignalPricesLive,
   syncExistingHistoryToBrain,
+  updateOpenSignalsFromLiveCoins,
 } from '../utils/signalHistory';
 import {
   ADAPTIVE_UPDATE_EVENT,
   buildAdaptiveProfile,
   evaluateCoinWithAdaptiveLearning,
 } from '../utils/adaptiveLearning';
+import {
+  isTokenStrictlySlBanned,
+  runAndLogDualBrainValidation,
+} from '../utils/systemBrain';
+import { DualBrainDebatePanel } from './DualBrainDebatePanel';
 
 interface EarlyWhaleEntryDashboardProps {
   selectedChain?: PumpFunChainId;
@@ -340,13 +346,30 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         }
         const json = (await res.json()) as EarlyWhaleEntryResponse;
         lastChainRef.current = selectedChain;
+        // 1) Immediately check live quotes against open signals so SL breaches lock into the 48h ban within seconds
+        const openCheckChanged = updateOpenSignalsFromLiveCoins(
+          [
+            ...(json.newlyReleasedEntries ?? []),
+            ...(json.followedEntries ?? []),
+            ...(json.suggestedEntries ?? []),
+          ],
+          'std'
+        );
         const liveProfile = buildAdaptiveProfile('std');
         const toRecord = (json.newlyReleasedEntries ?? []).filter(
-          (c) => evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
+          (c) =>
+            !isTokenStrictlySlBanned({
+              mint: c.mint,
+              pairAddress: c.pairAddress,
+              symbol: c.symbol,
+              chainId: c.chainId,
+              marketCap: c.marketCap,
+            }) && evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
         );
         const rec = recordQualifiedSignals(toRecord, 'std');
-        if (rec.changed) {
+        if (rec.changed || openCheckChanged) {
           setSignalNonce((n) => n + 1);
+          setAdaptiveNonce((n) => n + 1);
         }
 
         setData((prev) => {
@@ -372,7 +395,8 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
           (item) =>
             item.liquidityUsd > 0 &&
             item.liquidityUsd < 50_000 &&
-            !dismissedMintSetRef.current.has(item.mint)
+            !dismissedMintSetRef.current.has(item.mint) &&
+            evaluateCoinWithAdaptiveLearning(item, liveProfile).allowed
         );
         const nowMs = Date.now();
         const freshEntries: EarlyWhaleEntryCoin[] = [];
@@ -558,33 +582,45 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
   );
 
   const visibleFollowedEntries = useMemo(() => {
-    const raw = (data?.followedEntries ?? []).filter(
-      (item) =>
-        !dismissedMintSet.has(item.mint) &&
-        evaluateCoinWithAdaptiveLearning(item, adaptiveProfile).allowed
-    );
+    const scored: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
+    for (const item of data?.followedEntries ?? []) {
+      if (dismissedMintSet.has(item.mint)) continue;
+      const evalRes = evaluateCoinWithAdaptiveLearning(item, adaptiveProfile);
+      if (!evalRes.allowed) continue;
+      scored.push({ coin: item, scoreDelta: evalRes.scoreDelta });
+    }
+    const deltaMap = new Map(scored.map((s) => [s.coin.mint, s.scoreDelta]));
+    const raw = scored.map((s) => s.coin);
     const filtered =
       filterMode === 'strict_ev'
         ? raw.filter(passesStrictFilter)
         : filterMode === 'low_risk'
         ? raw.filter((item) => item.riskLevel === 'Low')
         : raw;
-    return sortCoins(filtered);
+    return sortCoins(filtered).sort(
+      (a, b) => (deltaMap.get(b.mint) ?? 0) - (deltaMap.get(a.mint) ?? 0)
+    );
   }, [data?.followedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins, adaptiveProfile]);
 
   const suggestedEntries = useMemo(() => {
-    const raw = (data?.suggestedEntries ?? []).filter(
-      (item) =>
-        !dismissedMintSet.has(item.mint) &&
-        evaluateCoinWithAdaptiveLearning(item, adaptiveProfile).allowed
-    );
+    const scored: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
+    for (const item of data?.suggestedEntries ?? []) {
+      if (dismissedMintSet.has(item.mint)) continue;
+      const evalRes = evaluateCoinWithAdaptiveLearning(item, adaptiveProfile);
+      if (!evalRes.allowed) continue;
+      scored.push({ coin: item, scoreDelta: evalRes.scoreDelta });
+    }
+    const deltaMap = new Map(scored.map((s) => [s.coin.mint, s.scoreDelta]));
+    const raw = scored.map((s) => s.coin);
     const filtered =
       filterMode === 'strict_ev'
         ? raw.filter(passesStrictFilter)
         : filterMode === 'low_risk'
         ? raw.filter((item) => item.riskLevel === 'Low')
         : raw;
-    return sortCoins(filtered);
+    return sortCoins(filtered).sort(
+      (a, b) => (deltaMap.get(b.mint) ?? 0) - (deltaMap.get(a.mint) ?? 0)
+    );
   }, [data?.suggestedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins, adaptiveProfile]);
 
   const visibleNewlyReleasedEntries = useMemo(() => {
@@ -598,6 +634,17 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
 
     const surviving: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
     for (const coin of filtered) {
+      if (
+        isTokenStrictlySlBanned({
+          mint: coin.mint,
+          pairAddress: coin.pairAddress,
+          symbol: coin.symbol,
+          chainId: coin.chainId,
+          marketCap: coin.marketCap,
+        })
+      ) {
+        continue;
+      }
       const evalRes = evaluateCoinWithAdaptiveLearning(coin, adaptiveProfile);
       if (evalRes.allowed) {
         surviving.push({ coin, scoreDelta: evalRes.scoreDelta });
@@ -615,10 +662,17 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
       if (ageH !== null && ageH <= 72) return 1;
       return 0;
     };
+    const getWrComposite = (item: EarlyWhaleEntryCoin) => {
+      const d = deltaMap.get(item.mint) ?? 0;
+      const evBoost = Math.max(0, Math.min(8, (item.expectancy?.expectedPct ?? 0) * 0.25));
+      const safetyBoost = Math.max(0, (item.rugSafetyScore - 72) * 0.2);
+      const tierWeight = getReleaseTier(item) * 1.5;
+      return d * 1.75 + evBoost + safetyBoost + tierWeight;
+    };
     return sortCoins(surviving.map((s) => s.coin)).sort(
       (a, b) =>
+        getWrComposite(b) - getWrComposite(a) ||
         getReleaseTier(b) - getReleaseTier(a) ||
-        (deltaMap.get(b.mint) ?? 0) - (deltaMap.get(a.mint) ?? 0) ||
         (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
     );
   }, [data?.newlyReleasedEntries, filterMode, dismissedMintSet, passesStrictFilter, sortCoins, adaptiveProfile]);
@@ -627,6 +681,34 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     const newMintSet = new Set(visibleNewlyReleasedEntries.map((c) => c.mint));
     return suggestedEntries.filter((c) => !newMintSet.has(c.mint));
   }, [suggestedEntries, visibleNewlyReleasedEntries]);
+
+  const allRawCandidates = useMemo(() => {
+    const map = new Map<string, EarlyWhaleEntryCoin>();
+    for (const c of [
+      ...(data?.newlyReleasedEntries ?? []),
+      ...(data?.followedEntries ?? []),
+      ...(data?.suggestedEntries ?? []),
+    ]) {
+      if (c?.mint && !map.has(c.mint)) {
+        map.set(c.mint, c);
+      }
+    }
+    return Array.from(map.values());
+  }, [data?.newlyReleasedEntries, data?.followedEntries, data?.suggestedEntries]);
+
+  const qualifiedNewlyReleased = useMemo(
+    () => visibleNewlyReleasedEntries.filter(passesStrictFilter),
+    [visibleNewlyReleasedEntries, passesStrictFilter]
+  );
+
+  const lastValidationAtRef = useRef<number>(0);
+  useEffect(() => {
+    if (allRawCandidates.length === 0) return;
+    const now = Date.now();
+    if (now - lastValidationAtRef.current < 5 * 60_000) return;
+    lastValidationAtRef.current = now;
+    runAndLogDualBrainValidation(allRawCandidates, 'std', true);
+  }, [allRawCandidates, data?.updatedAt]);
 
   const handleFollowAndRefresh = async (coin: EarlyWhaleEntryCoin) => {
     setFollowingAddr(coin.accumulatedByWhale.walletAddress);
@@ -1200,8 +1282,8 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 }`}
               >
                 Strict EV+ Filter (
-                {(data?.strictQualifiedCount ?? 0) +
-                  (data?.newlyReleasedStrictCount ?? visibleNewlyReleasedEntries.length)}
+                {visibleFollowedEntries.filter(passesStrictFilter).length +
+                  visibleNewlyReleasedEntries.filter(passesStrictFilter).length}
                 )
               </button>
               <button
@@ -1433,6 +1515,23 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                   {visibleNewlyReleasedEntries.length} passed strict filter
                 </span>
               </div>
+
+              <DualBrainDebatePanel
+                allCandidates={allRawCandidates}
+                qualifiedNewlyReleased={qualifiedNewlyReleased}
+                mode="std"
+                onInspectCoin={(coin) =>
+                  onOpenChart({
+                    mint: coin.mint,
+                    pairAddress: coin.pairAddress,
+                    symbol: coin.symbol,
+                    name: coin.name,
+                    priceUsd: coin.priceUsd,
+                    url: coin.url,
+                    chainId: coin.chainId,
+                  })
+                }
+              />
 
               {visibleNewlyReleasedEntries.length > 0 ? (
                 <div className="space-y-3">

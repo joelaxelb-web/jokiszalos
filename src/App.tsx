@@ -9,6 +9,12 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { AlertInboxDrawer } from './components/AlertInboxDrawer';
+import {
+  ALERT_INBOX_EVENT,
+  countUnreadAlertInbox,
+  pushAlertInboxItem,
+} from './utils/alertInbox';
 import type {
   AlertRuleConfig,
   AntiRugAuditCandidate,
@@ -78,6 +84,11 @@ import {
   type MobileTradeDestinationOption,
 } from './utils/solanaWallet';
 import { evaluateCoinExpectancyProfile } from './utils/expectancy';
+import {
+  buildAdaptiveProfile,
+  evaluateCoinWithAdaptiveLearning,
+} from './utils/adaptiveLearning';
+import { isTokenStrictlySlBanned } from './utils/systemBrain';
 import { playVolumeAlertChime } from './utils/sound';
 import { beginGlobalRefresh } from './utils/refreshFeedback';
 import { GlobalRefreshBar } from './components/GlobalRefreshBar';
@@ -2141,6 +2152,17 @@ export default function App() {
 
       const freqMode = alertConfig.frequencyMode ?? 'all';
       for (const token of latestTokens) {
+        if (
+          isTokenStrictlySlBanned({
+            mint: token.mint,
+            pairAddress: token.pairAddress,
+            symbol: token.symbol,
+            chainId: token.chainId,
+            marketCap: token.marketCap,
+          })
+        ) {
+          continue;
+        }
         const meetsFrequencyFilter =
           freqMode === 'vol_100k'
             ? token.volume5m >= 100_000 || token.volume1h >= 100_000
@@ -2229,6 +2251,18 @@ export default function App() {
       }
 
       if (newlyTriggered.length > 0) {
+        for (const ev of newlyTriggered) {
+          pushAlertInboxItem({
+            id: `vol:${ev.id}`,
+            kind: 'volume_spike',
+            symbol: ev.symbol,
+            mint: ev.mint,
+            chainId: ev.chainId || 'solana',
+            title: `${ev.symbol} · Volume Spike ${ev.spikeMultiplier.toFixed(1)}x`,
+            detail: ev.note || `5m move ${ev.priceChange5m >= 0 ? '+' : ''}${ev.priceChange5m.toFixed(1)}%`,
+            priceUsd: ev.priceUsd,
+          });
+        }
         setAlerts((prev) => [...newlyTriggered, ...prev].slice(0, 50));
         triggerNotificationEffects(newlyTriggered[0]);
       }
@@ -2836,8 +2870,12 @@ export default function App() {
       const cooldownMs = 3 * 60 * 1000;
       const toNotify: EarlyWhaleEntryCoin[] = [];
 
+      const liveBrainProfile = isTest ? null : buildAdaptiveProfile('std');
       for (const coin of entries) {
         if (!isTest) {
+          if (liveBrainProfile && !evaluateCoinWithAdaptiveLearning(coin, liveBrainProfile).allowed) {
+            continue;
+          }
           if (!(coin.liquidityUsd > 0 && coin.liquidityUsd < 50_000)) {
             continue;
           }
@@ -4100,6 +4138,17 @@ export default function App() {
             }
 
             if (
+              isTokenStrictlySlBanned({
+                mint: c.mint,
+                pairAddress: c.pairAddress,
+                symbol: c.symbol,
+                chainId: c.chainId,
+                marketCap: c.marketCap,
+              })
+            ) {
+              continue;
+            }
+            if (
               c.rugRiskLevel === 'Safe / Low' &&
               !c.devDumpDetected &&
               c.mintAuthorityRenounced &&
@@ -4151,6 +4200,18 @@ export default function App() {
           }
 
           if (newlyDetected.length > 0) {
+            for (const ev of newlyDetected) {
+              pushAlertInboxItem({
+                id: `whale:${ev.id}`,
+                kind: 'whale_repeat',
+                symbol: ev.symbol,
+                mint: ev.mint,
+                chainId: ev.chainId || 'solana',
+                title: `${ev.symbol} · Whale Repeat Buy`,
+                detail: ev.note || 'Repeated whale accumulation detected',
+                priceUsd: ev.priceUsd,
+              });
+            }
             setAlerts((prev) => [...newlyDetected, ...prev].slice(0, 60));
             const first = newlyDetected[0];
             setToastAlert(first);
@@ -4684,6 +4745,16 @@ export default function App() {
     triggerNotificationEffects(testEvent);
   };
 
+  const [alertInboxOpen, setAlertInboxOpen] = useState(false);
+  const [inboxUnreadCount, setInboxUnreadCount] = useState<number>(() => countUnreadAlertInbox());
+
+  useEffect(() => {
+    const syncInbox = () => setInboxUnreadCount(countUnreadAlertInbox());
+    syncInbox();
+    window.addEventListener(ALERT_INBOX_EVENT, syncInbox);
+    return () => window.removeEventListener(ALERT_INBOX_EVENT, syncInbox);
+  }, []);
+
   const unreadAlertsCount = useMemo(
     () => alerts.filter((a) => !a.read).length,
     [alerts]
@@ -5058,8 +5129,26 @@ export default function App() {
             ))}
           </nav>
 
-          {/* Zone 3: Official X Link + Primary Wallet Action (Top-Right Corner) */}
+          {/* Zone 3: Alert Inbox + Official X Link + Primary Wallet Action (Top-Right Corner) */}
           <div className="shrink-0 flex items-center gap-2 sm:gap-2.5 max-w-full">
+            <button
+              type="button"
+              onClick={() => setAlertInboxOpen(true)}
+              aria-label={`Open Alert Inbox${inboxUnreadCount > 0 ? ` (${inboxUnreadCount} unread)` : ''}`}
+              title="Alert Inbox (TP/SL, Signals & Market Alerts)"
+              className={`relative inline-flex h-9 w-9 items-center justify-center rounded-md border transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2DE2B1] ${
+                holidayTheme === 'moonlit_night'
+                  ? 'border-indigo-200/30 bg-[#1C2454]/85 text-indigo-100 hover:border-amber-200/60 hover:bg-[#27316E] hover:text-white'
+                  : 'border-white/15 bg-[#10192B] text-slate-200 hover:border-[#2DE2B1]/60 hover:bg-[#15223B] hover:text-white'
+              }`}
+            >
+              <Bell className="h-4 w-4" />
+              {inboxUnreadCount > 0 && (
+                <span className="absolute -right-1 -top-1 inline-flex min-w-[16px] h-4 items-center justify-center rounded-full bg-cyan-400 px-1 font-mono text-[9px] font-bold text-[#090D16] tabular-nums">
+                  {inboxUnreadCount > 99 ? '99' : inboxUnreadCount}
+                </span>
+              )}
+            </button>
             <a
               href={QUENVORA_X_URL}
               target="_blank"
@@ -6589,6 +6678,11 @@ export default function App() {
           </div>
         </div>
       )}
+      <AlertInboxDrawer
+        open={alertInboxOpen}
+        onClose={() => setAlertInboxOpen(false)}
+        onOpenAlertsPage={() => setActiveView('alerts')}
+      />
     </div>
   );
 }

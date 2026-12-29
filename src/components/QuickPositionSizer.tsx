@@ -63,6 +63,17 @@ export const QuickPositionSizer: React.FC<QuickPositionSizerProps> = React.memo(
       const tp2ProfitUsd = positionUsd * ((safeTp2 - entryPriceUsd) / entryPriceUsd);
       const rrTp1 = maxLossUsd > 0 ? tp1ProfitUsd / maxLossUsd : 0;
       const poolSharePct = liquidityUsd > 0 ? (positionUsd / liquidityUsd) * 100 : 0;
+      // Constant-product AMM reserve approximation: half of total TVL is quote-side liquidity
+      const quoteReserveUsd = liquidityUsd > 0 ? liquidityUsd / 2 : 0;
+      const estBuyImpactPct =
+        quoteReserveUsd > 0 ? (positionUsd / (quoteReserveUsd + positionUsd)) * 100 : 0;
+      const dexFeePct = 0.3;
+      const estRoundTripSlipPct =
+        quoteReserveUsd > 0 ? estBuyImpactPct * 2 + dexFeePct * 2 : 0;
+      const maxSizeFor1PctImpactUsd =
+        quoteReserveUsd > 0 ? (quoteReserveUsd * 0.01) / 0.99 : 0;
+      const slippageTone: 'safe' | 'warn' | 'high' =
+        estBuyImpactPct >= 3 ? 'high' : estBuyImpactPct >= 1 ? 'warn' : 'safe';
 
       return {
         slDistancePct,
@@ -73,6 +84,10 @@ export const QuickPositionSizer: React.FC<QuickPositionSizerProps> = React.memo(
         tp2ProfitUsd,
         rrTp1,
         poolSharePct,
+        estBuyImpactPct,
+        estRoundTripSlipPct,
+        maxSizeFor1PctImpactUsd,
+        slippageTone,
       };
     }, [accountUsd, riskPct, entryPriceUsd, stopLossPriceUsd, tp1PriceUsd, tp2PriceUsd, liquidityUsd]);
 
@@ -100,7 +115,7 @@ export const QuickPositionSizer: React.FC<QuickPositionSizerProps> = React.memo(
           }`}
         >
           <Calculator className="h-3 w-3 shrink-0" />
-          <span>{open ? 'Hide Risk Size' : 'Risk Size Helper'}</span>
+          <span>{open ? 'Hide Risk & Slippage' : 'Risk & Slippage'}</span>
         </button>
 
         {open && calc && (
@@ -152,10 +167,70 @@ export const QuickPositionSizer: React.FC<QuickPositionSizerProps> = React.memo(
               </div>
             </div>
 
-            {calc.poolSharePct > 3 && (
-              <p className="font-sans text-[10px] text-amber-300">
-                Heads up: suggested size is {calc.poolSharePct.toFixed(1)}% of pool liquidity — consider scaling in smaller to lower slippage.
-              </p>
+            {liquidityUsd > 0 && (
+              <div className="rounded-md border border-slate-800/90 bg-[#090D16] p-2.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                  <span className="font-sans uppercase tracking-wider text-slate-400">
+                    Liquidity Impact &amp; Slippage
+                  </span>
+                  <span
+                    className={
+                      calc.slippageTone === 'high'
+                        ? 'font-semibold text-rose-300'
+                        : calc.slippageTone === 'warn'
+                        ? 'font-semibold text-amber-300'
+                        : 'font-semibold text-emerald-300'
+                    }
+                  >
+                    {calc.slippageTone === 'high'
+                      ? 'High Slippage'
+                      : calc.slippageTone === 'warn'
+                      ? 'Moderate Impact'
+                      : 'Low Impact'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  <div>
+                    <span className="block font-sans text-[10px] text-slate-500">Buy Impact</span>
+                    <strong
+                      className={
+                        calc.slippageTone === 'high'
+                          ? 'text-rose-300'
+                          : calc.slippageTone === 'warn'
+                          ? 'text-amber-300'
+                          : 'text-emerald-300'
+                      }
+                    >
+                      ~{calc.estBuyImpactPct.toFixed(2)}%
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block font-sans text-[10px] text-slate-500">Est. Round-Trip</span>
+                    <strong className="text-slate-200">~{calc.estRoundTripSlipPct.toFixed(2)}%</strong>
+                  </div>
+                  <div>
+                    <span className="block font-sans text-[10px] text-slate-500">Max ≤1% Impact</span>
+                    <strong className="text-cyan-300">{formatCompactUsd(calc.maxSizeFor1PctImpactUsd)}</strong>
+                  </div>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className={`h-full transition-all ${
+                      calc.slippageTone === 'high'
+                        ? 'bg-rose-400'
+                        : calc.slippageTone === 'warn'
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.max(4, (calc.estBuyImpactPct / 5) * 100))}%` }}
+                  />
+                </div>
+                {calc.estBuyImpactPct >= 1 && (
+                  <p className="font-sans text-[10px] text-amber-300">
+                    Entry is {calc.poolSharePct.toFixed(1)}% of pool TVL ({formatCompactUsd(liquidityUsd)}). Split orders near {formatCompactUsd(calc.maxSizeFor1PctImpactUsd)} per tranche to keep slippage low.
+                  </p>
+                )}
+              </div>
             )}
           </div>
         )}

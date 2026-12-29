@@ -167,6 +167,67 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
       return points;
     }, [chainSignals]);
 
+    const drawdownCurve = useMemo(() => {
+      const decided = chainSignals
+        .filter(
+          (s) => s.outcome === 'tp1_hit' || s.outcome === 'tp2_hit' || s.outcome === 'sl_hit'
+        )
+        .slice()
+        .sort((a, b) => (a.closedAt ?? a.recordedAt) - (b.closedAt ?? b.recordedAt));
+      let equity = 0;
+      let peak = 0;
+      let worstDd = 0;
+      const points = decided.map((sig, idx) => {
+        equity += sig.roiPct;
+        if (equity > peak) peak = equity;
+        const dd = equity - peak; // <= 0
+        if (dd < worstDd) worstDd = dd;
+        return { idx: idx + 1, dd, equity };
+      });
+      return { points, worstDd };
+    }, [chainSignals]);
+
+    const bestHourBlocks = useMemo(() => {
+      const buckets = [
+        { label: '00–04', start: 0, end: 4, wins: 0, losses: 0, roiSum: 0, count: 0 },
+        { label: '04–08', start: 4, end: 8, wins: 0, losses: 0, roiSum: 0, count: 0 },
+        { label: '08–12', start: 8, end: 12, wins: 0, losses: 0, roiSum: 0, count: 0 },
+        { label: '12–16', start: 12, end: 16, wins: 0, losses: 0, roiSum: 0, count: 0 },
+        { label: '16–20', start: 16, end: 20, wins: 0, losses: 0, roiSum: 0, count: 0 },
+        { label: '20–24', start: 20, end: 24, wins: 0, losses: 0, roiSum: 0, count: 0 },
+      ];
+      for (const s of chainSignals) {
+        if (s.outcome !== 'tp1_hit' && s.outcome !== 'tp2_hit' && s.outcome !== 'sl_hit') continue;
+        const hour = new Date(s.recordedAt).getHours();
+        const b = buckets.find((x) => hour >= x.start && hour < x.end) ?? buckets[0];
+        b.count += 1;
+        b.roiSum += s.roiPct;
+        if (s.outcome === 'tp1_hit' || s.outcome === 'tp2_hit') b.wins += 1;
+        else b.losses += 1;
+      }
+      const populated = buckets.filter((b) => b.count > 0);
+      let bestLabel: string | null = null;
+      let bestScore = -Infinity;
+      for (const b of populated) {
+        const wr = (b.wins / b.count) * 100;
+        const avgRoi = b.roiSum / b.count;
+        const score = wr * 0.6 + avgRoi * 1.2 + Math.min(3, b.count) * 4;
+        if (score > bestScore) {
+          bestScore = score;
+          bestLabel = b.label;
+        }
+      }
+      return {
+        buckets: buckets.map((b) => ({
+          ...b,
+          wr: b.count > 0 ? (b.wins / b.count) * 100 : 0,
+          avgRoi: b.count > 0 ? b.roiSum / b.count : 0,
+        })),
+        totalDecided: populated.reduce((acc, b) => acc + b.count, 0),
+        bestLabel,
+      };
+    }, [chainSignals]);
+
     const visibleSignals = useMemo(() => {
       if (statusFilter === 'active') {
         return chainSignals.filter((s) => s.outcome === 'active' || s.outcome === 'tp1_hit');
@@ -211,6 +272,24 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
         ? `${trendLinePath} L${trendCoords[trendCoords.length - 1].x.toFixed(1)},${(chartH - padY).toFixed(1)} L${trendCoords[0].x.toFixed(1)},${(chartH - padY).toFixed(1)} Z`
         : '';
     const gradId = `wr-grad-${mode}`;
+    const ddGradId = `dd-grad-${mode}`;
+    const ddMaxDepth = Math.max(10, Math.abs(drawdownCurve.worstDd));
+    const ddCoords =
+      drawdownCurve.points.length >= 2
+        ? drawdownCurve.points.map((pt, i) => {
+            const x = padX + (i / (drawdownCurve.points.length - 1)) * (chartW - padX * 2);
+            const y = padY + (Math.abs(pt.dd) / ddMaxDepth) * (chartH - padY * 2);
+            return { x, y, dd: pt.dd };
+          })
+        : [];
+    const ddLinePath =
+      ddCoords.length >= 2
+        ? ddCoords.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
+        : '';
+    const ddAreaPath =
+      ddCoords.length >= 2
+        ? `M${ddCoords[0].x.toFixed(1)},${padY} ${ddCoords.map((p) => `L${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')} L${ddCoords[ddCoords.length - 1].x.toFixed(1)},${padY} Z`
+        : '';
 
     return (
       <div className="rounded-xl border border-slate-800 bg-[#090D16] p-3.5 sm:p-4 space-y-3">
@@ -388,6 +467,118 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
                 fill={trendIsStrong ? '#34d399' : '#fb7185'}
               />
             </svg>
+          </div>
+        )}
+
+        {(drawdownCurve.points.length >= 2 || bestHourBlocks.totalDecided >= 2) && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {drawdownCurve.points.length >= 2 && (
+              <div className="rounded-lg border border-slate-800/80 bg-[#0F1623] px-3 py-2 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] tabular-nums">
+                  <span className="uppercase tracking-wider text-slate-400">
+                    Drawdown Curve
+                  </span>
+                  <span className="text-slate-400">
+                    Max DD{' '}
+                    <strong className={drawdownCurve.worstDd < 0 ? 'text-rose-300' : 'text-emerald-300'}>
+                      {drawdownCurve.worstDd.toFixed(1)}%
+                    </strong>
+                  </span>
+                </div>
+                <svg
+                  viewBox={`0 0 ${chartW} ${chartH}`}
+                  preserveAspectRatio="none"
+                  className="h-14 w-full overflow-visible"
+                  role="img"
+                  aria-label={`Cumulative drawdown curve with max drawdown ${drawdownCurve.worstDd.toFixed(1)} percent`}
+                >
+                  <defs>
+                    <linearGradient id={ddGradId} x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#fb7185" stopOpacity="0.06" />
+                      <stop offset="100%" stopColor="#fb7185" stopOpacity="0.34" />
+                    </linearGradient>
+                  </defs>
+                  <line
+                    x1={padX}
+                    y1={padY}
+                    x2={chartW - padX}
+                    y2={padY}
+                    stroke="#475569"
+                    strokeWidth="1"
+                    strokeDasharray="3 3"
+                  />
+                  <path d={ddAreaPath} fill={`url(#${ddGradId})`} />
+                  <path
+                    d={ddLinePath}
+                    fill="none"
+                    stroke="#fb7185"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                  <circle
+                    cx={ddCoords[ddCoords.length - 1].x}
+                    cy={ddCoords[ddCoords.length - 1].y}
+                    r="3"
+                    fill="#fb7185"
+                  />
+                </svg>
+              </div>
+            )}
+
+            {bestHourBlocks.totalDecided >= 2 && (
+              <div className="rounded-lg border border-slate-800/80 bg-[#0F1623] px-3 py-2 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] tabular-nums">
+                  <span className="uppercase tracking-wider text-slate-400">
+                    Best Trading Hours (Local)
+                  </span>
+                  {bestHourBlocks.bestLabel && (
+                    <span className="text-emerald-300 font-semibold">
+                      Top: {bestHourBlocks.bestLabel}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-6 gap-1.5 items-end pt-1">
+                  {bestHourBlocks.buckets.map((b) => {
+                    const isBest = b.count > 0 && b.label === bestHourBlocks.bestLabel;
+                    const barHeightPct = b.count > 0 ? Math.max(14, b.wr) : 6;
+                    return (
+                      <div key={b.label} className="flex flex-col items-center gap-1 min-w-0">
+                        <div className="flex h-10 w-full items-end justify-center rounded bg-[#090D16] p-0.5">
+                          <div
+                            title={
+                              b.count > 0
+                                ? `${b.label}: ${b.wr.toFixed(0)}% WR (${b.wins}W/${b.losses}L) · Avg ${formatSignedPct(b.avgRoi)}`
+                                : `${b.label}: No closed signals`
+                            }
+                            style={{ height: `${barHeightPct}%` }}
+                            className={`w-full rounded-sm transition-all ${
+                              b.count === 0
+                                ? 'bg-slate-800'
+                                : isBest
+                                ? 'bg-emerald-400'
+                                : b.wr >= 50
+                                ? 'bg-cyan-400/80'
+                                : 'bg-rose-400/80'
+                            }`}
+                          />
+                        </div>
+                        <span
+                          className={`font-mono text-[9px] tabular-nums leading-none ${
+                            isBest ? 'text-emerald-300 font-semibold' : 'text-slate-500'
+                          }`}
+                        >
+                          {b.label.slice(0, 2)}h
+                        </span>
+                        <span className="font-mono text-[8.5px] tabular-nums leading-none text-slate-400">
+                          {b.count > 0 ? `${Math.round(b.wr)}%` : '—'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
 

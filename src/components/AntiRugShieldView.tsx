@@ -31,6 +31,8 @@ import {
   shortenAddress,
 } from '../utils/solanaWallet';
 import { evaluateCoinExpectancyProfile } from '../utils/expectancy';
+import { ADAPTIVE_UPDATE_EVENT } from '../utils/adaptiveLearning';
+import { evaluateCandidateWithSystemBrain } from '../utils/systemBrain';
 import { DismissedCoinsManager } from './DismissedCoinsManager';
 
 interface AntiRugShieldViewProps {
@@ -101,41 +103,67 @@ export const AntiRugShieldView: React.FC<AntiRugShieldViewProps> = ({
     }
   }, [candidates, selectedMint]);
 
+  const [brainTick, setBrainTick] = useState(0);
+  useEffect(() => {
+    const onBrainUpdate = () => setBrainTick((n) => n + 1);
+    window.addEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+    return () => window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onBrainUpdate);
+  }, []);
+
   const dismissedMintSet = useMemo(
     () => new Set(dismissedCoins.map((c) => c.mint)),
     [dismissedCoins]
   );
 
   const filteredCandidates = useMemo(() => {
-    return candidates.filter((c) => {
-      if (dismissedMintSet.has(c.mint)) return false;
-      if (filter === 'safe') return c.rugRiskLevel === 'Safe / Low' && !c.devDumpDetected;
-      if (filter === 'whale_repeat') return c.repeatProfitWhaleCount >= 1 && !c.devDumpDetected;
-      if (filter === 'danger') return c.rugRiskLevel === 'High Risk / Dump' || c.devDumpDetected;
-      return true;
-    });
-  }, [candidates, dismissedMintSet, filter]);
+    void brainTick;
+    const scored: Array<{ c: AntiRugAuditCandidate; delta: number }> = [];
+    for (const c of candidates) {
+      if (dismissedMintSet.has(c.mint)) continue;
+      if (filter === 'safe' && !(c.rugRiskLevel === 'Safe / Low' && !c.devDumpDetected)) continue;
+      if (filter === 'whale_repeat' && !(c.repeatProfitWhaleCount >= 1 && !c.devDumpDetected)) continue;
+      if (filter === 'danger' && !(c.rugRiskLevel === 'High Risk / Dump' || c.devDumpDetected)) continue;
+      if (filter !== 'danger') {
+        const ev = evaluateCandidateWithSystemBrain({
+          mint: c.mint,
+          pairAddress: c.pairAddress,
+          symbol: c.symbol,
+          chainId: c.chainId,
+          liquidityUsd: c.liquidityUsd,
+          marketCap: c.marketCap,
+          priceChange5m: c.priceChange5m,
+          buyRatio5m: c.buyPressurePct,
+          safetyScore: c.rugSafetyScore,
+          top10HoldersPct: c.top10HoldersPct,
+          expectedPct: c.expectancy?.expectedPct,
+          profitFactor: c.expectancy?.profitFactor,
+        });
+        if (ev.blocked) continue;
+        scored.push({ c, delta: ev.scoreDelta });
+      } else {
+        scored.push({ c, delta: 0 });
+      }
+    }
+    return scored
+      .sort((a, b) =>
+        filter === 'danger' ? 0 : b.c.rugSafetyScore + b.delta - (a.c.rugSafetyScore + a.delta)
+      )
+      .map((s) => s.c);
+  }, [candidates, dismissedMintSet, filter, brainTick]);
 
   const activeCandidate = useMemo(() => {
-    const fromFiltered = filteredCandidates.find((c) => c.mint === selectedMint);
-    if (fromFiltered) return fromFiltered;
-    if (dismissedMintSet.size > 0) return filteredCandidates[0] ?? null;
-    return (
-      candidates.find((c) => c.mint === selectedMint) ??
-      filteredCandidates[0] ??
-      candidates[0] ??
-      null
-    );
-  }, [candidates, filteredCandidates, selectedMint, dismissedMintSet.size]);
+    return filteredCandidates.find((c) => c.mint === selectedMint) ?? filteredCandidates[0] ?? null;
+  }, [filteredCandidates, selectedMint]);
 
   const summary = useMemo(() => {
-    const safeCount = candidates.filter(
+    const safePool = filter === 'danger' ? candidates : filteredCandidates;
+    const safeCount = safePool.filter(
       (c) => c.rugRiskLevel === 'Safe / Low' && !c.devDumpDetected
     ).length;
     const dumpBlockedCount = candidates.filter(
       (c) => c.devDumpDetected || c.rugRiskLevel === 'High Risk / Dump'
     ).length;
-    const repeatWhaleSignals = candidates.filter(
+    const repeatWhaleSignals = safePool.filter(
       (c) => c.repeatProfitWhaleCount >= 1 && !c.devDumpDetected
     ).length;
     const avgBuyPressure =
@@ -148,7 +176,7 @@ export const AntiRugShieldView: React.FC<AntiRugShieldViewProps> = ({
       repeatWhaleSignals,
       avgBuyPressure,
     };
-  }, [candidates]);
+  }, [candidates, filteredCandidates, filter]);
 
   const handleInspectMintSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
