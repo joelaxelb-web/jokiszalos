@@ -13,7 +13,6 @@ import {
   type StrategyCritiqueAdjustments,
   type ValidationAuditReport,
 } from './counterBrain';
-import { pushAlertInboxItem } from './alertInbox';
 
 const BRAIN_STORAGE_KEY = 'quenvora_system_brain_v1';
 const REPEAT_SL_COOLDOWN_MS = 48 * 3_600_000;
@@ -1161,7 +1160,7 @@ function findMatchingOneStrikeLock(featSet: Set<string>, state: SystemBrainState
 export function runAndLogDualBrainValidation(
   coins: EarlyWhaleEntryCoin[],
   mode: ConstitutionMode = 'std',
-  logToInbox = true
+  _silentFlag = false
 ): ValidationAuditReport {
   const state = loadSystemBrain();
   const rawAdj = getDualBrainStrategyAdjustments(mode);
@@ -1222,67 +1221,5 @@ export function runAndLogDualBrainValidation(
     candidates,
   });
 
-  if (logToInbox && typeof window !== 'undefined') {
-    const bucket6h = Math.floor(Date.now() / (6 * 3_600_000));
-    // Log up to top 5 critical/new verdicts per 6h bucket so inbox stays crisp & noise-free
-    for (const v of report.verdicts.slice(0, 5)) {
-      pushAlertInboxItem({
-        id: `${v.id}:${bucket6h}`,
-        kind: 'judge_verdict',
-        symbol: v.symbol,
-        mint: v.mint || '',
-        chainId: v.chainId,
-        title: v.title,
-        detail: v.detail,
-        createdAt: v.timestamp,
-      });
-    }
-  }
-
   return report;
-}
-
-export function getLocalDualBrainPanelData() {
-  const state = loadSystemBrain();
-  const c = state.consensus ?? createEmptyConsensus();
-  const activeCooldowns = Object.values(state.slCooldowns ?? {}).filter(
-    (e) => e && e.expiresAt > Date.now()
-  );
-  const oneStrikeList = Object.values(c.oneStrikeLocks ?? {})
-    .filter((e) => e && e.expiresAt > Date.now())
-    .sort((a, b) => b.lockedAt - a.lockedAt);
-  const remoteStrikes = (state.serverSyncSnapshot?.oneStrikeSigs ?? []).filter(
-    (e) => e && e.exp > Date.now()
-  );
-  const mergedStrikeCount = new Set([
-    ...oneStrikeList.map((e) => e.signature),
-    ...remoteStrikes.map((e) => e.sig),
-  ]).size;
-
-  const forgottenCount = new Set([
-    ...Object.keys(c.forgottenMints ?? {}),
-    ...(state.serverSyncSnapshot?.forgetMints ?? []).map((e) => e.k),
-  ]).size;
-
-  return {
-    round: Math.max(c.lastRound?.round ?? 0, state.serverSyncSnapshot?.gen ?? 0),
-    updatedAt: Math.max(c.updatedAt ?? 0, state.serverSyncSnapshot?.ts ?? 0),
-    observations: Math.max(state.observations.length, state.serverSyncSnapshot?.obsCount ?? 0),
-    wins: state.totalWins,
-    losses: state.totalLosses,
-    posture: c.lastRound?.consensusPosture ?? 'balanced',
-    constitutionIntact: c.lastRound?.constitutionIntact ?? true,
-    activeSlBanCount: activeCooldowns.length,
-    forgottenCount,
-    oneStrikeCount: mergedStrikeCount,
-    oneStrikeList: oneStrikeList.slice(0, 8),
-    counterVetoCount: Math.max(
-      Object.keys(c.counterVetoes ?? {}).length,
-      state.serverSyncSnapshot?.vetoSigs?.length ?? 0
-    ),
-    judgeRemindersCount: c.lastRound?.judgeRemindersCount ?? 0,
-    judgeBlockedCount: c.lastRound?.judgeViolationsBlockedCount ?? 0,
-    exchanges: c.lastRound?.topExchanges ?? [],
-    adjustments: getDualBrainStrategyAdjustments('std'),
-  };
 }

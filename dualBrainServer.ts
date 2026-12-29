@@ -889,60 +889,6 @@ export function mountDualBrainDaemon(app: Express): void {
     return res.json(snapshot);
   });
 
-  // Live Dual-Brain debate readout for the interactive Dual-Brain panel (no raw secrets/formulas)
-  app.get('/api/internal/qv-debate', (_req: Request, res: Response) => {
-    const v = getVault();
-    const now = Date.now();
-    pruneCooldowns(v, now);
-    const activeWins = v.observations.filter((o) => o.outcome === 'win').length;
-    const activeLosses = v.observations.filter((o) => o.outcome === 'loss').length;
-    const oneStrikeList = Object.values(v.consensus.oneStrikeLocks ?? {})
-      .filter((e) => e && e.expiresAt > now)
-      .sort((a, b) => b.lockedAt - a.lockedAt)
-      .slice(0, 10)
-      .map((e) => ({
-        signature: e.signature,
-        symbol: e.symbol,
-        chainId: e.chainId,
-        roiPct: e.roiPct,
-        drawdownPct: e.drawdownPct,
-        lockedAt: e.lockedAt,
-      }));
-    const openTrackedCount = Object.values(v.trackedSignals).filter(
-      (s) => s.outcome === 'active' || s.outcome === 'tp1_hit'
-    ).length;
-
-    return res.json({
-      round: v.consensus.generation,
-      updatedAt: v.consensus.updatedAt,
-      lastCycleAt: v.lastCycleAt,
-      observations: v.observations.length,
-      wins: activeWins,
-      losses: activeLosses,
-      openTrackedCount,
-      posture: v.consensus.lastRound?.consensusPosture ?? 'balanced',
-      constitutionIntact: v.consensus.lastRound?.constitutionIntact ?? true,
-      activeSlBanCount: Object.keys(v.slCooldowns).length,
-      forgottenCount: Object.keys(v.consensus.forgottenMints ?? {}).length,
-      oneStrikeCount: Object.keys(v.consensus.oneStrikeLocks ?? {}).length,
-      oneStrikeList,
-      counterVetoCount: Object.keys(v.consensus.counterVetoes ?? {}).length,
-      judgeRemindersCount: v.consensus.lastRound?.judgeRemindersCount ?? 0,
-      judgeBlockedCount: v.consensus.lastRound?.judgeViolationsBlockedCount ?? 0,
-      exchanges: v.consensus.lastRound?.topExchanges ?? [],
-      adjustments: v.consensus.strategyAdjustments,
-      recentRounds: v.debateHistory.slice(0, 8).map((r) => ({
-        round: r.round,
-        timestamp: r.timestamp,
-        posture: r.consensusPosture,
-        challenges: r.brain2ChallengeCount,
-        judgeBlocked: r.judgeViolationsBlockedCount,
-        oneStrikeAdded: r.oneStrikeAddedCount ?? 0,
-        constitutionIntact: r.constitutionIntact,
-      })),
-    });
-  });
-
   if (daemonStarted) return;
   daemonStarted = true;
 

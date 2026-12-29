@@ -61,7 +61,6 @@ import {
   isTokenStrictlySlBanned,
   runAndLogDualBrainValidation,
 } from '../utils/systemBrain';
-import { DualBrainDebatePanel } from './DualBrainDebatePanel';
 
 interface EarlyWhaleEntryDashboardProps {
   selectedChain?: PumpFunChainId;
@@ -696,18 +695,13 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     return Array.from(map.values());
   }, [data?.newlyReleasedEntries, data?.followedEntries, data?.suggestedEntries]);
 
-  const qualifiedNewlyReleased = useMemo(
-    () => visibleNewlyReleasedEntries.filter(passesStrictFilter),
-    [visibleNewlyReleasedEntries, passesStrictFilter]
-  );
-
   const lastValidationAtRef = useRef<number>(0);
   useEffect(() => {
     if (allRawCandidates.length === 0) return;
     const now = Date.now();
     if (now - lastValidationAtRef.current < 5 * 60_000) return;
     lastValidationAtRef.current = now;
-    runAndLogDualBrainValidation(allRawCandidates, 'std', true);
+    runAndLogDualBrainValidation(allRawCandidates, 'std', false);
   }, [allRawCandidates, data?.updatedAt]);
 
   const handleFollowAndRefresh = async (coin: EarlyWhaleEntryCoin) => {
@@ -1515,23 +1509,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                   {visibleNewlyReleasedEntries.length} passed strict filter
                 </span>
               </div>
-
-              <DualBrainDebatePanel
-                allCandidates={allRawCandidates}
-                qualifiedNewlyReleased={qualifiedNewlyReleased}
-                mode="std"
-                onInspectCoin={(coin) =>
-                  onOpenChart({
-                    mint: coin.mint,
-                    pairAddress: coin.pairAddress,
-                    symbol: coin.symbol,
-                    name: coin.name,
-                    priceUsd: coin.priceUsd,
-                    url: coin.url,
-                    chainId: coin.chainId,
-                  })
-                }
-              />
 
               {visibleNewlyReleasedEntries.length > 0 ? (
                 <div className="space-y-3">
