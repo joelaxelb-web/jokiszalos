@@ -1424,7 +1424,13 @@ export function runDualBrainDebate(params: {
     judgeViolationsBlockedCount,
     constitutionIntact,
     consensusPosture,
-    topExchanges: exchanges.sort((a, b) => b.severity - a.severity).slice(0, 14),
+    topExchanges: exchanges
+      .sort((a, b) => {
+        const aPin = a.id.startsWith('judge:exhaust:') || a.id.startsWith('judge:policy:') ? 1 : 0;
+        const bPin = b.id.startsWith('judge:exhaust:') || b.id.startsWith('judge:policy:') ? 1 : 0;
+        return bPin - aPin || b.severity - a.severity;
+      })
+      .slice(0, 14),
   };
 
   return {
