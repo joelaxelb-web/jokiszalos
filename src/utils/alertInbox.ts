@@ -6,7 +6,8 @@ export type AlertInboxKind =
   | 'strict_signal'
   | 'whale_repeat'
   | 'volume_spike'
-  | 'price_target';
+  | 'price_target'
+  | 'judge_verdict';
 
 export interface AlertInboxItem {
   id: string;
@@ -41,8 +42,7 @@ export function loadAlertInbox(): AlertInboxItem[] {
         Boolean(x) &&
         typeof x === 'object' &&
         typeof (x as AlertInboxItem).id === 'string' &&
-        typeof (x as AlertInboxItem).symbol === 'string' &&
-        (x as { kind?: string }).kind !== 'judge_verdict'
+        typeof (x as AlertInboxItem).symbol === 'string'
     );
   } catch {
     return [];

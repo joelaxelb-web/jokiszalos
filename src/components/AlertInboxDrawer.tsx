@@ -3,6 +3,7 @@ import {
   Bell,
   CheckCheck,
   ExternalLink,
+  Gavel,
   Sparkles,
   Trash2,
   TrendingDown,
@@ -28,7 +29,7 @@ interface AlertInboxDrawerProps {
   onOpenAlertsPage?: () => void;
 }
 
-type InboxFilter = 'all' | 'tpsl' | 'signals' | 'market';
+type InboxFilter = 'all' | 'tpsl' | 'signals' | 'judge' | 'market';
 
 function formatRelativeTime(ts: number): string {
   const diffSec = Math.max(1, Math.floor((Date.now() - ts) / 1000));
@@ -74,6 +75,13 @@ function getKindMeta(kind: AlertInboxKind): {
       accent: 'border-violet-500/40 bg-violet-500/12 text-violet-200',
     };
   }
+  if (kind === 'judge_verdict') {
+    return {
+      icon: <Gavel className="h-3.5 w-3.5 text-amber-300" />,
+      badge: 'JUDGE',
+      accent: 'border-amber-500/45 bg-amber-500/15 text-amber-200',
+    };
+  }
   return {
     icon: <Bell className="h-3.5 w-3.5 text-amber-300" />,
     badge: kind === 'price_target' ? 'TARGET' : 'VOLUME',
@@ -110,6 +118,7 @@ export const AlertInboxDrawer: React.FC<AlertInboxDrawerProps> = ({
   const filtered = useMemo(() => {
     if (filter === 'tpsl') return items.filter((i) => i.kind === 'tp_hit' || i.kind === 'sl_hit');
     if (filter === 'signals') return items.filter((i) => i.kind === 'strict_signal');
+    if (filter === 'judge') return items.filter((i) => i.kind === 'judge_verdict');
     if (filter === 'market') {
       return items.filter(
         (i) => i.kind === 'whale_repeat' || i.kind === 'volume_spike' || i.kind === 'price_target'
@@ -184,6 +193,7 @@ export const AlertInboxDrawer: React.FC<AlertInboxDrawerProps> = ({
               { id: 'all', label: `All (${items.length})` },
               { id: 'tpsl', label: 'TP / SL' },
               { id: 'signals', label: 'Signals' },
+              { id: 'judge', label: 'Judge' },
               { id: 'market', label: 'Market' },
             ] as Array<{ id: InboxFilter; label: string }>
           ).map((tab) => (

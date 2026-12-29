@@ -13,6 +13,7 @@ import {
   type StrategyCritiqueAdjustments,
   type ValidationAuditReport,
 } from './counterBrain';
+import { pushAlertInboxItem } from './alertInbox';
 
 const BRAIN_STORAGE_KEY = 'quenvora_system_brain_v1';
 const REPEAT_SL_COOLDOWN_MS = 48 * 3_600_000;
@@ -1160,7 +1161,7 @@ function findMatchingOneStrikeLock(featSet: Set<string>, state: SystemBrainState
 export function runAndLogDualBrainValidation(
   coins: EarlyWhaleEntryCoin[],
   mode: ConstitutionMode = 'std',
-  _silentFlag = false
+  logToInbox = true
 ): ValidationAuditReport {
   const state = loadSystemBrain();
   const rawAdj = getDualBrainStrategyAdjustments(mode);
@@ -1220,6 +1221,22 @@ export function runAndLogDualBrainValidation(
     adjustments: rawAdj,
     candidates,
   });
+
+  if (logToInbox && typeof window !== 'undefined') {
+    const bucket6h = Math.floor(Date.now() / (6 * 3_600_000));
+    for (const v of report.verdicts.slice(0, 5)) {
+      pushAlertInboxItem({
+        id: `${v.id}:${bucket6h}`,
+        kind: 'judge_verdict',
+        symbol: v.symbol,
+        mint: v.mint || '',
+        chainId: v.chainId,
+        title: v.title,
+        detail: v.detail,
+        createdAt: v.timestamp,
+      });
+    }
+  }
 
   return report;
 }

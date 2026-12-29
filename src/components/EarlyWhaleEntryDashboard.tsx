@@ -701,7 +701,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     const now = Date.now();
     if (now - lastValidationAtRef.current < 5 * 60_000) return;
     lastValidationAtRef.current = now;
-    runAndLogDualBrainValidation(allRawCandidates, 'std', false);
+    runAndLogDualBrainValidation(allRawCandidates, 'std', true);
   }, [allRawCandidates, data?.updatedAt]);
 
   const handleFollowAndRefresh = async (coin: EarlyWhaleEntryCoin) => {
