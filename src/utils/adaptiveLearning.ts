@@ -6,12 +6,13 @@ import {
   type SignalMode,
 } from './signalHistory';
 import {
+  countPriorTradesForCoin,
   evaluateWithSystemBrain,
   getDualBrainStrategyAdjustments,
   getRealtimeOutcomeHeuristic,
   isTokenStrictlySlBanned,
 } from './systemBrain';
-import { judgeCandidateAgainstConstitution } from './counterBrain';
+import { assessChartContinuation, judgeCandidateAgainstConstitution } from './counterBrain';
 
 const ADAPTIVE_PREF_KEY = 'quenvora_adaptive_learning_v1';
 export const ADAPTIVE_UPDATE_EVENT = 'qv:adaptive-learning-updated';
@@ -573,6 +574,19 @@ export function evaluateCoinWithAdaptiveLearning(
   }
 
   // 0b) Constitutional Judge gate: foundational rules CANNOT be bypassed even if adaptive learning is toggled off
+  const priorTrades = countPriorTradesForCoin(coin.mint, coin.chainId);
+  const continuation = assessChartContinuation({
+    priceChange5m: coin.priceChange5m,
+    priceChange1h: coin.priceChange1h,
+    buyRatio5m: coin.buyRatio5m,
+    liquidityUsd: coin.liquidityUsd,
+    volume1h: coin.volume1h,
+    top10HoldersPct: coin.top10HoldersPct,
+    safetyScore: coin.rugSafetyScore,
+    trustScore: coin.whaleTrustScore,
+    devDumpDetected: coin.devDumpDetected,
+    priorTradeCount: priorTrades,
+  });
   const judgeVerdict = judgeCandidateAgainstConstitution({
     mode: profile.mode,
     mint: coin.mint,
@@ -588,6 +602,8 @@ export function evaluateCoinWithAdaptiveLearning(
     expectedPct: coin.expectancy?.expectedPct,
     profitFactor: coin.expectancy?.profitFactor,
     liquidityUsd: coin.liquidityUsd,
+    priorTradeCount: priorTrades,
+    chartSupportsContinuation: continuation.allowReentryAfterTwoTrades,
   });
   if (!judgeVerdict.compliant) {
     return {

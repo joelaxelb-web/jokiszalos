@@ -1,6 +1,7 @@
 import type { EarlyWhaleEntryCoin } from '../types/solana';
 import type { RecordedSignal } from './signalHistory';
 import {
+  assessChartContinuation,
   createEmptyConsensus,
   enforceConstitutionOnAdjustments,
   isCoinForgotten,
@@ -113,13 +114,16 @@ export interface GenericBrainCandidateInput {
   pairAgeHours?: number | null;
   pairCreatedAt?: number | null;
   priceChange5m?: number | null;
+  priceChange1h?: number | null;
   buyRatio5m?: number | null;
+  volume1h?: number | null;
   safetyScore?: number | null;
   trustScore?: number | null;
   top10HoldersPct?: number | null;
   expectedPct?: number | null;
   profitFactor?: number | null;
   solLpLockedPct?: number | null;
+  priorTradeCount?: number | null;
 }
 
 export interface RealtimeOutcomeHeuristic {
@@ -932,6 +936,23 @@ export function evaluateCandidateWithSystemBrain(
   }
 
   // 1c) Brain 2 Judge gate: foundational developer rules CANNOT be violated by Brain 1 or Brain 2
+  const priorTrades =
+    typeof input.priorTradeCount === 'number' && Number.isFinite(input.priorTradeCount)
+      ? input.priorTradeCount
+      : countPriorTradesForCoin(input.mint, input.chainId);
+  const continuation = assessChartContinuation({
+    priceChange5m: input.priceChange5m,
+    priceChange1h: input.priceChange1h,
+    buyRatio5m: input.buyRatio5m,
+    liquidityUsd: input.liquidityUsd,
+    volume1h: input.volume1h,
+    top10HoldersPct: input.top10HoldersPct,
+    safetyScore: input.safetyScore,
+    trustScore: input.trustScore,
+    devDumpDetected: input.devDumpDetected,
+    priorTradeCount: priorTrades,
+  });
+
   const judgeVerdict = judgeCandidateAgainstConstitution({
     mode: input.mode ?? 'std',
     mint: input.mint,
@@ -941,6 +962,8 @@ export function evaluateCandidateWithSystemBrain(
     mintAuthorityRenounced: input.mintAuthorityRenounced,
     freezeAuthorityDisabled: input.freezeAuthorityDisabled,
     devDumpDetected: input.devDumpDetected,
+    priorTradeCount: priorTrades,
+    chartSupportsContinuation: continuation.allowReentryAfterTwoTrades,
     ...(input.enforceStrictConstitution
       ? {
           riskLevel: input.riskLevel,
@@ -1107,11 +1130,42 @@ export function evaluateCandidateWithSystemBrain(
   };
 }
 
+export function countPriorTradesForCoin(mint?: string | null, chainId?: string | null): number {
+  const mk = normMint(mint || '');
+  if (!mk) return 0;
+  const ch = (chainId || 'solana').toLowerCase();
+  const state = loadSystemBrain();
+  const seenKeys = new Set<string>();
+  for (const obs of state.observations) {
+    if (normMint(obs.mint) === mk && (obs.chainId || 'solana').toLowerCase() === ch) {
+      seenKeys.add(obs.key.split(':')[0] || obs.key);
+    }
+  }
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem('quenvora_signal_history_v1');
+      if (raw) {
+        const list = JSON.parse(raw) as Array<{ id?: string; mint?: string; chainId?: string }>;
+        if (Array.isArray(list)) {
+          for (const s of list) {
+            if (normMint(s?.mint || '') === mk && (s?.chainId || 'solana').toLowerCase() === ch) {
+              seenKeys.add(s.id || `${ch}:${mk}:${seenKeys.size}`);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return seenKeys.size;
+}
+
 export function evaluateWithSystemBrain(
   coin: EarlyWhaleEntryCoin,
   mode: ConstitutionMode = 'std'
 ): BrainEvaluation {
-  return evaluateCandidateWithSystemBrain({
+  const base = evaluateCandidateWithSystemBrain({
     mode,
     enforceStrictConstitution: true,
     riskLevel: coin.riskLevel,
@@ -1127,7 +1181,9 @@ export function evaluateWithSystemBrain(
     pairAgeHours: coin.pairAgeHours,
     pairCreatedAt: coin.pairCreatedAt,
     priceChange5m: coin.priceChange5m,
+    priceChange1h: coin.priceChange1h,
     buyRatio5m: coin.buyRatio5m,
+    volume1h: coin.volume1h,
     safetyScore: coin.rugSafetyScore,
     trustScore: coin.whaleTrustScore,
     top10HoldersPct: coin.top10HoldersPct,
@@ -1135,6 +1191,21 @@ export function evaluateWithSystemBrain(
     profitFactor: coin.expectancy?.profitFactor,
     solLpLockedPct: coin.solLpLockedPct,
   });
+  if (base.blocked) return base;
+  // Subtle additive ranking preference for multi-chain charts with strong TP2 continuation odds
+  const cont = assessChartContinuation({
+    priceChange5m: coin.priceChange5m,
+    priceChange1h: coin.priceChange1h,
+    buyRatio5m: coin.buyRatio5m,
+    liquidityUsd: coin.liquidityUsd,
+    volume1h: coin.volume1h,
+    top10HoldersPct: coin.top10HoldersPct,
+    safetyScore: coin.rugSafetyScore,
+    trustScore: coin.whaleTrustScore,
+    devDumpDetected: coin.devDumpDetected,
+  });
+  const tp2Bonus = cont.allowTp2Hunt ? 3 : cont.tp2Score >= 60 ? 1 : 0;
+  return tp2Bonus > 0 ? { ...base, scoreDelta: Math.min(24, base.scoreDelta + tp2Bonus) } : base;
 }
 
 function findMatchingOneStrikeLock(featSet: Set<string>, state: SystemBrainState): string | null {
@@ -1195,6 +1266,19 @@ export function runAndLogDualBrainValidation(
       marketCap: coin.marketCap,
     });
     const matchedOneStrikeSig = findMatchingOneStrikeLock(featSet, state);
+    const priorTradeCount = countPriorTradesForCoin(coin.mint, coin.chainId);
+    const cont = assessChartContinuation({
+      priceChange5m: coin.priceChange5m,
+      priceChange1h: coin.priceChange1h,
+      buyRatio5m: coin.buyRatio5m,
+      liquidityUsd: coin.liquidityUsd,
+      volume1h: coin.volume1h,
+      top10HoldersPct: coin.top10HoldersPct,
+      safetyScore: coin.rugSafetyScore,
+      trustScore: coin.whaleTrustScore,
+      devDumpDetected: coin.devDumpDetected,
+      priorTradeCount,
+    });
 
     return {
       mint: coin.mint,
@@ -1213,6 +1297,8 @@ export function runAndLogDualBrainValidation(
       isSlBanned,
       isForgotten,
       matchedOneStrikeSig,
+      priorTradeCount,
+      chartSupportsContinuation: cont.allowReentryAfterTwoTrades,
     };
   });
 

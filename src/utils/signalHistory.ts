@@ -9,6 +9,7 @@ import {
 } from './systemBrain';
 import { scheduleDualBrainPush } from './dualBrainClientSync';
 import { dispatchTelegramSignalAlert, pushAlertInboxItem } from './alertInbox';
+import { assessChartContinuation } from './counterBrain';
 
 export type SignalMode = 'std' | 'ultra_strict';
 export type SignalOutcome = 'active' | 'tp1_hit' | 'tp2_hit' | 'sl_hit';
@@ -38,12 +39,18 @@ export interface RecordedSignal {
   marketCap?: number;
   pairAgeHours?: number | null;
   priceChange5m?: number;
+  priceChange1h?: number;
   buyRatio5m?: number;
   volume1h?: number;
   top10HoldersPct?: number | null;
   expectedPct?: number;
   profitFactor?: number;
   maxDrawdownPct?: number;
+  closedAtTp1?: boolean;
+  tp2HuntActive?: boolean;
+  trailingFloorPriceUsd?: number;
+  tp2PotentialScore?: number;
+  closeReason?: 'tp1_locked' | 'tp1_trailing_exit' | 'tp2_hit' | 'sl_hit';
   recordedAt: number;
   lastUpdatedAt: number;
   closedAt?: number;
@@ -191,7 +198,44 @@ export function syncExistingHistoryToBrain(): boolean {
   return syncSignalsIntoSystemBrain(all);
 }
 
-function evaluateOutcome(sig: {
+export function getCoinTradeCountMap(mode?: SignalMode): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const s of loadSignalHistory()) {
+    if (mode && s.mode !== mode) continue;
+    const key = `${s.chainId}:${s.mint.toLowerCase()}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+export function getCoinTradeCount(mint: string, chainId?: string, mode?: SignalMode): number {
+  const ch = (chainId || 'solana').toLowerCase();
+  const mk = (mint || '').toLowerCase();
+  return loadSignalHistory().filter(
+    (s) => (!mode || s.mode === mode) && s.chainId === ch && s.mint.toLowerCase() === mk
+  ).length;
+}
+
+interface ChartMetricsSnap {
+  priceChange5m?: number | null;
+  priceChange1h?: number | null;
+  buyRatio5m?: number | null;
+  liquidityUsd?: number | null;
+  volume1h?: number | null;
+  top10HoldersPct?: number | null;
+  safetyScore?: number | null;
+  trustScore?: number | null;
+  devDumpDetected?: boolean | null;
+}
+
+/**
+ * Profit-first TP1/TP2/SL state machine:
+ * - On SL zone breach: execute exact SL immediately (triggers 48h ban + 1-strike correction).
+ * - On TP1 hit (+25%): CLOSE IMMEDIATELY to lock profit by default!
+ *   ONLY leave open hunting TP2 (+50%) when live chart/on-chain strongly confirms continuation,
+ *   AND protect it with a trailing floor (+15%+) so a TP1 winner can NEVER flip into a loss.
+ */
+function evaluateSmartExecution(sig: {
   entryPriceUsd: number;
   currentPriceUsd: number;
   highPriceUsd: number;
@@ -200,20 +244,137 @@ function evaluateOutcome(sig: {
   tp2PriceUsd: number;
   slPriceUsd: number;
   prevOutcome: SignalOutcome;
-}): SignalOutcome {
+  prevClosedAt?: number;
+  prevTrailingFloor?: number;
+  prevTp2Hunt?: boolean;
+  chart: ChartMetricsSnap;
+}): {
+  outcome: SignalOutcome;
+  shouldCloseNow: boolean;
+  closedAtTp1: boolean;
+  tp2HuntActive: boolean;
+  trailingFloorPriceUsd?: number;
+  tp2PotentialScore: number;
+  closeReason?: RecordedSignal['closeReason'];
+} {
+  const cont = assessChartContinuation(sig.chart);
+
+  // Already fully closed? Never reopen.
   if (sig.prevOutcome === 'tp2_hit' || sig.prevOutcome === 'sl_hit') {
-    return sig.prevOutcome;
+    return {
+      outcome: sig.prevOutcome,
+      shouldCloseNow: false,
+      closedAtTp1: false,
+      tp2HuntActive: false,
+      tp2PotentialScore: cont.tp2Score,
+    };
   }
-  if (sig.tp2PriceUsd > 0 && (sig.highPriceUsd >= sig.tp2PriceUsd || sig.currentPriceUsd >= sig.tp2PriceUsd)) {
-    return 'tp2_hit';
+  if (sig.prevOutcome === 'tp1_hit' && sig.prevClosedAt) {
+    return {
+      outcome: 'tp1_hit',
+      shouldCloseNow: false,
+      closedAtTp1: true,
+      tp2HuntActive: false,
+      trailingFloorPriceUsd: sig.prevTrailingFloor,
+      tp2PotentialScore: cont.tp2Score,
+    };
   }
+
+  // Case 1: Hunting TP2 after TP1 was hit with protected trailing profit floor
+  if (sig.prevOutcome === 'tp1_hit' && sig.prevTp2Hunt) {
+    const floor = Math.max(
+      sig.prevTrailingFloor ?? 0,
+      sig.entryPriceUsd * 1.15,
+      sig.tp1PriceUsd * 0.92
+    );
+    if (sig.tp2PriceUsd > 0 && (sig.highPriceUsd >= sig.tp2PriceUsd || sig.currentPriceUsd >= sig.tp2PriceUsd)) {
+      return {
+        outcome: 'tp2_hit',
+        shouldCloseNow: true,
+        closedAtTp1: false,
+        tp2HuntActive: false,
+        trailingFloorPriceUsd: floor,
+        tp2PotentialScore: cont.tp2Score,
+        closeReason: 'tp2_hit',
+      };
+    }
+    // Lock profit immediately if price retreats to trailing floor OR live chart loses momentum
+    if (sig.currentPriceUsd <= floor || !cont.allowTp2Hunt) {
+      return {
+        outcome: 'tp1_hit',
+        shouldCloseNow: true,
+        closedAtTp1: true,
+        tp2HuntActive: false,
+        trailingFloorPriceUsd: floor,
+        tp2PotentialScore: cont.tp2Score,
+        closeReason: 'tp1_trailing_exit',
+      };
+    }
+    return {
+      outcome: 'tp1_hit',
+      shouldCloseNow: false,
+      closedAtTp1: false,
+      tp2HuntActive: true,
+      trailingFloorPriceUsd: floor,
+      tp2PotentialScore: cont.tp2Score,
+    };
+  }
+
+  // Case 2: Active position — check exact SL first to enforce zero hesitation on SL protection
   if (sig.slPriceUsd > 0 && (sig.lowPriceUsd <= sig.slPriceUsd || sig.currentPriceUsd <= sig.slPriceUsd)) {
-    return sig.prevOutcome === 'tp1_hit' ? 'tp1_hit' : 'sl_hit';
+    return {
+      outcome: 'sl_hit',
+      shouldCloseNow: true,
+      closedAtTp1: false,
+      tp2HuntActive: false,
+      tp2PotentialScore: cont.tp2Score,
+      closeReason: 'sl_hit',
+    };
   }
+
+  // Case 3: Active position hits TP2 directly in one surge
+  if (sig.tp2PriceUsd > 0 && (sig.highPriceUsd >= sig.tp2PriceUsd || sig.currentPriceUsd >= sig.tp2PriceUsd)) {
+    return {
+      outcome: 'tp2_hit',
+      shouldCloseNow: true,
+      closedAtTp1: false,
+      tp2HuntActive: false,
+      tp2PotentialScore: cont.tp2Score,
+      closeReason: 'tp2_hit',
+    };
+  }
+
+  // Case 4: Active position hits TP1 (+25%) — close immediately UNLESS chart strongly confirms TP2
   if (sig.tp1PriceUsd > 0 && (sig.highPriceUsd >= sig.tp1PriceUsd || sig.currentPriceUsd >= sig.tp1PriceUsd)) {
-    return 'tp1_hit';
+    if (cont.allowTp2Hunt && sig.currentPriceUsd >= sig.tp1PriceUsd * 0.98) {
+      const floor = Math.max(sig.entryPriceUsd * 1.15, sig.tp1PriceUsd * 0.92);
+      return {
+        outcome: 'tp1_hit',
+        shouldCloseNow: false,
+        closedAtTp1: false,
+        tp2HuntActive: true,
+        trailingFloorPriceUsd: floor,
+        tp2PotentialScore: cont.tp2Score,
+      };
+    }
+    return {
+      outcome: 'tp1_hit',
+      shouldCloseNow: true,
+      closedAtTp1: true,
+      tp2HuntActive: false,
+      trailingFloorPriceUsd: sig.entryPriceUsd * 1.25,
+      tp2PotentialScore: cont.tp2Score,
+      closeReason: 'tp1_locked',
+    };
   }
-  return sig.prevOutcome;
+
+  return {
+    outcome: sig.prevOutcome,
+    shouldCloseNow: false,
+    closedAtTp1: false,
+    tp2HuntActive: false,
+    tp2PotentialScore: cont.tp2Score,
+  };
 }
 
 export function recordQualifiedSignals(
@@ -250,7 +411,7 @@ export function recordQualifiedSignals(
       const maxDrawdownPct = Number(
         Math.min(0, ((low - cur.entryPriceUsd) / cur.entryPriceUsd) * 100).toFixed(2)
       );
-      const outcome = evaluateOutcome({
+      const exec = evaluateSmartExecution({
         entryPriceUsd: cur.entryPriceUsd,
         currentPriceUsd: nextPrice,
         highPriceUsd: high,
@@ -259,10 +420,26 @@ export function recordQualifiedSignals(
         tp2PriceUsd: cur.tp2PriceUsd,
         slPriceUsd: cur.slPriceUsd,
         prevOutcome: cur.outcome,
+        prevClosedAt: cur.closedAt,
+        prevTrailingFloor: cur.trailingFloorPriceUsd,
+        prevTp2Hunt: cur.tp2HuntActive,
+        chart: {
+          priceChange5m: coin.priceChange5m,
+          priceChange1h: coin.priceChange1h,
+          buyRatio5m: coin.buyRatio5m,
+          liquidityUsd: coin.liquidityUsd,
+          volume1h: coin.volume1h,
+          top10HoldersPct: coin.top10HoldersPct,
+          safetyScore: coin.rugSafetyScore,
+          trustScore: coin.whaleTrustScore,
+          devDumpDetected: coin.devDumpDetected,
+        },
       });
+      const outcome = exec.outcome;
       if (
         Math.abs(nextPrice - cur.currentPriceUsd) > cur.currentPriceUsd * 0.0005 ||
         outcome !== cur.outcome ||
+        exec.shouldCloseNow ||
         (!cur.logoUri && coin.logoUri) ||
         cur.maxDrawdownPct === undefined
       ) {
@@ -276,11 +453,13 @@ export function recordQualifiedSignals(
           peakRoiPct,
           maxDrawdownPct,
           outcome,
+          closedAtTp1: exec.closedAtTp1 || cur.closedAtTp1,
+          tp2HuntActive: exec.tp2HuntActive,
+          trailingFloorPriceUsd: exec.trailingFloorPriceUsd ?? cur.trailingFloorPriceUsd,
+          tp2PotentialScore: exec.tp2PotentialScore,
+          closeReason: exec.closeReason ?? cur.closeReason,
           lastUpdatedAt: now,
-          closedAt:
-            outcome !== cur.outcome && (outcome === 'tp2_hit' || outcome === 'sl_hit')
-              ? now
-              : cur.closedAt,
+          closedAt: exec.shouldCloseNow ? now : cur.closedAt,
         };
         if (outcome === 'sl_hit') {
           lockTokenSlCooldown({
@@ -292,7 +471,7 @@ export function recordQualifiedSignals(
             slAt: now,
           });
         }
-        if (outcome !== cur.outcome) {
+        if (outcome !== cur.outcome || exec.shouldCloseNow) {
           recordBrainObservation(next[recentIdx]);
           notifySignalOutcome({
             id: cur.id,
@@ -319,6 +498,26 @@ export function recordQualifiedSignals(
         marketCap: coin.marketCap,
       })
     ) {
+      continue;
+    }
+
+    // Core rule: coins traded >= 2 times lose momentum unless live chart strongly confirms continuation
+    const priorTrades = next.filter(
+      (s) => s.mode === mode && s.chainId === chainId && s.mint.toLowerCase() === coin.mint.toLowerCase()
+    ).length;
+    const contCheck = assessChartContinuation({
+      priceChange5m: coin.priceChange5m,
+      priceChange1h: coin.priceChange1h,
+      buyRatio5m: coin.buyRatio5m,
+      liquidityUsd: coin.liquidityUsd,
+      volume1h: coin.volume1h,
+      top10HoldersPct: coin.top10HoldersPct,
+      safetyScore: coin.rugSafetyScore,
+      trustScore: coin.whaleTrustScore,
+      devDumpDetected: coin.devDumpDetected,
+      priorTradeCount: priorTrades,
+    });
+    if (priorTrades >= 2 && !contCheck.allowReentryAfterTwoTrades) {
       continue;
     }
 
@@ -362,11 +561,13 @@ export function recordQualifiedSignals(
         coin.pairAgeHours ??
         (coin.pairCreatedAt ? Number(((now - coin.pairCreatedAt) / 3_600_000).toFixed(2)) : null),
       priceChange5m: Number.isFinite(coin.priceChange5m) ? coin.priceChange5m : undefined,
+      priceChange1h: Number.isFinite(coin.priceChange1h) ? coin.priceChange1h : undefined,
       buyRatio5m: typeof coin.buyRatio5m === 'number' && Number.isFinite(coin.buyRatio5m) ? coin.buyRatio5m : undefined,
       volume1h: Number.isFinite(coin.volume1h) ? coin.volume1h : undefined,
       top10HoldersPct: coin.top10HoldersPct ?? null,
       expectedPct: coin.expectancy?.expectedPct,
       profitFactor: coin.expectancy?.profitFactor,
+      tp2PotentialScore: contCheck.tp2Score,
       maxDrawdownPct: 0,
       recordedAt: now,
       lastUpdatedAt: now,
@@ -415,18 +616,27 @@ export function updateOpenSignalsFromLiveCoins(
     pairAddress?: string;
     chainId?: string;
     priceUsd: number;
+    priceChange5m?: number;
+    priceChange1h?: number;
+    buyRatio5m?: number;
+    liquidityUsd?: number;
+    volume1h?: number;
+    top10HoldersPct?: number | null;
+    rugSafetyScore?: number;
+    whaleTrustScore?: number;
+    devDumpDetected?: boolean;
   }>,
   mode?: SignalMode
 ): boolean {
   if (!Array.isArray(coins) || coins.length === 0) return false;
   const all = loadSignalHistory();
   if (all.length === 0) return false;
-  const quoteByMint = new Map<string, number>();
-  const quoteByPair = new Map<string, number>();
+  const quoteByMint = new Map<string, (typeof coins)[number]>();
+  const quoteByPair = new Map<string, (typeof coins)[number]>();
   for (const c of coins) {
     if (!Number.isFinite(c.priceUsd) || c.priceUsd <= 0) continue;
-    if (c.mint) quoteByMint.set(c.mint.toLowerCase(), c.priceUsd);
-    if (c.pairAddress) quoteByPair.set(c.pairAddress.toLowerCase(), c.priceUsd);
+    if (c.mint) quoteByMint.set(c.mint.toLowerCase(), c);
+    if (c.pairAddress) quoteByPair.set(c.pairAddress.toLowerCase(), c);
   }
   if (quoteByMint.size === 0 && quoteByPair.size === 0) return false;
 
@@ -436,10 +646,12 @@ export function updateOpenSignalsFromLiveCoins(
   const next = all.map((sig) => {
     if (mode && sig.mode !== mode) return sig;
     if (sig.outcome === 'tp2_hit' || sig.outcome === 'sl_hit') return sig;
-    const livePrice =
+    if (sig.outcome === 'tp1_hit' && sig.closedAt) return sig;
+    const quote =
       quoteByMint.get(sig.mint.toLowerCase()) ??
       (sig.pairAddress ? quoteByPair.get(sig.pairAddress.toLowerCase()) : undefined);
-    if (!livePrice || livePrice <= 0) return sig;
+    const livePrice = quote?.priceUsd;
+    if (!quote || !livePrice || livePrice <= 0) return sig;
     const high = Math.max(sig.highPriceUsd, livePrice);
     const low = Math.min(sig.lowPriceUsd, livePrice);
     const roiPct = Number((((livePrice - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2));
@@ -447,7 +659,7 @@ export function updateOpenSignalsFromLiveCoins(
     const maxDrawdownPct = Number(
       Math.min(0, ((low - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2)
     );
-    const outcome = evaluateOutcome({
+    const exec = evaluateSmartExecution({
       entryPriceUsd: sig.entryPriceUsd,
       currentPriceUsd: livePrice,
       highPriceUsd: high,
@@ -456,10 +668,26 @@ export function updateOpenSignalsFromLiveCoins(
       tp2PriceUsd: sig.tp2PriceUsd,
       slPriceUsd: sig.slPriceUsd,
       prevOutcome: sig.outcome,
+      prevClosedAt: sig.closedAt,
+      prevTrailingFloor: sig.trailingFloorPriceUsd,
+      prevTp2Hunt: sig.tp2HuntActive,
+      chart: {
+        priceChange5m: quote.priceChange5m ?? sig.priceChange5m,
+        priceChange1h: quote.priceChange1h ?? sig.priceChange1h,
+        buyRatio5m: quote.buyRatio5m ?? sig.buyRatio5m,
+        liquidityUsd: quote.liquidityUsd ?? sig.liquidityUsd,
+        volume1h: quote.volume1h ?? sig.volume1h,
+        top10HoldersPct: quote.top10HoldersPct ?? sig.top10HoldersPct,
+        safetyScore: quote.rugSafetyScore ?? sig.safetyScore,
+        trustScore: quote.whaleTrustScore ?? sig.trustScore,
+        devDumpDetected: quote.devDumpDetected,
+      },
     });
+    const outcome = exec.outcome;
     if (
       Math.abs(livePrice - sig.currentPriceUsd) <= sig.currentPriceUsd * 0.0005 &&
-      outcome === sig.outcome
+      outcome === sig.outcome &&
+      !exec.shouldCloseNow
     ) {
       return sig;
     }
@@ -473,11 +701,13 @@ export function updateOpenSignalsFromLiveCoins(
       peakRoiPct,
       maxDrawdownPct,
       outcome,
+      closedAtTp1: exec.closedAtTp1 || sig.closedAtTp1,
+      tp2HuntActive: exec.tp2HuntActive,
+      trailingFloorPriceUsd: exec.trailingFloorPriceUsd ?? sig.trailingFloorPriceUsd,
+      tp2PotentialScore: exec.tp2PotentialScore,
+      closeReason: exec.closeReason ?? sig.closeReason,
       lastUpdatedAt: now,
-      closedAt:
-        outcome !== sig.outcome && (outcome === 'tp2_hit' || outcome === 'sl_hit')
-          ? now
-          : sig.closedAt,
+      closedAt: exec.shouldCloseNow ? now : sig.closedAt,
     };
     if (outcome === 'sl_hit') {
       lockTokenSlCooldown({
@@ -489,7 +719,7 @@ export function updateOpenSignalsFromLiveCoins(
         slAt: updatedSig.closedAt ?? now,
       });
     }
-    if (outcome !== sig.outcome) {
+    if (outcome !== sig.outcome || exec.shouldCloseNow) {
       outcomeChanged = true;
       recordBrainObservation(updatedSig);
       notifySignalOutcome({
@@ -517,12 +747,22 @@ export function updateOpenSignalsFromLiveCoins(
 export async function refreshSignalPricesLive(mode?: SignalMode): Promise<RecordedSignal[]> {
   const all = loadSignalHistory();
   const targets = all.filter(
-    (s) => (!mode || s.mode === mode) && (s.outcome === 'active' || s.outcome === 'tp1_hit')
+    (s) =>
+      (!mode || s.mode === mode) &&
+      (s.outcome === 'active' || (s.outcome === 'tp1_hit' && !s.closedAt && s.tp2HuntActive))
   );
   if (targets.length === 0) return all;
 
   const uniqueMints = Array.from(new Set(targets.map((t) => t.mint))).slice(0, 60);
-  const priceMap = new Map<string, number>();
+  interface LiveDexSnap {
+    price: number;
+    liq: number;
+    priceChange5m?: number;
+    priceChange1h?: number;
+    buyRatio5m?: number;
+    volume1h?: number;
+  }
+  const snapMap = new Map<string, LiveDexSnap>();
 
   const chunks: string[][] = [];
   for (let i = 0; i < uniqueMints.length; i += 30) {
@@ -546,24 +786,36 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
             baseToken?: { address?: string };
             priceUsd?: string;
             liquidity?: { usd?: number };
+            volume?: { h1?: number };
+            priceChange?: { m5?: number; h1?: number };
+            txns?: { m5?: { buys?: number; sells?: number } };
           }>;
         };
-        const bestLiq = new Map<string, { liq: number; price: number }>();
         for (const p of json.pairs ?? []) {
           const addr = p.baseToken?.address?.toLowerCase();
           const ch = (p.chainId || 'solana').toLowerCase();
           const price = Number(p.priceUsd ?? 0);
           const liq = Number(p.liquidity?.usd ?? 0);
           if (!addr || !Number.isFinite(price) || price <= 0) continue;
+          const buys5 = Number(p.txns?.m5?.buys ?? 0);
+          const sells5 = Number(p.txns?.m5?.sells ?? 0);
+          const total5 = buys5 + sells5;
+          const snap: LiveDexSnap = {
+            price,
+            liq,
+            priceChange5m: typeof p.priceChange?.m5 === 'number' ? p.priceChange.m5 : undefined,
+            priceChange1h: typeof p.priceChange?.h1 === 'number' ? p.priceChange.h1 : undefined,
+            buyRatio5m: total5 > 0 ? Math.round((buys5 / total5) * 100) : undefined,
+            volume1h: typeof p.volume?.h1 === 'number' ? p.volume.h1 : undefined,
+          };
           const key = `${ch}:${addr}`;
-          const prev = bestLiq.get(key);
+          const prev = snapMap.get(key);
           if (!prev || liq > prev.liq) {
-            bestLiq.set(key, { liq, price });
-            priceMap.set(key, price);
+            snapMap.set(key, snap);
           }
-          if (!priceMap.has(addr) || liq > (bestLiq.get(addr)?.liq ?? 0)) {
-            bestLiq.set(addr, { liq, price });
-            priceMap.set(addr, price);
+          const prevAddr = snapMap.get(addr);
+          if (!prevAddr || liq > prevAddr.liq) {
+            snapMap.set(addr, snap);
           }
         }
       } catch {
@@ -577,9 +829,11 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
   const updated = all.map((sig) => {
     if (mode && sig.mode !== mode) return sig;
     if (sig.outcome === 'tp2_hit' || sig.outcome === 'sl_hit') return sig;
+    if (sig.outcome === 'tp1_hit' && sig.closedAt) return sig;
     const key = `${sig.chainId}:${sig.mint.toLowerCase()}`;
-    const livePrice = priceMap.get(key) ?? priceMap.get(sig.mint.toLowerCase());
-    if (!livePrice || livePrice <= 0) return sig;
+    const snap = snapMap.get(key) ?? snapMap.get(sig.mint.toLowerCase());
+    if (!snap || snap.price <= 0) return sig;
+    const livePrice = snap.price;
     const high = Math.max(sig.highPriceUsd, livePrice);
     const low = Math.min(sig.lowPriceUsd, livePrice);
     const roiPct = Number((((livePrice - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2));
@@ -587,7 +841,7 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
     const maxDrawdownPct = Number(
       Math.min(0, ((low - sig.entryPriceUsd) / sig.entryPriceUsd) * 100).toFixed(2)
     );
-    const outcome = evaluateOutcome({
+    const exec = evaluateSmartExecution({
       entryPriceUsd: sig.entryPriceUsd,
       currentPriceUsd: livePrice,
       highPriceUsd: high,
@@ -596,7 +850,21 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
       tp2PriceUsd: sig.tp2PriceUsd,
       slPriceUsd: sig.slPriceUsd,
       prevOutcome: sig.outcome,
+      prevClosedAt: sig.closedAt,
+      prevTrailingFloor: sig.trailingFloorPriceUsd,
+      prevTp2Hunt: sig.tp2HuntActive,
+      chart: {
+        priceChange5m: snap.priceChange5m ?? sig.priceChange5m,
+        priceChange1h: snap.priceChange1h ?? sig.priceChange1h,
+        buyRatio5m: snap.buyRatio5m ?? sig.buyRatio5m,
+        liquidityUsd: snap.liq > 0 ? snap.liq : sig.liquidityUsd,
+        volume1h: snap.volume1h ?? sig.volume1h,
+        top10HoldersPct: sig.top10HoldersPct,
+        safetyScore: sig.safetyScore,
+        trustScore: sig.trustScore,
+      },
     });
+    const outcome = exec.outcome;
     changed = true;
     const updatedSig: RecordedSignal = {
       ...sig,
@@ -607,11 +875,13 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
       peakRoiPct,
       maxDrawdownPct,
       outcome,
+      closedAtTp1: exec.closedAtTp1 || sig.closedAtTp1,
+      tp2HuntActive: exec.tp2HuntActive,
+      trailingFloorPriceUsd: exec.trailingFloorPriceUsd ?? sig.trailingFloorPriceUsd,
+      tp2PotentialScore: exec.tp2PotentialScore,
+      closeReason: exec.closeReason ?? sig.closeReason,
       lastUpdatedAt: now,
-      closedAt:
-        outcome !== sig.outcome && (outcome === 'tp2_hit' || outcome === 'sl_hit')
-          ? now
-          : sig.closedAt,
+      closedAt: exec.shouldCloseNow ? now : sig.closedAt,
     };
     if (outcome === 'sl_hit') {
       lockTokenSlCooldown({
@@ -623,7 +893,7 @@ export async function refreshSignalPricesLive(mode?: SignalMode): Promise<Record
         slAt: updatedSig.closedAt ?? now,
       });
     }
-    if (outcome !== sig.outcome) {
+    if (outcome !== sig.outcome || exec.shouldCloseNow) {
       recordBrainObservation(updatedSig);
       notifySignalOutcome({
         id: sig.id,

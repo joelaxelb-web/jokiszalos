@@ -34,6 +34,7 @@ export const FOUNDATIONAL_CONSTITUTION = Object.freeze({
     minExpectedPct: 10,
     minProfitFactor: 1.5,
     minLiquidityUsd: 8_000,
+    maxReentriesPerCoin: 2,
     requireLowRisk: true,
     requireMintRenounced: true,
     requireFreezeDisabled: true,
@@ -45,12 +46,142 @@ export const FOUNDATIONAL_CONSTITUTION = Object.freeze({
     minExpectedPct: 12,
     minProfitFactor: 1.8,
     minLiquidityUsd: 15_000,
+    maxReentriesPerCoin: 2,
     requireLowRisk: true,
     requireMintRenounced: true,
     requireFreezeDisabled: true,
     forbidDevDump: true,
   }),
 });
+
+export interface ChartContinuationAssessment {
+  allowTp2Hunt: boolean;
+  allowReentryAfterTwoTrades: boolean;
+  tp2Score: number; // 0..100
+  recommendation: 'close_tp1' | 'hunt_tp2_protected' | 'block_exhausted';
+  reasons: string[];
+}
+
+/**
+ * Multi-chain chart & on-chain continuation analyzer.
+ * Core philosophy: small consistent TP1 profit with near-zero losses.
+ * Only allows hunting TP2 (with trailing profit lock) or re-entering after 2 prior trades
+ * when live chart momentum and on-chain buy flow strongly confirm continuation.
+ */
+export function assessChartContinuation(input: {
+  priceChange5m?: number | null;
+  priceChange1h?: number | null;
+  buyRatio5m?: number | null;
+  liquidityUsd?: number | null;
+  volume1h?: number | null;
+  top10HoldersPct?: number | null;
+  safetyScore?: number | null;
+  trustScore?: number | null;
+  devDumpDetected?: boolean | null;
+  priorTradeCount?: number | null;
+}): ChartContinuationAssessment {
+  const reasons: string[] = [];
+  if (input.devDumpDetected === true) {
+    return {
+      allowTp2Hunt: false,
+      allowReentryAfterTwoTrades: false,
+      tp2Score: 0,
+      recommendation: 'block_exhausted',
+      reasons: ['dev_dump_detected'],
+    };
+  }
+
+  const m5 = typeof input.priceChange5m === 'number' && Number.isFinite(input.priceChange5m) ? input.priceChange5m : null;
+  const h1 = typeof input.priceChange1h === 'number' && Number.isFinite(input.priceChange1h) ? input.priceChange1h : null;
+  const br5 = typeof input.buyRatio5m === 'number' && Number.isFinite(input.buyRatio5m) ? input.buyRatio5m : null;
+  const liq = typeof input.liquidityUsd === 'number' && Number.isFinite(input.liquidityUsd) ? input.liquidityUsd : null;
+  const vol1h = typeof input.volume1h === 'number' && Number.isFinite(input.volume1h) ? input.volume1h : null;
+  const t10 = typeof input.top10HoldersPct === 'number' && Number.isFinite(input.top10HoldersPct) ? input.top10HoldersPct : null;
+  const sf = typeof input.safetyScore === 'number' && Number.isFinite(input.safetyScore) ? input.safetyScore : null;
+  const tr = typeof input.trustScore === 'number' && Number.isFinite(input.trustScore) ? input.trustScore : null;
+  const priorTrades = typeof input.priorTradeCount === 'number' && Number.isFinite(input.priorTradeCount) ? input.priorTradeCount : 0;
+
+  let score = 40;
+  if (br5 !== null) {
+    if (br5 >= 65) { score += 18; reasons.push('strong_buy_flow'); }
+    else if (br5 >= 62) { score += 12; reasons.push('healthy_buy_flow'); }
+    else if (br5 < 55) { score -= 22; reasons.push('weak_buy_flow'); }
+  }
+  if (m5 !== null) {
+    if (m5 >= 2 && m5 <= 14) { score += 16; reasons.push('steady_5m_climb'); }
+    else if (m5 >= 1.5 && m5 <= 18) { score += 10; reasons.push('active_5m_climb'); }
+    else if (m5 > 22) { score -= 18; reasons.push('overextended_5m'); }
+    else if (m5 < 0.5) { score -= 20; reasons.push('fading_5m_momentum'); }
+  }
+  if (h1 !== null) {
+    if (h1 >= 5 && h1 <= 65) { score += 10; reasons.push('healthy_1h_trend'); }
+    else if (h1 < 0) { score -= 16; reasons.push('negative_1h_trend'); }
+    else if (h1 > 110) { score -= 12; reasons.push('overheated_1h'); }
+  }
+  if (liq !== null) {
+    if (liq >= 25_000) score += 10;
+    else if (liq >= 15_000) score += 5;
+    else score -= 18;
+  }
+  if (liq !== null && liq > 0 && vol1h !== null && vol1h > 0) {
+    const turnover = vol1h / liq;
+    if (turnover >= 0.8 && turnover <= 6) { score += 8; reasons.push('healthy_turnover'); }
+    else if (turnover < 0.2) { score -= 10; reasons.push('thin_turnover'); }
+  }
+  if (t10 !== null) {
+    if (t10 <= 22) score += 8;
+    else if (t10 > 32) { score -= 16; reasons.push('whale_concentration'); }
+  }
+  if (sf !== null) {
+    if (sf >= 82) score += 8;
+    else if (sf < 72) score -= 20;
+  }
+  if (tr !== null) {
+    if (tr >= 78) score += 6;
+    else if (tr < 70) score -= 15;
+  }
+
+  const tp2Score = Math.max(0, Math.min(100, Math.round(score)));
+
+  // Require real live momentum confirmation to keep a TP1 winner open for TP2
+  const allowTp2Hunt =
+    tp2Score >= 70 &&
+    br5 !== null &&
+    br5 >= 62 &&
+    m5 !== null &&
+    m5 >= 1.5 &&
+    m5 <= 18 &&
+    (h1 === null || (h1 >= 0 && h1 <= 85)) &&
+    (liq === null || liq >= 15_000) &&
+    (t10 === null || t10 <= 28) &&
+    (sf === null || sf >= 78) &&
+    (tr === null || tr >= 74);
+
+  // Even stricter bar to allow recommending/re-entering a coin already traded >= 2 times
+  const allowReentryAfterTwoTrades =
+    allowTp2Hunt &&
+    tp2Score >= 76 &&
+    br5 !== null &&
+    br5 >= 65 &&
+    m5 !== null &&
+    m5 >= 2 &&
+    m5 <= 14;
+
+  const recommendation: ChartContinuationAssessment['recommendation'] =
+    priorTrades >= 2 && !allowReentryAfterTwoTrades
+      ? 'block_exhausted'
+      : allowTp2Hunt
+      ? 'hunt_tp2_protected'
+      : 'close_tp1';
+
+  return {
+    allowTp2Hunt,
+    allowReentryAfterTwoTrades,
+    tp2Score,
+    recommendation,
+    reasons,
+  };
+}
 
 export interface JudgeVerdict {
   compliant: boolean;
@@ -75,6 +206,8 @@ export interface ConstitutionalCandidateCheckInput {
   profitFactor?: number | null;
   liquidityUsd?: number | null;
   isSlBannedOrForgotten?: boolean;
+  priorTradeCount?: number | null;
+  chartSupportsContinuation?: boolean | null;
 }
 
 export interface DualBrainObservation {
@@ -434,6 +567,14 @@ export function judgeCandidateAgainstConstitution(
     input.liquidityUsd < rules.minLiquidityUsd
   ) {
     violatedRules.push(`liq_below_${rules.minLiquidityUsd}`);
+  }
+  if (
+    typeof input.priorTradeCount === 'number' &&
+    Number.isFinite(input.priorTradeCount) &&
+    input.priorTradeCount >= rules.maxReentriesPerCoin &&
+    input.chartSupportsContinuation !== true
+  ) {
+    violatedRules.push('momentum_exhausted_2_trades');
   }
 
   if (violatedRules.length > 0) {
@@ -1231,6 +1372,42 @@ export function runDualBrainDebate(params: {
     });
   }
 
+  // 6) Core Judge guideline debate: "coin udah 2 kali di trade itu sudah kehilangan momentum nya" + TP1-secure discipline
+  const tradesByMint = new Map<string, { symbol: string; count: number; losses: number }>();
+  for (const obs of observations) {
+    const mk = normKey(obs.mint);
+    if (!mk) continue;
+    const entry = tradesByMint.get(mk) ?? { symbol: obs.symbol || mk.slice(0, 6), count: 0, losses: 0 };
+    entry.count += 1;
+    if (obs.outcome === 'loss') entry.losses += 1;
+    tradesByMint.set(mk, entry);
+  }
+  const exhaustedCoins = Array.from(tradesByMint.values()).filter((c) => c.count >= FOUNDATIONAL_CONSTITUTION.std.maxReentriesPerCoin);
+  if (exhaustedCoins.length > 0) {
+    const worst = exhaustedCoins.sort((a, b) => b.losses - a.losses || b.count - a.count)[0];
+    judgeRemindersCount += 1;
+    exchanges.push({
+      id: `judge:exhaust:${worst.symbol.toLowerCase()}`,
+      kind: 'constitutional_reminder',
+      target: `exhausted:${exhaustedCoins.length}_coins`,
+      brain1Position: `Tracking ${exhaustedCoins.length} coin(s) traded ≥2x (e.g., ${worst.symbol}: ${worst.count}x, ${worst.losses}L) — locking TP1 profit first unless chart strongly confirms TP2.`,
+      brain2Question: `Rule reminder: coins traded 2+ times lose momentum. Block re-recommendations unless live chart & on-chain buy flow strongly confirm continuation.`,
+      resolution: 'judge_violation_blocked',
+      severity: 3,
+    });
+  } else {
+    judgeRemindersCount += 1;
+    exchanges.push({
+      id: 'judge:policy:tp1_and_2trade',
+      kind: 'constitutional_reminder',
+      target: 'core:tp1_secure_and_2trade_limit',
+      brain1Position: 'Close at TP1 (+25%) by default; only trail toward TP2 (+50%) with protected profit floor when multi-chain chart strongly confirms.',
+      brain2Question: 'Enforcing guideline: small consistent profits, avoid SL losses, and block coins traded ≥2x when chart momentum weakens.',
+      resolution: 'retained_with_guard',
+      severity: 2,
+    });
+  }
+
   const round = (prev.generation ?? 0) + 1;
   const lastRound: DebateRoundRecord = {
     round,
@@ -1397,6 +1574,8 @@ export function runDualBrainValidationAudit(params: {
     isSlBanned?: boolean;
     isForgotten?: boolean;
     matchedOneStrikeSig?: string | null;
+    priorTradeCount?: number | null;
+    chartSupportsContinuation?: boolean | null;
   }>;
   now?: number;
 }): ValidationAuditReport {
@@ -1490,16 +1669,20 @@ export function runDualBrainValidationAudit(params: {
       expectedPct: c.expectedPct,
       profitFactor: c.profitFactor,
       liquidityUsd: c.liquidityUsd,
+      priorTradeCount: c.priorTradeCount,
+      chartSupportsContinuation: c.chartSupportsContinuation,
     });
     if (!jv.compliant) {
       verdicts.push({
         id: `judge:core:${ch}:${c.mint.toLowerCase()}`,
         kind: 'core_rule_violation',
-        severity: 'warn',
+        severity: jv.violatedRules.includes('momentum_exhausted_2_trades') ? 'critical' : 'warn',
         symbol: c.symbol,
         mint: c.mint,
         chainId: ch,
-        title: `Judge rejected ${c.symbol} (core rule)`,
+        title: jv.violatedRules.includes('momentum_exhausted_2_trades')
+          ? `Judge blocked ${c.symbol} (2x traded, momentum exhausted)`
+          : `Judge rejected ${c.symbol} (core rule)`,
         detail: `Violated foundational rule(s): ${jv.violatedRules.join(', ')}.`,
         timestamp: now,
       });
