@@ -37,6 +37,9 @@ import {
   shortenAddress,
 } from '../utils/solanaWallet';
 import { downloadCsvFile } from '../utils/csvExport';
+import { LockoutSimulationPanel } from './LockoutSimulationPanel';
+import { CalibrationMetricsCard } from './CalibrationMetricsCard';
+import { BaitRiskCard } from './BaitRiskCard';
 
 interface VolumeAlertsViewProps {
   config: AlertRuleConfig;
@@ -65,6 +68,7 @@ interface VolumeAlertsViewProps {
     notifyFollowedWhales: boolean;
     notifyWatchlistPortfolio: boolean;
     notifySwingFibOversold?: boolean;
+    enabledChains?: string[];
   }) => Promise<void>;
   onDetectTelegramChats: () => Promise<TelegramDetectedChat[]>;
   onTestTelegramPush: (chatId: string) => Promise<void>;
@@ -132,6 +136,12 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
   const [tgSwingFibOversold, setTgSwingFibOversold] = useState<boolean>(
     telegramStatus?.subscription.notifySwingFibOversold ?? false
   );
+  const ALL_TG_CHAINS = ['solana', 'base', 'bsc', 'ethereum'] as const;
+  const [tgEnabledChains, setTgEnabledChains] = useState<string[]>(
+    telegramStatus?.subscription.enabledChains && telegramStatus.subscription.enabledChains.length > 0
+      ? telegramStatus.subscription.enabledChains
+      : [...ALL_TG_CHAINS]
+  );
   const [tgSaving, setTgSaving] = useState(false);
   const [tgTesting, setTgTesting] = useState(false);
   const [tgDetecting, setTgDetecting] = useState(false);
@@ -148,7 +158,23 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
     setTgFollowedWhales(telegramStatus.subscription.notifyFollowedWhales ?? true);
     setTgWatchlistPortfolio(telegramStatus.subscription.notifyWatchlistPortfolio ?? true);
     setTgSwingFibOversold(telegramStatus.subscription.notifySwingFibOversold ?? false);
+    if (
+      Array.isArray(telegramStatus.subscription.enabledChains) &&
+      telegramStatus.subscription.enabledChains.length > 0
+    ) {
+      setTgEnabledChains(telegramStatus.subscription.enabledChains);
+    }
   }, [telegramStatus]);
+
+  const toggleTgChain = (chainId: string) => {
+    setTgEnabledChains((prev) => {
+      if (prev.includes(chainId)) {
+        if (prev.length <= 1) return prev; // Keep at least 1 chain enabled
+        return prev.filter((c) => c !== chainId);
+      }
+      return [...prev, chainId];
+    });
+  };
 
   const priceTargetsList = useMemo(
     () =>
@@ -174,6 +200,7 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
         notifyFollowedWhales: tgFollowedWhales,
         notifyWatchlistPortfolio: tgWatchlistPortfolio,
         notifySwingFibOversold: tgSwingFibOversold,
+        enabledChains: tgEnabledChains,
       });
       setTgEnabled(nextEnabled);
       setTgFeedback({
@@ -235,6 +262,7 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
         notifyFollowedWhales: tgFollowedWhales,
         notifyWatchlistPortfolio: tgWatchlistPortfolio,
         notifySwingFibOversold: tgSwingFibOversold,
+        enabledChains: tgEnabledChains,
       });
       await onTestTelegramPush(tgChatId.trim());
       setTgFeedback({
@@ -866,6 +894,38 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
               >
                 {tgSwingFibOversold ? 'Active' : 'Off'}
               </button>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2">
+              <span className="text-slate-300 min-w-0">Alert Chains</span>
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                {([
+                  { id: 'solana', label: 'SOL' },
+                  { id: 'base', label: 'BASE' },
+                  { id: 'bsc', label: 'BSC' },
+                  { id: 'ethereum', label: 'ETH' },
+                ] as const).map((ch) => {
+                  const active = tgEnabledChains.includes(ch.id);
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      onClick={() => toggleTgChain(ch.id)}
+                      title={
+                        active && tgEnabledChains.length <= 1
+                          ? 'At least one chain must stay enabled'
+                          : `Toggle Telegram alerts for ${ch.label}`
+                      }
+                      className={`rounded-md border px-2 py-1 font-semibold transition-colors ${
+                        active
+                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                          : 'border-slate-700 bg-slate-800/70 text-slate-500 hover:text-slate-300'
+                      }`}
+                    >
+                      {ch.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 
@@ -1500,6 +1560,15 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
         )}
       </div>
     </div>
+
+    {/* Profit Lockout & Single Stop-Loss Simulation Sandbox */}
+    <LockoutSimulationPanel />
+
+    {/* Read-Only Closed-Loop Calibration Metrics */}
+    <CalibrationMetricsCard />
+
+    {/* Deterministic Whale-to-Fib Exhaustion & Bait Detector */}
+    <BaitRiskCard />
 
     {/* Hidden Coins Section */}
     <section

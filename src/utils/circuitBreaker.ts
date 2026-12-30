@@ -1,9 +1,19 @@
 import type { RecordedSignal } from './signalHistory';
 
+export type CircuitBreakerStopKind =
+  | 'tp2_once'
+  | 'profit_target'
+  | 'sl_limit'
+  | 'net_loss'
+  | 'open_cap';
+
 export interface CircuitBreakerConfig {
   enabled: boolean;
   maxDailySlHits: number;
   maxDailyNetLossPct: number; // negative threshold, e.g. -25
+  dailyProfitTargetPct: number; // positive threshold, e.g. 50; 0 = off/manual
+  stopOnSingleTp2: boolean; // auto-pause recommendations after 1x TP2 (+50%) hit today
+  maxConcurrentOpen: number; // 0 = unlimited
   manualResumeDayKey?: string | null;
 }
 
@@ -11,22 +21,34 @@ export interface CircuitBreakerStatus {
   tripped: boolean;
   manuallyResumed: boolean;
   reason: string | null;
+  stopReasonKind: CircuitBreakerStopKind | null;
+  triggerSymbol: string | null;
   dayKey: string;
   slHitsToday: number;
+  singleSlTriggered: boolean;
+  tp2HitsToday: number;
   winsToday: number;
   netRoiTodayPct: number;
+  profitTargetReached: boolean;
+  openCount: number;
+  openCapReached: boolean;
   config: CircuitBreakerConfig;
 }
 
 const STORAGE_KEY = 'quenvora_circuit_breaker_v1';
 export const CIRCUIT_BREAKER_EVENT = 'qv:circuit-breaker-updated';
 
-const DEFAULT_CONFIG: CircuitBreakerConfig = {
+export const STRICT_DEFAULT_CIRCUIT_BREAKER: Readonly<CircuitBreakerConfig> = Object.freeze({
   enabled: true,
-  maxDailySlHits: 3,
+  maxDailySlHits: 1,
   maxDailyNetLossPct: -25,
+  dailyProfitTargetPct: 50,
+  stopOnSingleTp2: true,
+  maxConcurrentOpen: 5,
   manualResumeDayKey: null,
-};
+});
+
+const DEFAULT_CONFIG: CircuitBreakerConfig = { ...STRICT_DEFAULT_CIRCUIT_BREAKER };
 
 export function getLocalDayKey(ts = Date.now()): string {
   const d = new Date(ts);
@@ -52,6 +74,18 @@ export function loadCircuitBreakerConfig(): CircuitBreakerConfig {
         typeof p.maxDailyNetLossPct === 'number' && Number.isFinite(p.maxDailyNetLossPct)
           ? Math.min(-5, Math.max(-80, Math.round(p.maxDailyNetLossPct)))
           : DEFAULT_CONFIG.maxDailyNetLossPct,
+      dailyProfitTargetPct:
+        typeof p.dailyProfitTargetPct === 'number' && Number.isFinite(p.dailyProfitTargetPct)
+          ? Math.max(0, Math.min(500, Math.round(p.dailyProfitTargetPct)))
+          : DEFAULT_CONFIG.dailyProfitTargetPct,
+      stopOnSingleTp2:
+        typeof p.stopOnSingleTp2 === 'boolean'
+          ? p.stopOnSingleTp2
+          : DEFAULT_CONFIG.stopOnSingleTp2,
+      maxConcurrentOpen:
+        typeof p.maxConcurrentOpen === 'number' && Number.isFinite(p.maxConcurrentOpen)
+          ? Math.max(0, Math.min(20, Math.round(p.maxConcurrentOpen)))
+          : DEFAULT_CONFIG.maxConcurrentOpen,
       manualResumeDayKey: typeof p.manualResumeDayKey === 'string' ? p.manualResumeDayKey : null,
     };
   } catch {
@@ -64,6 +98,9 @@ export function saveCircuitBreakerConfig(next: CircuitBreakerConfig): CircuitBre
     enabled: Boolean(next.enabled),
     maxDailySlHits: Math.max(1, Math.min(10, Math.round(next.maxDailySlHits))),
     maxDailyNetLossPct: Math.min(-5, Math.max(-80, Math.round(next.maxDailyNetLossPct))),
+    dailyProfitTargetPct: Math.max(0, Math.min(500, Math.round(next.dailyProfitTargetPct))),
+    stopOnSingleTp2: Boolean(next.stopOnSingleTp2),
+    maxConcurrentOpen: Math.max(0, Math.min(20, Math.round(next.maxConcurrentOpen))),
     manualResumeDayKey: next.manualResumeDayKey ?? null,
   };
   if (typeof window !== 'undefined') {
@@ -77,6 +114,10 @@ export function saveCircuitBreakerConfig(next: CircuitBreakerConfig): CircuitBre
   return clean;
 }
 
+export function resetCircuitBreakerToStrictDefaults(): CircuitBreakerConfig {
+  return saveCircuitBreakerConfig({ ...STRICT_DEFAULT_CIRCUIT_BREAKER });
+}
+
 export function evaluateDailyCircuitBreaker(
   signals: RecordedSignal[],
   now = Date.now(),
@@ -86,47 +127,150 @@ export function evaluateDailyCircuitBreaker(
   const dayKey = getLocalDayKey(now);
 
   let slHitsToday = 0;
+  let tp2HitsToday = 0;
   let winsToday = 0;
   let netRoiToday = 0;
+  let openCount = 0;
+  let lastSlSymbol: string | null = null;
+  let lastSlAt = 0;
+  let lastTp2Symbol: string | null = null;
+  let lastTp2At = 0;
 
   for (const s of signals) {
-    const isClosedToday =
-      (s.outcome === 'sl_hit' ||
-        s.outcome === 'tp2_hit' ||
-        (s.outcome === 'tp1_hit' && Boolean(s.closedAt || s.closedAtTp1))) &&
-      getLocalDayKey(s.closedAt ?? s.lastUpdatedAt ?? s.recordedAt) === dayKey;
-    if (!isClosedToday) continue;
+    const isClosed =
+      s.outcome === 'sl_hit' ||
+      s.outcome === 'tp2_hit' ||
+      (s.outcome === 'tp1_hit' && Boolean(s.closedAt || s.closedAtTp1));
+    const roi = Number.isFinite(s.roiPct) ? s.roiPct : 0;
 
-    netRoiToday += Number.isFinite(s.roiPct) ? s.roiPct : 0;
-    if (s.outcome === 'sl_hit') slHitsToday += 1;
-    else winsToday += 1;
+    if (!isClosed) {
+      openCount += 1;
+      // Strict 50% lockout: also catch live open signals actively sitting at >= +50% today
+      const activeTs = s.lastUpdatedAt ?? s.recordedAt;
+      if (roi >= 50 && getLocalDayKey(activeTs) === dayKey) {
+        tp2HitsToday += 1;
+        if (activeTs >= lastTp2At) {
+          lastTp2At = activeTs;
+          lastTp2Symbol = s.symbol || null;
+        }
+      }
+      continue;
+    }
+
+    const closedTs = s.closedAt ?? s.lastUpdatedAt ?? s.recordedAt;
+    if (getLocalDayKey(closedTs) !== dayKey) continue;
+
+    netRoiToday += roi;
+    if (s.outcome === 'sl_hit') {
+      slHitsToday += 1;
+      if (closedTs >= lastSlAt) {
+        lastSlAt = closedTs;
+        lastSlSymbol = s.symbol || null;
+      }
+    } else {
+      winsToday += 1;
+      if (s.outcome === 'tp2_hit' || roi >= 50) {
+        tp2HitsToday += 1;
+        if (closedTs >= lastTp2At) {
+          lastTp2At = closedTs;
+          lastTp2Symbol = s.symbol || null;
+        }
+      }
+    }
   }
 
   const netRoiTodayPct = Number(netRoiToday.toFixed(1));
   const manuallyResumed = config.manualResumeDayKey === dayKey;
+  const singleSlTriggered = slHitsToday >= 1;
+  const openCapReached =
+    config.enabled &&
+    !manuallyResumed &&
+    config.maxConcurrentOpen > 0 &&
+    openCount >= config.maxConcurrentOpen;
+  const profitTargetReached =
+    config.enabled &&
+    !manuallyResumed &&
+    ((config.stopOnSingleTp2 && tp2HitsToday >= 1) ||
+      (config.dailyProfitTargetPct > 0 && netRoiTodayPct >= config.dailyProfitTargetPct));
 
   if (!config.enabled || manuallyResumed) {
     return {
       tripped: false,
       manuallyResumed,
       reason: null,
+      stopReasonKind: null,
+      triggerSymbol: null,
       dayKey,
       slHitsToday,
+      singleSlTriggered,
+      tp2HitsToday,
       winsToday,
       netRoiTodayPct,
+      profitTargetReached: false,
+      openCount,
+      openCapReached: false,
+      config,
+    };
+  }
+
+  if (config.stopOnSingleTp2 && tp2HitsToday >= 1) {
+    const symPart = lastTp2Symbol ? ` on $${lastTp2Symbol}` : '';
+    return {
+      tripped: true,
+      manuallyResumed: false,
+      reason: `TP2 (+50%) profit hit today${symPart} (${tp2HitsToday}x) — locked out to protect gains`,
+      stopReasonKind: 'tp2_once',
+      triggerSymbol: lastTp2Symbol,
+      dayKey,
+      slHitsToday,
+      singleSlTriggered,
+      tp2HitsToday,
+      winsToday,
+      netRoiTodayPct,
+      profitTargetReached: true,
+      openCount,
+      openCapReached,
+      config,
+    };
+  }
+
+  if (config.dailyProfitTargetPct > 0 && netRoiTodayPct >= config.dailyProfitTargetPct) {
+    return {
+      tripped: true,
+      manuallyResumed: false,
+      reason: `Daily profit target reached (+${netRoiTodayPct.toFixed(1)}% / +${config.dailyProfitTargetPct}%) — locked out`,
+      stopReasonKind: 'profit_target',
+      triggerSymbol: lastTp2Symbol,
+      dayKey,
+      slHitsToday,
+      singleSlTriggered,
+      tp2HitsToday,
+      winsToday,
+      netRoiTodayPct,
+      profitTargetReached: true,
+      openCount,
+      openCapReached,
       config,
     };
   }
 
   if (slHitsToday >= config.maxDailySlHits) {
+    const symPart = lastSlSymbol ? ` on $${lastSlSymbol}` : '';
     return {
       tripped: true,
       manuallyResumed: false,
-      reason: `Daily SL cap reached (${slHitsToday}/${config.maxDailySlHits} stop-loss hits today)`,
+      reason: `Daily SL safety trigger${symPart} (${slHitsToday}/${config.maxDailySlHits} stop-loss today)`,
+      stopReasonKind: 'sl_limit',
+      triggerSymbol: lastSlSymbol,
       dayKey,
       slHitsToday,
+      singleSlTriggered,
+      tp2HitsToday,
       winsToday,
       netRoiTodayPct,
+      profitTargetReached,
+      openCount,
+      openCapReached,
       config,
     };
   }
@@ -136,10 +280,37 @@ export function evaluateDailyCircuitBreaker(
       tripped: true,
       manuallyResumed: false,
       reason: `Daily max-loss reached (${netRoiTodayPct.toFixed(1)}% vs ${config.maxDailyNetLossPct}% limit)`,
+      stopReasonKind: 'net_loss',
+      triggerSymbol: lastSlSymbol,
       dayKey,
       slHitsToday,
+      singleSlTriggered,
+      tp2HitsToday,
       winsToday,
       netRoiTodayPct,
+      profitTargetReached,
+      openCount,
+      openCapReached,
+      config,
+    };
+  }
+
+  if (openCapReached) {
+    return {
+      tripped: true,
+      manuallyResumed: false,
+      reason: `Max open signals cap reached (${openCount}/${config.maxConcurrentOpen} active)`,
+      stopReasonKind: 'open_cap',
+      triggerSymbol: null,
+      dayKey,
+      slHitsToday,
+      singleSlTriggered,
+      tp2HitsToday,
+      winsToday,
+      netRoiTodayPct,
+      profitTargetReached,
+      openCount,
+      openCapReached: true,
       config,
     };
   }
@@ -148,10 +319,17 @@ export function evaluateDailyCircuitBreaker(
     tripped: false,
     manuallyResumed: false,
     reason: null,
+    stopReasonKind: null,
+    triggerSymbol: null,
     dayKey,
     slHitsToday,
+    singleSlTriggered,
+    tp2HitsToday,
     winsToday,
     netRoiTodayPct,
+    profitTargetReached: false,
+    openCount,
+    openCapReached: false,
     config,
   };
 }

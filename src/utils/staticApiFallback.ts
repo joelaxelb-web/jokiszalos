@@ -5386,7 +5386,7 @@ async function auditStaticPoolWithRealOnChain(
   const isNewStrict = source === 'newly_released_strict';
   const isUltra = isNewStrict && ultraStrict;
   const minWrReq = isUltra ? 72 : 70;
-  const minAccumReq = isUltra ? 2000 : 1000;
+  const minAccumReq = isUltra ? 2000 : isNewStrict ? 1500 : 1000;
   const strictFailures: string[] = [];
   if (whaleMetrics.winRatePct < minWrReq) {
     strictFailures.push(`Whale win-rate ${whaleMetrics.winRatePct}% < ${minWrReq}%`);
@@ -5454,8 +5454,14 @@ async function auditStaticPoolWithRealOnChain(
       strictFailures.push('Honeypot risk: insufficient sell activity');
     }
   } else if (isNewStrict) {
-    if (tok.volume1h < 3_000 && tok.txns1hBuys < 20) {
-      strictFailures.push('1h traction too thin');
+    if (tok.volume1h < 5_000 || tok.txns1hBuys < 15) {
+      strictFailures.push('1h traction too thin (needs >=$5K vol & >=15 buys)');
+    }
+    if (tok.txns1hBuys >= 20 && tok.txns1hSells < 3) {
+      strictFailures.push('Honeypot risk: insufficient sell activity');
+    }
+    if (tok.marketCap > 0 && tok.liquidityUsd > tok.marketCap * 1.5) {
+      strictFailures.push('Suspicious LP/MCap ratio (>1.5x)');
     }
     if (tok.marketCap > 2_500_000) {
       strictFailures.push('Market cap > $2.5M');
@@ -11207,13 +11213,35 @@ async function dispatchStaticApiFallback(
           (b.expectancy?.profitFactor ?? 0) - (a.expectancy?.profitFactor ?? 0) ||
           (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
       );
+    const getNewlyReleasedPotentialScore = (item: EarlyWhaleEntryCoin) => {
+      const accumUsd =
+        item.accumulatedByWhale?.totalAccumulatedUsd ??
+        item.accumulatedByWhale?.accumulatedUsd ??
+        0;
+      const accumScore = Math.min(20, Math.log10(Math.max(100, accumUsd) / 100) * 8);
+      const liqScore = Math.min(14, Math.log10(Math.max(1_000, item.liquidityUsd) / 1_000) * 7);
+      const volLiq = item.volume1h / Math.max(1, item.liquidityUsd);
+      const turnoverBonus =
+        volLiq >= 0.3 && volLiq <= 4.0
+          ? Math.min(8, volLiq * 3.5)
+          : volLiq > 8
+          ? -4
+          : volLiq < 0.15
+          ? -3
+          : 2;
+      const pfScore = Math.min(12, Math.max(0, (item.expectancy?.profitFactor ?? 0) * 4));
+      const evScore = Math.min(10, Math.max(0, (item.expectancy?.expectedPct ?? 0) * 0.4));
+      const trustScore = Math.min(25, (item.whaleTrustScore ?? 0) * 0.25);
+      const safetyBonus = Math.max(0, (item.rugSafetyScore - 72) * 0.25);
+      const tierBoost = getReleasePriorityTier(item) * 6;
+      return accumScore + liqScore + turnoverBonus + pfScore + evScore + trustScore + safetyBonus + tierBoost;
+    };
     const sortPrioritizedNewlyReleased = (arr: EarlyWhaleEntryCoin[]) =>
       arr.sort(
         (a, b) =>
+          getNewlyReleasedPotentialScore(b) - getNewlyReleasedPotentialScore(a) ||
           getReleasePriorityTier(b) - getReleasePriorityTier(a) ||
-          (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0) ||
-          (b.whaleTrustScore ?? 0) - (a.whaleTrustScore ?? 0) ||
-          (b.expectancy?.profitFactor ?? 0) - (a.expectancy?.profitFactor ?? 0)
+          (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
       );
     sortByTrust(followedEntries);
     sortByTrust(suggestedEntries);
@@ -11238,7 +11266,7 @@ async function dispatchStaticApiFallback(
       strictQualifiedCount: followedEntries.filter((e) => e.strictFilterPassed).length,
       newlyReleasedStrictCount: newlyReleasedEntries.filter((e) => e.strictFilterPassed).length,
       minWinRateRequired: isUltraStrict ? 72 : 70,
-      minAccumulationUsdRequired: isUltraStrict ? 2000 : 1000,
+      minAccumulationUsdRequired: isUltraStrict ? 2000 : 1500,
       scanDiagnostics: {
         mode: isUltraStrict ? 'ultra_strict' : 'std',
         totalDiscovered: tokens.length,

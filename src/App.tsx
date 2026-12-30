@@ -3157,6 +3157,7 @@ export default function App() {
       swingStochOversoldThreshold?: number;
       swingRsiOversoldThreshold?: number;
       swingWatchSymbols?: string[];
+      enabledChains?: string[];
     }) => {
       const res = await fetch('/api/telegram/subscription', {
         method: 'POST',

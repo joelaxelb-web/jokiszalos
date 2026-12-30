@@ -1,0 +1,35 @@
+name = "quenvora-sentiment-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[triggers]
+# */10 * * * * = delta-gated market snapshot refresh
+# 0 1 * * *    = daily calibration & audit rollup
+crons = ["*/10 * * * *", "0 1 * * *"]
+
+[vars]
+AI_DAILY_CAP = "150"
+CORE_ORIGIN_URL = "https://quenvora.web.id"
+PRIMARY_LLM_MODEL = "gpt-4o-mini"
+FALLBACK_LLM_MODEL = "gemini-2.5-flash"
+
+[[kv_namespaces]]
+binding = "SENTIMENT_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "quenvora-signals"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[[queues.producers]]
+binding = "SENTIMENT_QUEUE"
+queue = "quenvora-sentiment-jobs"
+
+[[queues.consumers]]
+queue = "quenvora-sentiment-jobs"
+max_batch_size = 3
+max_batch_timeout = 10
+max_retries = 2
+max_concurrency = 1
+dead_letter_queue = "quenvora-sentiment-dlq"

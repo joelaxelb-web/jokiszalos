@@ -27,6 +27,7 @@ import {
   CIRCUIT_BREAKER_EVENT,
   evaluateDailyCircuitBreaker,
   loadCircuitBreakerConfig,
+  resetCircuitBreakerToStrictDefaults,
   saveCircuitBreakerConfig,
   type CircuitBreakerConfig,
 } from '../utils/circuitBreaker';
@@ -40,6 +41,7 @@ import {
   formatSignedPct,
   getPumpFunChainMeta,
 } from '../utils/solanaWallet';
+import { TpSlDistanceBar } from './TpSlDistanceBar';
 
 interface SignalPerformancePanelProps {
   mode: SignalMode;
@@ -459,28 +461,30 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
           </div>
         )}
 
-        {/* Daily Max-Loss Circuit Breaker Strip */}
+        {/* Daily Guard Circuit Breaker Strip (SL Cap, Max Loss, Profit Target, 1x TP2 Stop, Open Cap) */}
         <div
           className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11px] ${
-            circuitStatus.tripped
+            circuitStatus.tripped && circuitStatus.profitTargetReached
+              ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-100'
+              : circuitStatus.tripped
               ? 'border-rose-500/45 bg-rose-500/12 text-rose-100'
               : 'border-slate-800/80 bg-[#0F1623] text-slate-300'
           }`}
         >
           <div className="flex flex-wrap items-center gap-2 min-w-0">
-            {circuitStatus.tripped ? (
+            {circuitStatus.tripped && !circuitStatus.profitTargetReached ? (
               <ShieldAlert className="h-3.5 w-3.5 text-rose-300 shrink-0" />
             ) : (
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
             )}
             <span className="font-medium">
               {circuitStatus.tripped
-                ? `New Signals Paused · ${circuitStatus.reason}`
-                : `Daily Guard: ${circuitStatus.slHitsToday}/${cbConfig.maxDailySlHits} SL · Today ${formatSignedPct(circuitStatus.netRoiTodayPct)}`}
+                ? `Recommendations Paused · ${circuitStatus.reason}`
+                : `Daily Guard: ${circuitStatus.slHitsToday}/${cbConfig.maxDailySlHits} SL · Open ${circuitStatus.openCount}${cbConfig.maxConcurrentOpen > 0 ? `/${cbConfig.maxConcurrentOpen}` : ''} · Today ${formatSignedPct(circuitStatus.netRoiTodayPct)}${cbConfig.dailyProfitTargetPct > 0 ? ` / +${cbConfig.dailyProfitTargetPct}%` : ''}`}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
-            <label className="inline-flex items-center gap-1 text-slate-400">
+            <label className="inline-flex items-center gap-1 text-slate-400" title="Auto-stop after this many SL hits today">
               <span>SL</span>
               <select
                 aria-label="Max daily stop-loss hits"
@@ -493,7 +497,7 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
                 ))}
               </select>
             </label>
-            <label className="inline-flex items-center gap-1 text-slate-400">
+            <label className="inline-flex items-center gap-1 text-slate-400" title="Auto-stop when today net loss reaches this limit">
               <span>Max</span>
               <select
                 aria-label="Max daily net loss percent"
@@ -503,6 +507,44 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
               >
                 {[-15, -25, -35, -50].map((v) => (
                   <option key={v} value={v}>{v}%</option>
+                ))}
+              </select>
+            </label>
+            <label className="inline-flex items-center gap-1 text-slate-400" title="Auto-pause after reaching daily profit target">
+              <span>TP</span>
+              <select
+                aria-label="Daily profit target percent"
+                value={cbConfig.dailyProfitTargetPct}
+                onChange={(e) => handleUpdateCb({ dailyProfitTargetPct: Number(e.target.value) })}
+                className="rounded border border-slate-700 bg-[#090D16] px-1 py-0.5 text-slate-200"
+              >
+                {[0, 25, 50, 75, 100, 150].map((v) => (
+                  <option key={v} value={v}>{v === 0 ? 'Manual' : `+${v}%`}</option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={() => handleUpdateCb({ stopOnSingleTp2: !cbConfig.stopOnSingleTp2 })}
+              title="Automatically pause new recommendations after hitting 1x TP2 (+50%) profit today"
+              className={`rounded border px-1.5 py-0.5 transition-colors ${
+                cbConfig.stopOnSingleTp2
+                  ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                  : 'border-slate-700 bg-[#090D16] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              1x TP2: {cbConfig.stopOnSingleTp2 ? 'AUTO' : 'MANUAL'}
+            </button>
+            <label className="inline-flex items-center gap-1 text-slate-400" title="Max concurrent open signals">
+              <span>Open</span>
+              <select
+                aria-label="Max concurrent open signals"
+                value={cbConfig.maxConcurrentOpen}
+                onChange={(e) => handleUpdateCb({ maxConcurrentOpen: Number(e.target.value) })}
+                className="rounded border border-slate-700 bg-[#090D16] px-1 py-0.5 text-slate-200"
+              >
+                {[0, 2, 3, 4, 5, 8, 10].map((n) => (
+                  <option key={n} value={n}>{n === 0 ? 'Off' : n}</option>
                 ))}
               </select>
             </label>
@@ -541,7 +583,20 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
                     : 'border-slate-700 bg-[#090D16] text-slate-400'
                 }`}
               >
-                {cbConfig.enabled ? 'ON' : 'OFF'}
+                {cbConfig.enabled ? 'AUTO' : 'MANUAL'}
+              </button>
+            )}
+            {(!cbConfig.enabled ||
+              cbConfig.maxDailySlHits > 1 ||
+              cbConfig.dailyProfitTargetPct !== 50 ||
+              !cbConfig.stopOnSingleTp2) && (
+              <button
+                type="button"
+                onClick={() => setCbConfig(resetCircuitBreakerToStrictDefaults())}
+                title="Reset to strict defaults: AUTO, 1x SL, +50% TP target, 1x TP2 stop"
+                className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-emerald-200 hover:bg-emerald-500/25"
+              >
+                Strict 50%/1SL
               </button>
             )}
           </div>
@@ -875,6 +930,18 @@ export const SignalPerformancePanel: React.FC<SignalPerformancePanelProps> = Rea
                           <span className="text-emerald-300/90">TP1 {formatPrice(sig.tp1PriceUsd)}</span>
                           <span className="text-rose-300/90">SL {formatPrice(sig.slPriceUsd)}</span>
                         </div>
+                        {(sig.outcome === 'active' || (sig.outcome === 'tp1_hit' && sig.tp2HuntActive && !sig.closedAt)) && (
+                          <TpSlDistanceBar
+                            currentPriceUsd={sig.currentPriceUsd || sig.entryPriceUsd}
+                            entryPriceUsd={sig.entryPriceUsd}
+                            tp1PriceUsd={sig.tp1PriceUsd}
+                            tp2PriceUsd={sig.tp2PriceUsd}
+                            slPriceUsd={sig.slPriceUsd}
+                            trailingFloorPriceUsd={sig.trailingFloorPriceUsd}
+                            tp2HuntActive={Boolean(sig.tp2HuntActive && !sig.closedAt)}
+                            compact
+                          />
+                        )}
                       </div>
 
                       <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">

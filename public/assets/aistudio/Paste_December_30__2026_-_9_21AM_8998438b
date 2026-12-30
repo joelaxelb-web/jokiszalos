@@ -1,0 +1,2425 @@
+
+Skema daftar pantau dinamis supaya token yang sedang sering dibuka pengguna otomatis masuk prioritas Cron tanpa boros kuota
+
+Supaya token yang sedang ramai dibuka otomatis naik prioritas tanpa memicu panggilan AI langsung dari klik pengguna, pakai skor minat berbasis peluruhan waktu (time-decay) di Cloudflare D1 lalu sinkronkan daftar ringkasnya ke Workers KV (watchlist:tiered). Dengan pola ini, trafik pengguna hanya menaikkan skor antrean secara ringan (dedup per pengunjung + write-behind), sedangkan Cron Trigger tetap memegang kendali penuh atas kuota harian lewat delta gate dan batas slot per tier.
+
+Pembagian Tier & Batas Kuota
+
+
+Tier	Kriteria	Jadwal Cek Cron	Max Staleness	Batas Slot
+Core (T0)	Token jangkar tetap (SOL, ETH, ARB, SUI)	Tiap 10 menit	2 jam	4 token
+Hot (T1)	Skor minat tertinggi & aktif dalam 6 jam terakhir	Tiap 10 menit	3 jam	Maks. 12 token
+Warm (T2)	Pernah dibuka 6–24 jam terakhir	Tiap 30 menit	8 jam	Maks. 24 token
+Cold (T3)	Tidak aktif > 24 jam	Tidak dipolling Cron	On-demand via Queue	Tanpa batas
+
+Pembagian Tier & Batas KuotaEkspor ke Spreadsheet
+• Peluruhan skor (exponential decay): Pakai waktu paruh (half-life) 6 jam (0.5 ** (ageHours / 6)), jadi token yang sempat viral kemarin otomatis turun ke T2/T3 begitu sepi dan slot T1 langsung dipakai token lain yang sedang ramai.
+• Anti-spam & hemat tulis D1: Saat pengguna memanggil GET /api/sentiment/:symbol, lakukan deduplikasi per kombinasi symbol + hash(IP/wallet) + jendela 15 menit lewat Cache API Cloudflare (caches.default), lalu catat hit lewat ctx.waitUntil(...) supaya respons ke pengguna tidak ikut menunggu.
+• Pengaman token asing (allowlist): Validasi simbol terhadap katalog token yang didukung sebelum masuk tabel token_interest, sehingga bot yang menembak URL acak (/api/sentiment/SPAM123) tidak bisa memenuhi slot T1.
+• Alokasi kuota harian (AI_DAILY_CAP): Sisihkan sekitar 60% anggaran harian untuk T0 + T1, 25% untuk T2, dan 15% cadangan untuk permintaan pertama token T3 yang belum ada di KV.
+
+Skema Tabel D1 (watchlist.sql)
+
+sql
+CREATE TABLE IF NOT EXISTS token_interest (
+  symbol TEXT PRIMARY KEY,
+  is_core INTEGER NOT NULL DEFAULT 0,
+  decayed_score REAL NOT NULL DEFAULT 0,
+  unique_hits_window INTEGER NOT NULL DEFAULT 0,
+  tier TEXT NOT NULL DEFAULT 'T3', -- 'T0' | 'T1' | 'T2' | 'T3'
+  last_hit_at INTEGER NOT NULL,
+  last_decay_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_interest_tier
+  ON token_interest(tier, decayed_score DESC);
+Gunakan kode dengan hati-hati.
+
+Kerangka Worker (Catat Hit, Rebalance Tier, dan Baca di Cron)
+
+ts
+export interface Env {
+  DB: D1Database;
+  SENTIMENT_KV: KVNamespace;
+  SENTIMENT_QUEUE: Queue<{ symbol: string; reason: "delta" | "stale" | "ondemand" }>;
+}
+
+interface TieredWatchlist {
+  T0: string[];
+  T1: string[];
+  T2: string[];
+  updatedAt: number;
+}
+
+const HALF_LIFE_MS = 6 * 60 * 60 * 1000;
+const T1_LIMIT = 12;
+const T2_LIMIT = 24;
+const T1_MIN_SCORE = 3; // minimal ~3 pengunjung unik dalam jendela aktif
+const T2_MIN_SCORE = 1;
+
+export async function recordTokenView(
+  request: Request,
+  symbol: string,
+  env: Env
+): Promise<void> {
+  const viewer =
+    request.headers.get("cf-connecting-ip") ||
+    request.headers.get("x-wallet-address") ||
+    "anon";
+  const bucket = Math.floor(Date.now() / (15 * 60 * 1000));
+  const dedupKey = new Request(
+    `https://internal.quenvora{symbol}/${bucket}/${encodeURIComponent(viewer)}`
+  );
+
+  const cache = caches.default;
+  if (await cache.match(dedupKey)) return;
+
+  await cache.put(
+    dedupKey,
+    new Response("1", { headers: { "cache-control": "max-age=900" } })
+  );
+
+  const now = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO token_interest (symbol, decayed_score, unique_hits_window, last_hit_at, last_decay_at)
+     VALUES (?, 1.0, 1, ?, ?)
+     ON CONFLICT(symbol) DO UPDATE SET
+       decayed_score = decayed_score * pow(0.5, MAX(0, (? - last_decay_at)) / ?) + 1.0,
+       unique_hits_window = unique_hits_window + 1,
+       last_hit_at = ?,
+       last_decay_at = ?`
+  )
+    .bind(symbol, now, now, now, HALF_LIFE_MS, now, now)
+    .run();
+}
+
+export async function rebalanceWatchlist(env: Env): Promise<TieredWatchlist> {
+  const now = Date.now();
+  const { results } = await env.DB.prepare(
+    `SELECT symbol, is_core, decayed_score, last_decay_at
+     FROM token_interest`
+  ).all<{
+    symbol: string;
+    is_core: number;
+    decayed_score: number;
+    last_decay_at: number;
+  }>();
+
+  const scored = results.map((row) => {
+    const elapsed = Math.max(0, now - row.last_decay_at);
+    const freshScore = row.decayed_score * Math.pow(0.5, elapsed / HALF_LIFE_MS);
+    return { ...row, freshScore };
+  });
+
+  const T0 = scored.filter((r) => r.is_core === 1).map((r) => r.symbol);
+  const nonCore = scored
+    .filter((r) => r.is_core === 0)
+    .sort((a, b) => b.freshScore - a.freshScore);
+
+  const T1 = nonCore
+    .filter((r) => r.freshScore >= T1_MIN_SCORE)
+    .slice(0, T1_LIMIT)
+    .map((r) => r.symbol);
+
+  const t1Set = new Set(T1);
+  const T2 = nonCore
+    .filter((r) => !t1Set.has(r.symbol) && r.freshScore >= T2_MIN_SCORE)
+    .slice(0, T2_LIMIT)
+    .map((r) => r.symbol);
+
+  const t2Set = new Set(T2);
+  const updates = scored.map((r) => {
+    const tier = r.is_core
+      ? "T0"
+      : t1Set.has(r.symbol)
+        ? "T1"
+        : t2Set.has(r.symbol)
+          ? "T2"
+          : "T3";
+    return env.DB.prepare(
+      `UPDATE token_interest
+       SET decayed_score = ?, tier = ?, unique_hits_window = 0, last_decay_at = ?
+       WHERE symbol = ?`
+    ).bind(r.freshScore, tier, now, r.symbol);
+  });
+
+  if (updates.length > 0) await env.DB.batch(updates);
+
+  const snapshot: TieredWatchlist = { T0, T1, T2, updatedAt: now };
+  await env.SENTIMENT_KV.put("watchlist:tiered", JSON.stringify(snapshot), {
+    expirationTtl: 3600,
+  });
+  return snapshot;
+}
+Gunakan kode dengan hati-hati.
+
+Cara Menggabungkan ke fetch & scheduled
+
+• Di fetch (GET /api/sentiment/:symbol): Validasi symbol terhadap katalog resmi, jalankan ctx.waitUntil(recordTokenView(request, symbol, env)), lalu baca sentiment:{symbol} dari KV. Kalau sentiment:{symbol} masih kosong (token T3 yang baru dicari), kirim satu job reason: "ondemand" dengan kunci lock:{symbol} hanya jika sisa cadangan kuota T3 masih tersedia, lalu balas 202 Pending.
+• Di scheduled (Cron tiap 10 menit): Panggil rebalanceWatchlist(env) setiap 30 menit (saat new Date(event.scheduledTime).getUTCMinutes() % 30 === 0), lalu baca watchlist:tiered dari KV. Proses T0 + T1 di setiap siklus 10 menit dan ikutkan T2 hanya pada siklus menit ke-0 dan ke-30, semuanya tetap melewati delta gate yang sudah dibuat sebelumnya.
+Kalau mau lanjut merakit sisanya, aku bisa buatkan:
+Fungsi generateSentimentJSON lengkap dengan JSON Schema dan validasi keluaran untuk sentimen altcoin + level FibonacciLogika Calibrator harian untuk memperbarui bobot fitur dan lessons_json di D1
+Coba tanpa personalisasi
+
+Logika Calibrator harian (pembaruan bobot fitur + ringkasan lessons_json untuk RAG)
+
+Logika Calibrator harian paling aman dijalankan secara deterministik penuh (tanpa memanggil LLM lagi) dari tabel D1 signal_ledger 30 hari terakhir: ia menghitung kontribusi tiap fitur (whale_score, sentiment_score, fib_score) per rezim pasar dengan step limit maksimal 8% per siklus, mengkalibrasi ulang min_confidence lewat Brier score, menyusun lessons_json terstruktur untuk RAG, lalu menyimpannya sebagai kandidat SHADOW agar diuji oleh maybePromoteShadowConfig.
+
+Cara Kerja Kalibrasi Harian
+
+• Pemisahan per rezim (trend_up, trend_down, range): Bobot dihitung terpisah per rezim pasar dan hanya diperbarui bila jumlah sinyal selesai (WIN atau LOSS) pada rezim tersebut mencapai minimal 30 sampel; di bawah itu, bobot lama dipertahankan apa adanya.
+• Pembaruan bobot dengan edge & step limit: Untuk setiap fitur, Worker menghitung korelasi arah sederhana (signed edge) antara skor fitur dan net_return_pct. Bobot baru digeser lembut dengan LEARNING_RATE = 0.25, dijepit agar tidak berubah lebih dari ±0.08 (step limit) dari bobot ACTIVE, dibatasi di rentang [0.10, 0.70] supaya tidak ada satu indikator pun yang mati atau mendominasi penuh, lalu dinormalisasi agar jumlahnya selalu 1.0.
+• Kalibrasi min_confidence: Worker mencari ambang batas di rentang 0.55–0.85 (langkah 0.05) yang menghasilkan expectancy bersih tertinggi dengan syarat masih menyisakan minimal 20 sinyal—ini mencegah filter menjadi terlalu ketat sampai situs berhenti mengeluarkan analisis.
+• Ringkasan lessons_json tanpa kuota AI: Worker mengelompokkan kombinasi fitur (misalnya whale_high + sentiment_low di rezim range) yang paling sering LOSS dan paling konsisten WIN, lalu memformatnya menjadi kalimat pendek berbasis data untuk disisipkan ke blok konteks RAG di generateSentimentJSON.
+
+Implementasi src/calibrator.ts
+
+ts
+export interface Env {
+  DB: D1Database;
+  SENTIMENT_KV: KVNamespace;
+}
+
+type Regime = "trend_up" | "trend_down" | "range";
+type FeatureWeights = { whale: number; sentiment: number; fib: number };
+type WeightsByRegime = Record<Regime, FeatureWeights>;
+
+interface LedgerRow {
+  regime: Regime;
+  confidence: number;
+  whale_score: number;
+  sentiment_score: number;
+  fib_score: number;
+  status: "WIN" | "LOSS";
+  net_return_pct: number;
+}
+
+const REGIMES: Regime[] = ["trend_up", "trend_down", "range"];
+const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+const MIN_REGIME_SAMPLES = 30;
+const MAX_STEP = 0.08;
+const MIN_WEIGHT = 0.1;
+const MAX_WEIGHT = 0.7;
+const LEARNING_RATE = 0.25;
+
+const clamp = (v: number, lo: number, hi: number): number =>
+  Math.min(hi, Math.max(lo, v));
+
+const round3 = (v: number): number => Math.round(v * 1000) / 1000;
+
+function normalizeWeights(w: FeatureWeights): FeatureWeights {
+  const bounded: FeatureWeights = {
+    whale: clamp(w.whale, MIN_WEIGHT, MAX_WEIGHT),
+    sentiment: clamp(w.sentiment, MIN_WEIGHT, MAX_WEIGHT),
+    fib: clamp(w.fib, MIN_WEIGHT, MAX_WEIGHT),
+  };
+  const sum = bounded.whale + bounded.sentiment + bounded.fib;
+  return {
+    whale: round3(bounded.whale / sum),
+    sentiment: round3(bounded.sentiment / sum),
+    fib: round3(1 - round3(bounded.whale / sum) - round3(bounded.sentiment / sum)),
+  };
+}
+
+function updateRegimeWeights(
+  current: FeatureWeights,
+  rows: LedgerRow[]
+): FeatureWeights {
+  if (rows.length < MIN_REGIME_SAMPLES) return current;
+
+  const scoreEdge = (pick: (r: LedgerRow) => number): number => {
+    let weightedSum = 0;
+    let absSum = 0;
+    for (const r of rows) {
+      const f = clamp(pick(r), 0, 1);
+      const outcome = r.status === "WIN" ? 1 : -1;
+      const returnWeight = clamp(Math.abs(r.net_return_pct) / 2, 0.5, 2.5);
+      weightedSum += (f - 0.5) * outcome * returnWeight;
+      absSum += returnWeight;
+    }
+    return absSum > 0 ? weightedSum / absSum : 0;
+  };
+
+  const rawTargets: FeatureWeights = {
+    whale: Math.max(0.05, current.whale + scoreEdge((r) => r.whale_score) * LEARNING_RATE),
+    sentiment: Math.max(
+      0.05,
+      current.sentiment + scoreEdge((r) => r.sentiment_score) * LEARNING_RATE
+    ),
+    fib: Math.max(0.05, current.fib + scoreEdge((r) => r.fib_score) * LEARNING_RATE),
+  };
+
+  const targetNorm = normalizeWeights(rawTargets);
+  const stepped: FeatureWeights = {
+    whale: current.whale + clamp(targetNorm.whale - current.whale, -MAX_STEP, MAX_STEP),
+    sentiment:
+      current.sentiment +
+      clamp(targetNorm.sentiment - current.sentiment, -MAX_STEP, MAX_STEP),
+    fib: current.fib + clamp(targetNorm.fib - current.fib, -MAX_STEP, MAX_STEP),
+  };
+
+  return normalizeWeights(stepped);
+}
+
+function calibrateMinConfidence(currentThreshold: number, rows: LedgerRow[]): number {
+  if (rows.length < 40) return currentThreshold;
+
+  let bestThreshold = currentThreshold;
+  let bestExpectancy = -Infinity;
+
+  for (let t = 0.55; t <= 0.851; t += 0.05) {
+    const threshold = Math.round(t * 100) / 100;
+    const subset = rows.filter((r) => r.confidence >= threshold);
+    if (subset.length < 20) continue;
+
+    const avgReturn =
+      subset.reduce((acc, r) => acc + r.net_return_pct, 0) / subset.length;
+    if (avgReturn > bestExpectancy) {
+      bestExpectancy = avgReturn;
+      bestThreshold = threshold;
+    }
+  }
+
+  return (
+    Math.round(
+      clamp(bestThreshold, currentThreshold - 0.05, currentThreshold + 0.05) * 100
+    ) / 100
+  );
+}
+
+function bucketLabel(r: LedgerRow): string {
+  const whale = r.whale_score >= 0.65 ? "high_whale" : "low_whale";
+  const sent = r.sentiment_score >= 0.65 ? "high_sent" : "low_sent";
+  const fib = r.fib_score >= 0.65 ? "strong_fib" : "weak_fib";
+  return `${r.regime}|${whale}+${sent}+${fib}`;
+}
+
+function buildLessonsJson(rows: LedgerRow[]): string[] {
+  const groups = new Map<string, { n: number; wins: number; netSum: number }>();
+
+  for (const r of rows) {
+    const key = bucketLabel(r);
+    const prev = groups.get(key) ?? { n: 0, wins: 0, netSum: 0 };
+    prev.n += 1;
+    if (r.status === "WIN") prev.wins += 1;
+    prev.netSum += r.net_return_pct;
+    groups.set(key, prev);
+  }
+
+  const stats = [...groups.entries()]
+    .filter(([, g]) => g.n >= 8)
+    .map(([key, g]) => ({
+      key,
+      n: g.n,
+      winPct: Math.round((g.wins / g.n) * 100),
+      avgNet: Math.round((g.netSum / g.n) * 100) / 100,
+    }));
+
+  const warnings = stats
+    .filter((s) => s.avgNet < 0)
+    .sort((a, b) => a.avgNet - b.avgNet)
+    .slice(0, 3)
+    .map(
+      (s) =>
+        `CAUTION [${s.key}]: n=${s.n}, win_rate=${s.winPct}%, avg_net=${s.avgNet}%. Reduce confidence unless structure confirms.`
+    );
+
+  const strengths = stats
+    .filter((s) => s.avgNet > 0)
+    .sort((a, b) => b.avgNet - a.avgNet)
+    .slice(0, 3)
+    .map(
+      (s) =>
+        `FAVORABLE [${s.key}]: n=${s.n}, win_rate=${s.winPct}%, avg_net=+${s.avgNet}%. Prioritize clean invalidation levels.`
+    );
+
+  return [...warnings, ...strengths];
+}
+
+export async function runDailyCalibrator(env: Env): Promise<string | null> {
+  const active = await env.DB.prepare(
+    `SELECT * FROM model_configs WHERE stage = 'ACTIVE' ORDER BY created_at DESC LIMIT 1`
+  ).first<{
+    version: string;
+    weights_json: string;
+    min_confidence: number;
+  }>();
+
+  if (!active) return null;
+
+  const since = Date.now() - WINDOW_MS;
+  const { results } = await env.DB.prepare(
+    `SELECT regime, confidence, whale_score, sentiment_score, fib_score, status, net_return_pct
+     FROM signal_ledger
+     WHERE status IN ('WIN', 'LOSS') AND resolved_at >= ?`
+  )
+    .bind(since)
+    .all<LedgerRow>();
+
+  if (results.length < MIN_REGIME_SAMPLES) return null;
+
+  const currentWeights: WeightsByRegime = JSON.parse(active.weights_json);
+  const nextWeights = {} as WeightsByRegime;
+
+  for (const regime of REGIMES) {
+    const regimeRows = results.filter((r) => r.regime === regime);
+    nextWeights[regime] = updateRegimeWeights(currentWeights[regime], regimeRows);
+  }
+
+  const nextThreshold = calibrateMinConfidence(active.min_confidence, results);
+  const lessons = buildLessonsJson(results);
+  const version = `cal-${new Date().toISOString().slice(0, 10)}`;
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE model_configs SET stage = 'ARCHIVED' WHERE stage = 'SHADOW'`
+    ),
+    env.DB.prepare(
+      `INSERT OR REPLACE INTO model_configs
+         (version, stage, weights_json, min_confidence, lessons_json, sample_size, created_at)
+       VALUES (?, 'SHADOW', ?, ?, ?, ?, ?)`
+    ).bind(
+      version,
+      JSON.stringify(nextWeights),
+      nextThreshold,
+      JSON.stringify(lessons),
+      results.length,
+      Date.now()
+    ),
+  ]);
+
+  return version;
+}
+Gunakan kode dengan hati-hati.
+
+Integrasi ke Cron & Prompt RAG
+
+• Jadwal Cron harian: Tambahkan 0 1 * * * (01:00 UTC / 08:00 WIB) di wrangler.toml, lalu pada scheduled jalankan await runDailyCalibrator(env) diikuti await maybePromoteShadowConfig(env).
+• Penyisipan ke RAG: Saat generateSentimentJSON menyusun prompt, baca config:active dari KV lalu tempelkan array lessons (maksimal 6 baris pendek) di blok konteks sistem—biaya tokennya sangat kecil (sekitar 80–120 token per panggilan) karena hanya berupa ringkasan statistik terkompresi, bukan riwayat mentah.
+• Seed awal model_configs: Sebelum siklus harian pertama jalan, isi satu baris awal dengan stage = 'ACTIVE' dan bobot seimbang per rezim (misalnya {"whale":0.35,"sentiment":0.3,"fib":0.35}) agar runDailyCalibrator selalu punya titik acuan.
+Kalau mau lanjut merakit bagian terakhirnya, aku bisa buatkan:
+Fungsi generateSentimentJSON lengkap dengan JSON Schema, validasi keluaran, dan penyisipan lessons dari config:activeEndpoint GET /api/metrics untuk menampilkan statistik sampel, win rate, dan expectancy bersih dari D1
+Coba tanpa personalisasi
+
+Endpoint metrik evaluasi publik (GET /api/metrics) yang menampilkan win rate, expectancy, dan jumlah sampel terverifikasi dari D1
+
+Endpoint GET /api/metrics di bawah ini membaca agregasi langsung dari tabel D1 signal_ledger, menyimpannya sementara di Workers KV (metrics:public:{days}d) plus header edge cache (s-maxage=300) agar trafik publik tidak membebani kueri D1, dan menyertakan caveat metodologi (read-only analytics, biaya/slippage 0,2%, serta status sampel minimum).
+
+Parameter Query yang Didukung
+
+• days: Rentang hari evaluasi yang diizinkan hanya 7, 30, atau 90 (default 30) supaya kunci cache tetap terbatas dan tidak bisa di-spam oleh bot.
+• config: Opsional—active (default, hanya menghitung sinyal dari versi konfigurasi yang sedang aktif di model_configs) atau all (seluruh riwayat terverifikasi di rentang hari tersebut).
+
+Implementasi src/metrics.ts
+
+ts
+export interface Env {
+  DB: D1Database;
+  SENTIMENT_KV: KVNamespace;
+}
+
+type Regime = "trend_up" | "trend_down" | "range";
+
+interface AggregateRow {
+  regime: Regime | null;
+  wins: number;
+  losses: number;
+  expired: number;
+  expectancy_pct: number | null;
+  avg_win_pct: number | null;
+  avg_loss_pct: number | null;
+  gross_win_sum: number | null;
+  gross_loss_sum: number | null;
+}
+
+const ALLOWED_DAYS = new Set([7, 30, 90]);
+const MIN_VERIFIED_SAMPLES = 30;
+const KV_TTL_SECONDS = 300; // 5 menit
+
+const round2 = (v: number | null | undefined): number | null =>
+  typeof v === "number" && Number.isFinite(v) ? Math.round(v * 100) / 100 : null;
+
+function formatBucket(row: AggregateRow | undefined) {
+  const wins = Number(row?.wins ?? 0);
+  const losses = Number(row?.losses ?? 0);
+  const expired = Number(row?.expired ?? 0);
+  const resolved = wins + losses;
+  const grossWin = Number(row?.gross_win_sum ?? 0);
+  const grossLossAbs = Math.abs(Number(row?.gross_loss_sum ?? 0));
+
+  return {
+    sampleSize: resolved,
+    wins,
+    losses,
+    expired,
+    lowSampleWarning: resolved < MIN_VERIFIED_SAMPLES,
+    winRatePct: resolved > 0 ? round2((wins / resolved) * 100) : null,
+    expectancyPct: resolved > 0 ? round2(row?.expectancy_pct) : null,
+    avgWinPct: wins > 0 ? round2(row?.avg_win_pct) : null,
+    avgLossPct: losses > 0 ? round2(row?.avg_loss_pct) : null,
+    profitFactor:
+      resolved > 0 && grossLossAbs > 0 ? round2(grossWin / grossLossAbs) : null,
+  };
+}
+
+export async function handlePublicMetrics(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  const url = new URL(request.url);
+  const rawDays = Number(url.searchParams.get("days") || "30");
+  const days = ALLOWED_DAYS.has(rawDays) ? rawDays : 30;
+  const scope = url.searchParams.get("config") === "all" ? "all" : "active";
+
+  const cacheKey = `metrics:public:${scope}:${days}d`;
+  const cached = await env.SENTIMENT_KV.get(cacheKey);
+  if (cached) {
+    return new Response(cached, {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "public, max-age=60, s-maxage=300",
+        "x-metrics-cache": "hit",
+      },
+    });
+  }
+
+  const activeConfig = await env.DB.prepare(
+    `SELECT version, min_confidence, created_at
+     FROM model_configs
+     WHERE stage = 'ACTIVE'
+     ORDER BY created_at DESC
+     LIMIT 1`
+  ).first<{ version: string; min_confidence: number; created_at: number }>();
+
+  const now = Date.now();
+  const sinceMs = now - days * 24 * 60 * 60 * 1000;
+  const filterByActive = scope === "active" && Boolean(activeConfig?.version);
+
+  const whereClause = filterByActive
+    ? `WHERE resolved_at >= ? AND status IN ('WIN', 'LOSS', 'EXPIRED') AND config_version = ?`
+    : `WHERE resolved_at >= ? AND status IN ('WIN', 'LOSS', 'EXPIRED')`;
+
+  const bindArgs = filterByActive
+    ? [sinceMs, activeConfig!.version]
+    : [sinceMs];
+
+  const selectCols = `
+    SUM(CASE WHEN status = 'WIN' THEN 1 ELSE 0 END) AS wins,
+    SUM(CASE WHEN status = 'LOSS' THEN 1 ELSE 0 END) AS losses,
+    SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired,
+    AVG(CASE WHEN status IN ('WIN', 'LOSS') THEN net_return_pct END) AS expectancy_pct,
+    AVG(CASE WHEN status = 'WIN' THEN net_return_pct END) AS avg_win_pct,
+    AVG(CASE WHEN status = 'LOSS' THEN net_return_pct END) AS avg_loss_pct,
+    SUM(CASE WHEN status = 'WIN' THEN net_return_pct ELSE 0 END) AS gross_win_sum,
+    SUM(CASE WHEN status = 'LOSS' THEN net_return_pct ELSE 0 END) AS gross_loss_sum
+  `;
+
+  const [overall, byRegime] = await Promise.all([
+    env.DB.prepare(
+      `SELECT NULL AS regime, ${selectCols}
+       FROM signal_ledger
+       ${whereClause}`
+    )
+      .bind(...bindArgs)
+      .first<AggregateRow>(),
+    env.DB.prepare(
+      `SELECT regime, ${selectCols}
+       FROM signal_ledger
+       ${whereClause}
+       GROUP BY regime`
+    )
+      .bind(...bindArgs)
+      .all<AggregateRow>(),
+  ]);
+
+  const regimeMap = new Map<Regime, AggregateRow>();
+  for (const row of byRegime.results) {
+    if (row.regime) regimeMap.set(row.regime, row);
+  }
+
+  const payload = JSON.stringify({
+    service: "Quenvora",
+    mode: "read-only-analytics",
+    scope,
+    activeConfigVersion: activeConfig?.version ?? null,
+    minConfidence: activeConfig?.min_confidence ?? null,
+    window: {
+      days,
+      from: new Date(sinceMs).toISOString(),
+      to: new Date(now).toISOString(),
+    },
+    overall: formatBucket(overall ?? undefined),
+    byRegime: {
+      trend_up: formatBucket(regimeMap.get("trend_up")),
+      trend_down: formatBucket(regimeMap.get("trend_down")),
+      range: formatBucket(regimeMap.get("range")),
+    },
+    methodology: {
+      resolutionRule: "Conservative candle check (invalidation evaluated before target)",
+      estimatedRoundTripCostPct: 0.2,
+      minSamplesForConfidence: MIN_VERIFIED_SAMPLES,
+      disclaimer:
+        "Historical evaluation metrics reflect past graded snapshots after estimated costs and do not guarantee future outcomes.",
+    },
+    generatedAt: new Date(now).toISOString(),
+  });
+
+  await env.SENTIMENT_KV.put(cacheKey, payload, {
+    expirationTtl: KV_TTL_SECONDS,
+  });
+
+  return new Response(payload, {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "public, max-age=60, s-maxage=300",
+      "x-metrics-cache": "miss",
+    },
+  });
+}
+Gunakan kode dengan hati-hati.
+
+Sambungkan ke Handler fetch Utama
+
+ts
+if (url.pathname === "/api/metrics" && request.method === "GET") {
+  return handlePublicMetrics(request, env);
+}
+Gunakan kode dengan hati-hati.
+
+Contoh Bentuk Respons JSON
+
+json
+{
+  "service": "Quenvora",
+  "mode": "read-only-analytics",
+  "scope": "active",
+  "activeConfigVersion": "cal-2026-12-30",
+  "minConfidence": 0.65,
+  "window": {
+    "days": 30,
+    "from": "2026-11-30T01:59:00.000Z",
+    "to": "2026-12-30T01:59:00.000Z"
+  },
+  "overall": {
+    "sampleSize": 112,
+    "wins": 64,
+    "losses": 48,
+    "expired": 14,
+    "lowSampleWarning": false,
+    "winRatePct": 57.14,
+    "expectancyPct": 0.42,
+    "avgWinPct": 2.15,
+    "avgLossPct": -1.89,
+    "profitFactor": 1.52
+  },
+  "byRegime": {
+    "trend_up": { "sampleSize": 46, "wins": 29, "losses": 17, "expired": 4, "lowSampleWarning": false, "winRatePct": 63.04, "expectancyPct": 0.78, "avgWinPct": 2.34, "avgLossPct": -1.88, "profitFactor": 2.12 },
+    "trend_down": { "sampleSize": 31, "wins": 17, "losses": 14, "expired": 5, "lowSampleWarning": false, "winRatePct": 54.84, "expectancyPct": 0.25, "avgWinPct": 2.01, "avgLossPct": -1.89, "profitFactor": 1.29 },
+    "range": { "sampleSize": 35, "wins": 18, "losses": 17, "expired": 5, "lowSampleWarning": false, "winRatePct": 51.43, "expectancyPct": 0.1, "avgWinPct": 1.98, "avgLossPct": -1.89, "profitFactor": 1.11 }
+  },
+  "methodology": {
+    "resolutionRule": "Conservative candle check (invalidation evaluated before target)",
+    "estimatedRoundTripCostPct": 0.2,
+    "minSamplesForConfidence": 30,
+    "disclaimer": "Historical evaluation metrics reflect past graded snapshots after estimated costs and do not guarantee future outcomes."
+  },
+  "generatedAt": "2026-12-30T01:59:00.000Z"
+}
+Gunakan kode dengan hati-hati.
+
+Detail Teknis Penting
+
+• Pemisahan expired dari sampleSize: Agar konsisten dengan maybePromoteShadowConfig, winRatePct dan expectancyPct dihitung dari sinyal yang benar-benar selesai (WIN dan LOSS), sementara jumlah expired tetap dibuka secara transparan di sampingnya.
+• Penanda lowSampleWarning: Saat jumlah sampel di bawah 30, flag otomatis berubah menjadi true sehingga UI Quenvora bisa menampilkan label kehati-hatian tanpa menyembunyikan data.
+Kalau mau melengkapi potongan terakhir dari pipeline ini, aku bisa buatkan:
+Fungsi generateSentimentJSON lengkap dengan JSON Schema, validasi keluaran, pencatatan otomatis ke signal_ledger, dan penyisipan lessons dari config:activeKomponen kartu UI ringan untuk menampilkan data /api/metrics di halaman Quenvora
+Coba tanpa personalisasi
+
+Buatkan contoh kode orchestrator + JSON Schema untuk output sentimen altcoin
+
+Ini implementasi lengkap src/orchestrator.ts untuk Quenvora yang menggabungkan JSON Schema ketat (structured output), penyisipan lessons dari config:active (RAG ringan), perhitungan skor akhir memakai bobot terkalibrasi per rezim, validasi arah level Fibonacci (invalidationPrice vs entryPrice vs tpPrice), serta pencatatan otomatis ke tabel D1 signal_ledger.
+
+Prinsip Desain Supaya Hemat Kuota & Konsisten
+
+• AI hanya menilai komponen terstruktur: Model mengeluarkan whaleScore, sentimentScore, fibScore, bias, level harga acuan, dan ringkasan pendek. Skor confidence akhir dihitung secara deterministik oleh server menggunakan bobot config:active per rezim (trend_up, trend_down, range) sehingga hasil runDailyCalibrator langsung berpengaruh nyata.
+• Filter publikasi otomatis: Jika confidence < activeConfig.minConfidence, status publikasi otomatis diturunkan menjadi WATCH (tetap tampil di UI sebagai riset netral, tetapi tidak dicatat sebagai sinyal aktif di signal_ledger).
+• Validasi geometri harga: Sebelum disimpan ke KV atau D1, validator memastikan untuk bullish berlaku invalidationPrice < entryPrice < tpPrice dan untuk bearish berlaku tpPrice < entryPrice < invalidationPrice. Ini mencegah halusinasi angka merusak perhitungan gradeOpenSignals.
+
+Implementasi src/orchestrator.ts
+
+ts
+export interface Env {
+  DB: D1Database;
+  SENTIMENT_KV: KVNamespace;
+  LLM_API_URL: string;
+  LLM_API_KEY: string;
+  LLM_MODEL: string;
+}
+
+export type Regime = "trend_up" | "trend_down" | "range";
+export type Bias = "bullish" | "bearish" | "neutral";
+
+export interface MarketSnapshot {
+  symbol: string;
+  price: number;
+  change24hPct: number;
+  volume24hUsd: number;
+  regime: Regime;
+  lastWhaleTx: string;
+  whaleNetFlowUsd: number;
+  fibLevels: {
+    r382: number;
+    r500: number;
+    r618: number;
+    ext1272: number;
+  };
+  headlines: string[];
+}
+
+interface FeatureWeights {
+  whale: number;
+  sentiment: number;
+  fib: number;
+}
+
+interface ActiveConfig {
+  version: string;
+  weights: Record<Regime, FeatureWeights>;
+  minConfidence: number;
+  lessons: string[];
+}
+
+interface RawLLMOutput {
+  bias: Bias;
+  whaleScore: number;
+  sentimentScore: number;
+  fibScore: number;
+  entryPrice: number;
+  tpPrice: number;
+  invalidationPrice: number;
+  summary: string;
+  riskNote: string;
+}
+
+export interface VerifiedSentimentResult extends RawLLMOutput {
+  symbol: string;
+  regime: Regime;
+  confidence: number;
+  signalState: "ACTIVE_SETUP" | "WATCH";
+  configVersion: string;
+  ledgerId: string | null;
+  generatedAt: number;
+}
+
+export const SENTIMENT_JSON_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "bias",
+    "whaleScore",
+    "sentimentScore",
+    "fibScore",
+    "entryPrice",
+    "tpPrice",
+    "invalidationPrice",
+    "summary",
+    "riskNote",
+  ],
+  properties: {
+    bias: {
+      type: "string",
+      enum: ["bullish", "bearish", "neutral"],
+    },
+    whaleScore: {
+      type: "number",
+      minimum: 0,
+      maximum: 1,
+    },
+    sentimentScore: {
+      type: "number",
+      minimum: 0,
+      maximum: 1,
+    },
+    fibScore: {
+      type: "number",
+      minimum: 0,
+      maximum: 1,
+    },
+    entryPrice: {
+      type: "number",
+      exclusiveMinimum: 0,
+    },
+    tpPrice: {
+      type: "number",
+      exclusiveMinimum: 0,
+    },
+    invalidationPrice: {
+      type: "number",
+      exclusiveMinimum: 0,
+    },
+    summary: {
+      type: "string",
+      minLength: 20,
+      maxLength: 280,
+    },
+    riskNote: {
+      type: "string",
+      minLength: 10,
+      maxLength: 180,
+    },
+  },
+} as const;
+
+const DEFAULT_CONFIG: ActiveConfig = {
+  version: "seed-v1",
+  weights: {
+    trend_up: { whale: 0.35, sentiment: 0.3, fib: 0.35 },
+    trend_down: { whale: 0.35, sentiment: 0.25, fib: 0.4 },
+    range: { whale: 0.3, sentiment: 0.25, fib: 0.45 },
+  },
+  minConfidence: 0.65,
+  lessons: [],
+};
+
+const inUnitRange = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
+
+const isPositiveNum = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v > 0;
+
+function validateLLMOutput(raw: unknown): RawLLMOutput {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Invalid LLM payload: expected JSON object");
+  }
+  const obj = raw as Record<string, unknown>;
+
+  if (obj.bias !== "bullish" && obj.bias !== "bearish" && obj.bias !== "neutral") {
+    throw new Error("Invalid bias value");
+  }
+  if (
+    !inUnitRange(obj.whaleScore) ||
+    !inUnitRange(obj.sentimentScore) ||
+    !inUnitRange(obj.fibScore)
+  ) {
+    throw new Error("Feature scores must be numbers between 0 and 1");
+  }
+  if (
+    !isPositiveNum(obj.entryPrice) ||
+    !isPositiveNum(obj.tpPrice) ||
+    !isPositiveNum(obj.invalidationPrice)
+  ) {
+    throw new Error("Price levels must be positive numbers");
+  }
+  if (
+    typeof obj.summary !== "string" ||
+    obj.summary.trim().length < 20 ||
+    obj.summary.length > 280
+  ) {
+    throw new Error("Summary length out of bounds");
+  }
+  if (
+    typeof obj.riskNote !== "string" ||
+    obj.riskNote.trim().length < 10 ||
+    obj.riskNote.length > 180
+  ) {
+    throw new Error("Risk note length out of bounds");
+  }
+
+  if (
+    obj.bias === "bullish" &&
+    !(obj.invalidationPrice < obj.entryPrice && obj.entryPrice < obj.tpPrice)
+  ) {
+    throw new Error("Bullish price geometry must satisfy invalidation < entry < tp");
+  }
+  if (
+    obj.bias === "bearish" &&
+    !(obj.tpPrice < obj.entryPrice && obj.entryPrice < obj.invalidationPrice)
+  ) {
+    throw new Error("Bearish price geometry must satisfy tp < entry < invalidation");
+  }
+
+  return {
+    bias: obj.bias,
+    whaleScore: Math.round(obj.whaleScore * 1000) / 1000,
+    sentimentScore: Math.round(obj.sentimentScore * 1000) / 1000,
+    fibScore: Math.round(obj.fibScore * 1000) / 1000,
+    entryPrice: obj.entryPrice,
+    tpPrice: obj.tpPrice,
+    invalidationPrice: obj.invalidationPrice,
+    summary: obj.summary.trim(),
+    riskNote: obj.riskNote.trim(),
+  };
+}
+
+async function loadActiveConfig(env: Env): Promise<ActiveConfig> {
+  const cached = await env.SENTIMENT_KV.get<ActiveConfig>("config:active", "json");
+  if (cached && cached.weights && cached.version) return cached;
+  return DEFAULT_CONFIG;
+}
+
+export async function generateSentimentJSON(
+  symbol: string,
+  snapshot: MarketSnapshot,
+  env: Env
+): Promise<VerifiedSentimentResult> {
+  const config = await loadActiveConfig(env);
+  const regimeWeights = config.weights[snapshot.regime] ?? DEFAULT_CONFIG.weights.range;
+  const ragLessons =
+    config.lessons.length > 0
+      ? config.lessons.slice(0, 6).map((line) => `- ${line}`).join("\n")
+      : "- No historical regime warnings recorded yet.";
+
+  const systemPrompt = [
+    "You are Quenvora's read-only altcoin market analyst.",
+    "Score only from the supplied snapshot; do not invent prices or news.",
+    "Return JSON strictly matching the provided schema.",
+    "Calibrated historical notes:",
+    ragLessons,
+  ].join("\n");
+
+  const userPayload = {
+    symbol,
+    regime: snapshot.regime,
+    price: snapshot.price,
+    change24hPct: snapshot.change24hPct,
+    volume24hUsd: snapshot.volume24hUsd,
+    whaleNetFlowUsd: snapshot.whaleNetFlowUsd,
+    fibLevels: snapshot.fibLevels,
+    headlines: snapshot.headlines.slice(0, 5),
+  };
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+
+  let parsedRaw: unknown;
+  try {
+    const response = await fetch(env.LLM_API_URL, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${env.LLM_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: env.LLM_MODEL,
+        temperature: 0.1,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: JSON.stringify(userPayload) },
+        ],
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: "quenvora_altcoin_sentiment",
+            strict: true,
+            schema: SENTIMENT_JSON_SCHEMA,
+          },
+        },
+      }),
+    });
+
+    if (!response.ok) {
+      throw new Error(`LLM API HTTP ${response.status}`);
+    }
+
+    const body = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = body.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error("Empty LLM response content");
+    }
+    parsedRaw = JSON.parse(content);
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  const validated = validateLLMOutput(parsedRaw);
+  const rawConfidence =
+    validated.whaleScore * regimeWeights.whale +
+    validated.sentimentScore * regimeWeights.sentiment +
+    validated.fibScore * regimeWeights.fib;
+  const confidence = Math.round(rawConfidence * 1000) / 1000;
+
+  const isActionableSetup =
+    validated.bias !== "neutral" && confidence >= config.minConfidence;
+  const signalState: "ACTIVE_SETUP" | "WATCH" = isActionableSetup
+    ? "ACTIVE_SETUP"
+    : "WATCH";
+
+  const now = Date.now();
+  let ledgerId: string | null = null;
+
+  if (isActionableSetup) {
+    ledgerId = `${symbol}-${now}-${crypto.randomUUID().slice(0, 8)}`;
+    await env.DB.prepare(
+      `INSERT INTO signal_ledger (
+         id, symbol, regime, bias, confidence,
+         whale_score, sentiment_score, fib_score,
+         entry_price, tp_price, invalidation_price,
+         config_version, status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
+    )
+      .bind(
+        ledgerId,
+        symbol,
+        snapshot.regime,
+        validated.bias,
+        confidence,
+        validated.whaleScore,
+        validated.sentimentScore,
+        validated.fibScore,
+        validated.entryPrice,
+        validated.tpPrice,
+        validated.invalidationPrice,
+        config.version,
+        now
+      )
+      .run();
+  }
+
+  return {
+    ...validated,
+    symbol,
+    regime: snapshot.regime,
+    confidence,
+    signalState,
+    configVersion: config.version,
+    ledgerId,
+    generatedAt: now,
+  };
+}
+Gunakan kode dengan hati-hati.
+
+Cara Menyambungkan ke Consumer Queue
+
+• Impor generateSentimentJSON di consumer queue() yang sudah dibuat sebelumnya; jika validateLLMOutput melempar error (misalnya urutan harga tpPrice dan invalidationPrice terbalik), blok catch di Queue otomatis memanggil msg.retry({ delaySeconds: 30 }) sampai max_retries tercapai tanpa mencemari KV atau D1.
+• Gunakan format endpoint kompatibel OpenAI (response_format: { type: "json_schema", ... }) atau sesuaikan struktur body dan pembacaan choices[0].message.content bila penyedia LLM yang dipakai memakai format payload berbeda.
+• Tambahkan variabel rahasia LLM_API_KEY lewat wrangler secret put LLM_API_KEY (jangan ditaruh di wrangler.toml), sementara LLM_API_URL dan LLM_MODEL cukup disimpan di [vars].
+Kalau mau lanjut ke sisi tampilan dan deployment, aku bisa buatkan:
+• Komponen kartu UI ringan untuk menampilkan hasil sentimen + statistik GET /api/metrics di Quenvora
+• Konfigurasi wrangler.toml gabungan (Cron 10 menit, Cron harian 01:00 UTC, Queue, KV, dan D1) siap deploy
+Coba tanpa personalisasi
+
+Endpoint GET /api/metrics untuk menampilkan statistik sampel, win rate, dan expectancy bersih dari D1
+
+Di balasan sebelumnya src/metrics.ts untuk GET /api/metrics sudah sempat tertulis dengan agregasi signal_ledger, cache KV 5 menit, dan pemecahan per rezim. Supaya tidak mengulang file yang sama persis, ini versi siap pasang yang sudah diperluas—lengkap dengan kurva ekuitas harian (dailySeries) untuk grafik ringan di frontend, validasi symbol opsional (dibatasi allowlist agar kunci KV tidak bisa di-spam), serta helper invalidateMetricsCache untuk dipanggil tepat setelah gradeOpenSignals menyelesaikan batch baru.
+
+Tambahan di src/metrics.ts (Versi Lengkap + dailySeries)
+
+ts
+export interface Env {
+  DB: D1Database;
+  SENTIMENT_KV: KVNamespace;
+}
+
+type Regime = "trend_up" | "trend_down" | "range";
+
+interface AggregateRow {
+  regime: Regime | null;
+  wins: number;
+  losses: number;
+  expired: number;
+  expectancy_pct: number | null;
+  avg_win_pct: number | null;
+  avg_loss_pct: number | null;
+  gross_win_sum: number | null;
+  gross_loss_sum: number | null;
+}
+
+interface DailyRow {
+  day: string;
+  wins: number;
+  losses: number;
+  daily_net_pct: number | null;
+}
+
+const ALLOWED_DAYS = new Set([7, 30, 90]);
+const ALLOWED_SYMBOLS = new Set(["SOL", "ETH", "ARB", "SUI"]);
+const MIN_VERIFIED_SAMPLES = 30;
+const KV_TTL_SECONDS = 300;
+
+const round2 = (v: number | null | undefined): number | null =>
+  typeof v === "number" && Number.isFinite(v) ? Math.round(v * 100) / 100 : null;
+
+function formatBucket(row: AggregateRow | undefined) {
+  const wins = Number(row?.wins ?? 0);
+  const losses = Number(row?.losses ?? 0);
+  const expired = Number(row?.expired ?? 0);
+  const resolved = wins + losses;
+  const grossWin = Number(row?.gross_win_sum ?? 0);
+  const grossLossAbs = Math.abs(Number(row?.gross_loss_sum ?? 0));
+
+  return {
+    sampleSize: resolved,
+    wins,
+    losses,
+    expired,
+    lowSampleWarning: resolved < MIN_VERIFIED_SAMPLES,
+    winRatePct: resolved > 0 ? round2((wins / resolved) * 100) : null,
+    expectancyPct: resolved > 0 ? round2(row?.expectancy_pct) : null,
+    avgWinPct: wins > 0 ? round2(row?.avg_win_pct) : null,
+    avgLossPct: losses > 0 ? round2(row?.avg_loss_pct) : null,
+    profitFactor:
+      resolved > 0 && grossLossAbs > 0 ? round2(grossWin / grossLossAbs) : null,
+  };
+}
+
+export async function invalidateMetricsCache(env: Env): Promise<void> {
+  const keys: string[] = [];
+  for (const scope of ["active", "all"]) {
+    for (const days of ALLOWED_DAYS) {
+      keys.push(`metrics:v2:${scope}:${days}d:ALL`);
+    }
+  }
+  await Promise.all(keys.map((key) => env.SENTIMENT_KV.delete(key)));
+}
+
+export async function handlePublicMetrics(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  const url = new URL(request.url);
+  const rawDays = Number(url.searchParams.get("days") || "30");
+  const days = ALLOWED_DAYS.has(rawDays) ? rawDays : 30;
+  const scope = url.searchParams.get("config") === "all" ? "all" : "active";
+
+  const rawSymbol = (url.searchParams.get("symbol") || "").toUpperCase();
+  const symbolFilter = ALLOWED_SYMBOLS.has(rawSymbol) ? rawSymbol : null;
+
+  const cacheKey = `metrics:v2:${scope}:${days}d:${symbolFilter ?? "ALL"}`;
+  const cached = await env.SENTIMENT_KV.get(cacheKey);
+  if (cached) {
+    return new Response(cached, {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "public, max-age=60, s-maxage=300",
+        "x-metrics-cache": "hit",
+      },
+    });
+  }
+
+  const activeConfig = await env.DB.prepare(
+    `SELECT version, min_confidence
+     FROM model_configs
+     WHERE stage = 'ACTIVE'
+     ORDER BY created_at DESC
+     LIMIT 1`
+  ).first<{ version: string; min_confidence: number }>();
+
+  const now = Date.now();
+  const sinceMs = now - days * 24 * 60 * 60 * 1000;
+  const conditions: string[] = [
+    `resolved_at >= ?`,
+    `status IN ('WIN', 'LOSS', 'EXPIRED')`,
+  ];
+  const bindArgs: Array<string | number> = [sinceMs];
+
+  if (scope === "active" && activeConfig?.version) {
+    conditions.push(`config_version = ?`);
+    bindArgs.push(activeConfig.version);
+  }
+  if (symbolFilter) {
+    conditions.push(`symbol = ?`);
+    bindArgs.push(symbolFilter);
+  }
+
+  const whereClause = `WHERE ${conditions.join(" AND ")}`;
+  const selectCols = `
+    SUM(CASE WHEN status = 'WIN' THEN 1 ELSE 0 END) AS wins,
+    SUM(CASE WHEN status = 'LOSS' THEN 1 ELSE 0 END) AS losses,
+    SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired,
+    AVG(CASE WHEN status IN ('WIN', 'LOSS') THEN net_return_pct END) AS expectancy_pct,
+    AVG(CASE WHEN status = 'WIN' THEN net_return_pct END) AS avg_win_pct,
+    AVG(CASE WHEN status = 'LOSS' THEN net_return_pct END) AS avg_loss_pct,
+    SUM(CASE WHEN status = 'WIN' THEN net_return_pct ELSE 0 END) AS gross_win_sum,
+    SUM(CASE WHEN status = 'LOSS' THEN net_return_pct ELSE 0 END) AS gross_loss_sum
+  `;
+
+  const [overall, byRegime, daily] = await Promise.all([
+    env.DB.prepare(
+      `SELECT NULL AS regime, ${selectCols}
+       FROM signal_ledger
+       ${whereClause}`
+    )
+      .bind(...bindArgs)
+      .first<AggregateRow>(),
+    env.DB.prepare(
+      `SELECT regime, ${selectCols}
+       FROM signal_ledger
+       ${whereClause}
+       GROUP BY regime`
+    )
+      .bind(...bindArgs)
+      .all<AggregateRow>(),
+    env.DB.prepare(
+      `SELECT
+         strftime('%Y-%m-%d', resolved_at / 1000, 'unixepoch') AS day,
+         SUM(CASE WHEN status = 'WIN' THEN 1 ELSE 0 END) AS wins,
+         SUM(CASE WHEN status = 'LOSS' THEN 1 ELSE 0 END) AS losses,
+         SUM(CASE WHEN status IN ('WIN', 'LOSS') THEN net_return_pct ELSE 0 END) AS daily_net_pct
+       FROM signal_ledger
+       ${whereClause}
+       GROUP BY day
+       ORDER BY day ASC`
+    )
+      .bind(...bindArgs)
+      .all<DailyRow>(),
+  ]);
+
+  const regimeMap = new Map<Regime, AggregateRow>();
+  for (const row of byRegime.results) {
+    if (row.regime) regimeMap.set(row.regime, row);
+  }
+
+  let cumulativeNetPct = 0;
+  const dailySeries = daily.results.map((d) => {
+    const net = Number(d.daily_net_pct ?? 0);
+    cumulativeNetPct += net;
+    return {
+      day: d.day,
+      wins: Number(d.wins ?? 0),
+      losses: Number(d.losses ?? 0),
+      dailyNetPct: round2(net),
+      cumulativeNetPct: round2(cumulativeNetPct),
+    };
+  });
+
+  const payload = JSON.stringify({
+    service: "Quenvora",
+    mode: "read-only-analytics",
+    scope,
+    symbol: symbolFilter ?? "ALL",
+    activeConfigVersion: activeConfig?.version ?? null,
+    minConfidence: activeConfig?.min_confidence ?? null,
+    window: {
+      days,
+      from: new Date(sinceMs).toISOString(),
+      to: new Date(now).toISOString(),
+    },
+    overall: formatBucket(overall ?? undefined),
+    byRegime: {
+      trend_up: formatBucket(regimeMap.get("trend_up")),
+      trend_down: formatBucket(regimeMap.get("trend_down")),
+      range: formatBucket(regimeMap.get("range")),
+    },
+    dailySeries,
+    methodology: {
+      resolutionRule:
+        "Conservative candle check (invalidation evaluated before target)",
+      estimatedRoundTripCostPct: 0.2,
+      minSamplesForConfidence: MIN_VERIFIED_SAMPLES,
+      disclaimer:
+        "Historical evaluation metrics reflect past graded snapshots after estimated costs and do not guarantee future outcomes.",
+    },
+    generatedAt: new Date(now).toISOString(),
+  });
+
+  await env.SENTIMENT_KV.put(cacheKey, payload, {
+    expirationTtl: KV_TTL_SECONDS,
+  });
+
+  return new Response(payload, {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "public, max-age=60, s-maxage=300",
+      "x-metrics-cache": "miss",
+    },
+  });
+}
+Gunakan kode dengan hati-hati.
+
+Indeks D1 Tambahan & Pemakaian di Worker
+
+• Tambahkan indeks CREATE INDEX IF NOT EXISTS idx_ledger_resolved ON signal_ledger(resolved_at, status, config_version, symbol); supaya kueri days=90 dan filter symbol tetap cepat tanpa full table scan.
+• Panggil await invalidateMetricsCache(env) di akhir gradeOpenSignals hanya jika minimal ada 1 baris OPEN yang berubah status, sehingga angka di /api/metrics langsung segar tanpa mengosongkan cache secara sia-sia.
+• Jika daftar token T1 di token_interest ikut ditampilkan sebagai filter symbol, cocokkan rawSymbol ke daftar T0 + T1 dari KV watchlist:tiered sebagai pengganti ALLOWED_SYMBOLS statis.
+Kalau mau lanjut merakit sisanya, aku bisa buatkan:
+• Konfigurasi wrangler.toml gabungan (Cron 10 menit, Cron harian 01:00 UTC, Queue, KV, dan D1) siap deploy
+• Komponen kartu UI ringan untuk menampilkan sentimen AI + statistik /api/metrics di Quenvora
+Coba tanpa personalisasi
+
+Fungsi generateSentimentJSON lengkap dengan JSON Schema dan validasi keluaran untuk sentimen altcoin + level Fibonacci
+
+Sebelumnya generateSentimentJSON sudah muncul dalam versi dasar di src/orchestrator.ts, jadi supaya tidak mengulang kode yang sama, ini versi penyempurnaan (src/sentiment-generator.ts) yang mengunci angka Fibonacci agar benar-benar terikat ke snapshot pasar (fibAnchor + toleransi deviasi harga), memvalidasi rasio risk-to-reward minimum, dan menambahkan satu repair pass ringan jika keluaran JSON model meleset.
+
+Tambahan Validasi Fibonacci & Pengaman di src/sentiment-generator.ts
+
+• Penguncian jangkar Fibonacci (fibAnchor): Model wajib memilih salah satu level resmi dari snapshot.fibLevels (r382, r500, r618, atau ext1272), lalu validator memastikan entryPrice berada dalam toleransi <= 1.5% dari level tersebut (kecuali bias === "neutral").
+• Batas risk-to-reward minimum: Untuk sinyal bullish atau bearish, jarak entryPrice ke tpPrice dibagi jarak entryPrice ke invalidationPrice wajib minimal 1.2 agar setup dengan risiko terlalu lebar otomatis ditolak sebelum masuk signal_ledger.
+• Satu kali repair retry hemat token: Jika respons pertama gagal validasi skema atau geometri Fibonacci, fungsi mengirim pesan koreksi singkat berisi alasan error ke model sekali saja sebelum melempar error ke Queue.
+ts
+export interface Env {
+  DB: D1Database;
+  SENTIMENT_KV: KVNamespace;
+  LLM_API_URL: string;
+  LLM_API_KEY: string;
+  LLM_MODEL: string;
+}
+
+export type Regime = "trend_up" | "trend_down" | "range";
+export type Bias = "bullish" | "bearish" | "neutral";
+export type FibAnchor = "r382" | "r500" | "r618" | "ext1272";
+
+export interface MarketSnapshot {
+  symbol: string;
+  price: number;
+  change24hPct: number;
+  volume24hUsd: number;
+  regime: Regime;
+  lastWhaleTx: string;
+  whaleNetFlowUsd: number;
+  fibLevels: Record<FibAnchor, number>;
+  headlines: string[];
+}
+
+interface ActiveConfig {
+  version: string;
+  weights: Record<Regime, { whale: number; sentiment: number; fib: number }>;
+  minConfidence: number;
+  lessons: string[];
+}
+
+interface RawSentimentOutput {
+  bias: Bias;
+  fibAnchor: FibAnchor;
+  whaleScore: number;
+  sentimentScore: number;
+  fibScore: number;
+  entryPrice: number;
+  tpPrice: number;
+  invalidationPrice: number;
+  summary: string;
+  riskNote: string;
+}
+
+export interface GeneratedSentiment extends RawSentimentOutput {
+  symbol: string;
+  regime: Regime;
+  confidence: number;
+  riskRewardRatio: number | null;
+  signalState: "ACTIVE_SETUP" | "WATCH";
+  configVersion: string;
+  ledgerId: string | null;
+  generatedAt: number;
+}
+
+export const SENTIMENT_FIB_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "bias",
+    "fibAnchor",
+    "whaleScore",
+    "sentimentScore",
+    "fibScore",
+    "entryPrice",
+    "tpPrice",
+    "invalidationPrice",
+    "summary",
+    "riskNote",
+  ],
+  properties: {
+    bias: { type: "string", enum: ["bullish", "bearish", "neutral"] },
+    fibAnchor: { type: "string", enum: ["r382", "r500", "r618", "ext1272"] },
+    whaleScore: { type: "number", minimum: 0, maximum: 1 },
+    sentimentScore: { type: "number", minimum: 0, maximum: 1 },
+    fibScore: { type: "number", minimum: 0, maximum: 1 },
+    entryPrice: { type: "number", exclusiveMinimum: 0 },
+    tpPrice: { type: "number", exclusiveMinimum: 0 },
+    invalidationPrice: { type: "number", exclusiveMinimum: 0 },
+    summary: { type: "string", minLength: 20, maxLength: 280 },
+    riskNote: { type: "string", minLength: 10, maxLength: 180 },
+  },
+} as const;
+
+const FIB_ANCHORS = new Set<FibAnchor>(["r382", "r500", "r618", "ext1272"]);
+const MAX_ANCHOR_DRIFT = 0.015; // maks 1.5% dari level Fibonacci acuan
+const MIN_RISK_REWARD = 1.2;
+
+const round3 = (n: number): number => Math.round(n * 1000) / 1000;
+const isUnit = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
+const isPos = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v) && v > 0;
+
+function validateWithFibRules(
+  raw: unknown,
+  snapshot: MarketSnapshot
+): { output: RawSentimentOutput; rr: number | null } {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Payload must be a JSON object");
+  }
+  const o = raw as Record<string, unknown>;
+
+  if (o.bias !== "bullish" && o.bias !== "bearish" && o.bias !== "neutral") {
+    throw new Error("Invalid bias");
+  }
+  if (typeof o.fibAnchor !== "string" || !FIB_ANCHORS.has(o.fibAnchor as FibAnchor)) {
+    throw new Error("Invalid fibAnchor");
+  }
+  if (!isUnit(o.whaleScore) || !isUnit(o.sentimentScore) || !isUnit(o.fibScore)) {
+    throw new Error("Scores must be between 0 and 1");
+  }
+  if (!isPos(o.entryPrice) || !isPos(o.tpPrice) || !isPos(o.invalidationPrice)) {
+    throw new Error("Prices must be positive numbers");
+  }
+  if (typeof o.summary !== "string" || o.summary.trim().length < 20 || o.summary.length > 280) {
+    throw new Error("Summary must be 20-280 chars");
+  }
+  if (typeof o.riskNote !== "string" || o.riskNote.trim().length < 10 || o.riskNote.length > 180) {
+    throw new Error("riskNote must be 10-180 chars");
+  }
+
+  const anchor = o.fibAnchor as FibAnchor;
+  const anchorPrice = snapshot.fibLevels[anchor];
+  let rr: number | null = null;
+
+  if (o.bias !== "neutral") {
+    const drift = Math.abs(o.entryPrice - anchorPrice) / anchorPrice;
+    if (drift > MAX_ANCHOR_DRIFT) {
+      throw new Error(
+        `entryPrice (${o.entryPrice}) drifts ${(drift * 100).toFixed(2)}% from ${anchor} (${anchorPrice})`
+      );
+    }
+
+    if (o.bias === "bullish") {
+      if (!(o.invalidationPrice < o.entryPrice && o.entryPrice < o.tpPrice)) {
+        throw new Error("Bullish requires invalidationPrice < entryPrice < tpPrice");
+      }
+      rr = (o.tpPrice - o.entryPrice) / (o.entryPrice - o.invalidationPrice);
+    } else {
+      if (!(o.tpPrice < o.entryPrice && o.entryPrice < o.invalidationPrice)) {
+        throw new Error("Bearish requires tpPrice < entryPrice < invalidationPrice");
+      }
+      rr = (o.entryPrice - o.tpPrice) / (o.invalidationPrice - o.entryPrice);
+    }
+
+    if (rr < MIN_RISK_REWARD) {
+      throw new Error(`Risk-to-reward ${rr.toFixed(2)} is below ${MIN_RISK_REWARD}`);
+    }
+  }
+
+  return {
+    output: {
+      bias: o.bias,
+      fibAnchor: anchor,
+      whaleScore: round3(o.whaleScore),
+      sentimentScore: round3(o.sentimentScore),
+      fibScore: round3(o.fibScore),
+      entryPrice: o.entryPrice,
+      tpPrice: o.tpPrice,
+      invalidationPrice: o.invalidationPrice,
+      summary: o.summary.trim(),
+      riskNote: o.riskNote.trim(),
+    },
+    rr: rr === null ? null : Math.round(rr * 100) / 100,
+  };
+}
+
+async function callStructuredModel(
+  env: Env,
+  messages: Array<{ role: "system" | "user" | "assistant"; content: string }>
+): Promise<string> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const res = await fetch(env.LLM_API_URL, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${env.LLM_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: env.LLM_MODEL,
+        temperature: 0.1,
+        messages,
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: "quenvora_sentiment_fib",
+            strict: true,
+            schema: SENTIMENT_FIB_SCHEMA,
+          },
+        },
+      }),
+    });
+    if (!res.ok) throw new Error(`LLM HTTP ${res.status}`);
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = data.choices?.[0]?.message?.content;
+    if (!content) throw new Error("Empty model response");
+    return content;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function generateSentimentJSON(
+  symbol: string,
+  snapshot: MarketSnapshot,
+  env: Env
+): Promise<GeneratedSentiment> {
+  const config = (await env.SENTIMENT_KV.get<ActiveConfig>("config:active", "json")) ?? {
+    version: "seed-v1",
+    weights: {
+      trend_up: { whale: 0.35, sentiment: 0.3, fib: 0.35 },
+      trend_down: { whale: 0.35, sentiment: 0.25, fib: 0.4 },
+      range: { whale: 0.3, sentiment: 0.25, fib: 0.45 },
+    },
+    minConfidence: 0.65,
+    lessons: [],
+  };
+
+  const lessonsBlock =
+    config.lessons.length > 0
+      ? config.lessons.slice(0, 6).map((l) => `- ${l}`).join("\n")
+      : "- No historical warnings yet.";
+
+  const messages: Array<{ role: "system" | "user" | "assistant"; content: string }> = [
+    {
+      role: "system",
+      content: [
+        "You are Quenvora's read-only altcoin analyst.",
+        "Anchor entryPrice within 1.5% of the chosen fibAnchor from snapshot.fibLevels.",
+        "Ensure risk-to-reward >= 1.2 for bullish or bearish setups; otherwise output neutral.",
+        "Calibrated regime notes:",
+        lessonsBlock,
+      ].join("\n"),
+    },
+    {
+      role: "user",
+      content: JSON.stringify({
+        symbol,
+        regime: snapshot.regime,
+        price: snapshot.price,
+        change24hPct: snapshot.change24hPct,
+        volume24hUsd: snapshot.volume24hUsd,
+        whaleNetFlowUsd: snapshot.whaleNetFlowUsd,
+        fibLevels: snapshot.fibLevels,
+        headlines: snapshot.headlines.slice(0, 5),
+      }),
+    },
+  ];
+
+  let validated: { output: RawSentimentOutput; rr: number | null } | null = null;
+  let lastError = "Unknown validation error";
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const rawText = await callStructuredModel(env, messages);
+    try {
+      validated = validateWithFibRules(JSON.parse(rawText), snapshot);
+      break;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      messages.push(
+        { role: "assistant", content: rawText },
+        {
+          role: "user",
+          content: `Validation failed: ${lastError}. Fix the JSON strictly against snapshot.fibLevels.`,
+        }
+      );
+    }
+  }
+
+  if (!validated) {
+    throw new Error(`Sentiment output rejected after repair pass: ${lastError}`);
+  }
+
+  const w = config.weights[snapshot.regime];
+  const confidence = round3(
+    validated.output.whaleScore * w.whale +
+      validated.output.sentimentScore * w.sentiment +
+      validated.output.fibScore * w.fib
+  );
+
+  const isSetup =
+    validated.output.bias !== "neutral" && confidence >= config.minConfidence;
+  const now = Date.now();
+  let ledgerId: string | null = null;
+
+  if (isSetup) {
+    ledgerId = `${symbol}-${now}-${crypto.randomUUID().slice(0, 8)}`;
+    await env.DB.prepare(
+      `INSERT INTO signal_ledger (
+         id, symbol, regime, bias, confidence,
+         whale_score, sentiment_score, fib_score,
+         entry_price, tp_price, invalidation_price,
+         config_version, status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?)`
+    )
+      .bind(
+        ledgerId,
+        symbol,
+        snapshot.regime,
+        validated.output.bias,
+        confidence,
+        validated.output.whaleScore,
+        validated.output.sentimentScore,
+        validated.output.fibScore,
+        validated.output.entryPrice,
+        validated.output.tpPrice,
+        validated.output.invalidationPrice,
+        config.version,
+        now
+      )
+      .run();
+  }
+
+  return {
+Gunakan kode dengan hati-hati.
+...validated.output,
+symbol,
+regime: snapshot.regime,
+confidence,
+riskRewardRatio: validated.rr,
+signalState: isSetup ? "ACTIVE_SETUP" : "WATCH",
+configVersion: config.version,
+ledgerId,
+generatedAt: now,
+};
+}
+
+<FollowUp>
+Kalau mau lanjut merakit seluruh modulnya jadi satu project siap deploy, aku bisa buatkan:
+* Konfigurasi **`wrangler.toml` + `src/index.ts` gabungan** yang menyatukan Cron 10 menit, Cron harian 01:00 UTC, Queue, KV, dan D1
+* Komponen **kartu UI ringan** untuk menampilkan hasil sentimen + statistik `/api/metrics` di Quenvora
+</FollowUp>
+Coba tanpa personalisasi
+
+Buatkan contoh kode orchestrator + JSON Schema untuk output sentimen altcoin
+
+Karena src/orchestrator.ts dan src/sentiment-generator.ts sudah dibuat di giliran sebelumnya, ini potongan orchestrator tingkat atas (src/ai-orchestrator.ts) yang membungkus JSON Schema sentimen altcoin dengan fallback multi-provider (model utama → model cadangan), pemutus arus (circuit breaker) di KV supaya error API tidak menguras kuota retry Queue, serta pencatatan telemetri token per panggilan.
+
+JSON Schema Sentimen Altcoin (ALTCOIN_SENTIMENT_SCHEMA)
+
+ts
+export const ALTCOIN_SENTIMENT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "symbol",
+    "sentimentLabel",
+    "sentimentScore",
+    "whalePressure",
+    "fibZone",
+    "confidence",
+    "keyDrivers",
+    "invalidationNote",
+  ],
+  properties: {
+    symbol: { type: "string", minLength: 2, maxLength: 12 },
+    sentimentLabel: {
+      type: "string",
+      enum: ["strongly_bullish", "bullish", "neutral", "bearish", "strongly_bearish"],
+    },
+    sentimentScore: { type: "number", minimum: -1, maximum: 1 },
+    whalePressure: {
+      type: "string",
+      enum: ["accumulation", "distribution", "balanced"],
+    },
+    fibZone: {
+      type: "string",
+      enum: ["below_618", "golden_pocket_500_618", "mid_382_500", "above_382", "extension_1272"],
+    },
+    confidence: { type: "number", minimum: 0, maximum: 1 },
+    keyDrivers: {
+      type: "array",
+      minItems: 1,
+      maxItems: 3,
+      items: { type: "string", minLength: 8, maxLength: 110 },
+    },
+    invalidationNote: { type: "string", minLength: 10, maxLength: 160 },
+  },
+} as const;
+Gunakan kode dengan hati-hati.
+
+Orchestrator dengan Fallback Provider & Circuit Breaker (src/ai-orchestrator.ts)
+
+ts
+export interface Env {
+  SENTIMENT_KV: KVNamespace;
+  PRIMARY_LLM_URL: string;
+  PRIMARY_LLM_KEY: string;
+  PRIMARY_LLM_MODEL: string;
+  FALLBACK_LLM_URL: string;
+  FALLBACK_LLM_KEY: string;
+  FALLBACK_LLM_MODEL: string;
+}
+
+export interface AltcoinSentimentPayload {
+  symbol: string;
+  sentimentLabel:
+    | "strongly_bullish"
+    | "bullish"
+    | "neutral"
+    | "bearish"
+    | "strongly_bearish";
+  sentimentScore: number;
+  whalePressure: "accumulation" | "distribution" | "balanced";
+  fibZone:
+    | "below_618"
+    | "golden_pocket_500_618"
+    | "mid_382_500"
+    | "above_382"
+    | "extension_1272";
+  confidence: number;
+  keyDrivers: string[];
+  invalidationNote: string;
+}
+
+export interface OrchestratedResult {
+  data: AltcoinSentimentPayload;
+  providerUsed: "primary" | "fallback";
+  latencyMs: number;
+  totalTokens: number;
+}
+
+interface ProviderTarget {
+  name: "primary" | "fallback";
+  url: string;
+  apiKey: string;
+  model: string;
+}
+
+const VALID_LABELS = new Set([
+  "strongly_bullish",
+  "bullish",
+  "neutral",
+  "bearish",
+  "strongly_bearish",
+]);
+const VALID_PRESSURE = new Set(["accumulation", "distribution", "balanced"]);
+const VALID_ZONES = new Set([
+  "below_618",
+  "golden_pocket_500_618",
+  "mid_382_500",
+  "above_382",
+  "extension_1272",
+]);
+
+function assertSentimentPayload(
+  raw: unknown,
+  expectedSymbol: string
+): AltcoinSentimentPayload {
+  if (!raw || typeof raw !== "object") {
+    throw new Error("Expected JSON object");
+  }
+  const o = raw as Record<string, unknown>;
+
+  if (typeof o.symbol !== "string" || o.symbol.toUpperCase() !== expectedSymbol) {
+    throw new Error(`Symbol mismatch: expected ${expectedSymbol}`);
+  }
+  if (typeof o.sentimentLabel !== "string" || !VALID_LABELS.has(o.sentimentLabel)) {
+    throw new Error("Invalid sentimentLabel");
+  }
+  if (
+    typeof o.sentimentScore !== "number" ||
+    !Number.isFinite(o.sentimentScore) ||
+    o.sentimentScore < -1 ||
+    o.sentimentScore > 1
+  ) {
+    throw new Error("sentimentScore must be between -1 and 1");
+  }
+  if (typeof o.whalePressure !== "string" || !VALID_PRESSURE.has(o.whalePressure)) {
+    throw new Error("Invalid whalePressure");
+  }
+  if (typeof o.fibZone !== "string" || !VALID_ZONES.has(o.fibZone)) {
+    throw new Error("Invalid fibZone");
+  }
+  if (
+    typeof o.confidence !== "number" ||
+    !Number.isFinite(o.confidence) ||
+    o.confidence < 0 ||
+    o.confidence > 1
+  ) {
+    throw new Error("confidence must be between 0 and 1");
+  }
+  if (
+    !Array.isArray(o.keyDrivers) ||
+    o.keyDrivers.length < 1 ||
+    o.keyDrivers.length > 3 ||
+    !o.keyDrivers.every((d) => typeof d === "string" && d.trim().length >= 8 && d.length <= 110)
+  ) {
+    throw new Error("keyDrivers must contain 1-3 strings (8-110 chars)");
+  }
+  if (
+    typeof o.invalidationNote !== "string" ||
+    o.invalidationNote.trim().length < 10 ||
+    o.invalidationNote.length > 160
+  ) {
+    throw new Error("invalidationNote must be 10-160 chars");
+  }
+
+  return {
+    symbol: expectedSymbol,
+    sentimentLabel: o.sentimentLabel as AltcoinSentimentPayload["sentimentLabel"],
+    sentimentScore: Math.round(o.sentimentScore * 1000) / 1000,
+    whalePressure: o.whalePressure as AltcoinSentimentPayload["whalePressure"],
+    fibZone: o.fibZone as AltcoinSentimentPayload["fibZone"],
+    confidence: Math.round(o.confidence * 1000) / 1000,
+    keyDrivers: o.keyDrivers.map((d) => d.trim()),
+    invalidationNote: o.invalidationNote.trim(),
+  };
+}
+
+async function invokeProvider(
+  target: ProviderTarget,
+  symbol: string,
+  context: Record<string, unknown>
+): Promise<{ content: string; totalTokens: number; latencyMs: number }> {
+  const started = Date.now();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+
+  try {
+    const res = await fetch(target.url, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${target.apiKey}`,
+      },
+      body: JSON.stringify({
+        model: target.model,
+        temperature: 0.1,
+        max_tokens: 350,
+        messages: [
+          {
+            role: "system",
+            content:
+              "Classify read-only altcoin sentiment strictly from the supplied on-chain and Fibonacci snapshot.",
+          },
+          {
+            role: "user",
+            content: JSON.stringify({ symbol, ...context }),
+          },
+        ],
+        response_format: {
+          type: "json_schema",
+          json_schema: {
+            name: "altcoin_sentiment",
+            strict: true,
+            schema: ALTCOIN_SENTIMENT_SCHEMA,
+          },
+        },
+      }),
+    });
+
+    if (!res.ok) throw new Error(`${target.name} HTTP ${res.status}`);
+
+    const body = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      usage?: { total_tokens?: number };
+    };
+    const content = body.choices?.[0]?.message?.content;
+    if (!content) throw new Error(`${target.name} returned empty content`);
+
+    return {
+      content,
+      totalTokens: Number(body.usage?.total_tokens ?? 0),
+      latencyMs: Date.now() - started,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function orchestrateAltcoinSentiment(
+  symbol: string,
+  context: Record<string, unknown>,
+  env: Env
+): Promise<OrchestratedResult> {
+  const normalized = symbol.toUpperCase();
+  const primaryOpen = await env.SENTIMENT_KV.get("cb:primary:open");
+
+  const providers: ProviderTarget[] = [
+    ...(primaryOpen
+      ? []
+      : [
+          {
+            name: "primary" as const,
+            url: env.PRIMARY_LLM_URL,
+            apiKey: env.PRIMARY_LLM_KEY,
+            model: env.PRIMARY_LLM_MODEL,
+          },
+        ]),
+    {
+      name: "fallback" as const,
+      url: env.FALLBACK_LLM_URL,
+      apiKey: env.FALLBACK_LLM_KEY,
+      model: env.FALLBACK_LLM_MODEL,
+    },
+  ];
+
+  let lastErr: unknown;
+  for (const provider of providers) {
+    try {
+      const res = await invokeProvider(provider, normalized, context);
+      const data = assertSentimentPayload(JSON.parse(res.content), normalized);
+
+      if (provider.name === "primary") {
+        await env.SENTIMENT_KV.delete("cb:primary:fails");
+      }
+      return {
+        data,
+        providerUsed: provider.name,
+        latencyMs: res.latencyMs,
+        totalTokens: res.totalTokens,
+      };
+    } catch (err) {
+      lastErr = err;
+      if (provider.name === "primary") {
+        const fails = Number((await env.SENTIMENT_KV.get("cb:primary:fails")) || "0") + 1;
+        await env.SENTIMENT_KV.put("cb:primary:fails", String(fails), {
+          expirationTtl: 600,
+        });
+        if (fails >= 3) {
+          // Buka circuit breaker 5 menit agar Queue langsung memakai fallback
+          await env.SENTIMENT_KV.put("cb:primary:open", "1", {
+            expirationTtl: 300,
+          });
+        }
+      }
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error("All LLM providers failed");
+}
+Gunakan kode dengan hati-hati.
+
+Cara Pakai Singkat
+
+• Simpan PRIMARY_LLM_KEY dan FALLBACK_LLM_KEY lewat wrangler secret put agar tidak masuk ke repositori.
+• max_tokens: 350 membatasi biaya keluaran per pesan Queue sekaligus mencegah respons melebar di luar skema.
+Kalau mau lanjut merakit semuanya jadi satu deploy Cloudflare, aku bisa buatkan:
+• File wrangler.toml + src/index.ts gabungan untuk Cron 10 menit, Cron harian 01:00 UTC, Queue, KV, dan D1
+• Komponen kartu UI ringan untuk menampilkan hasil sentimen + statistik /api/metrics
+Coba tanpa personalisasi
+
+Logika Calibrator harian (pembaruan bobot fitur + ringkasan lessons_json untuk RAG)
+
+Sebelumnya src/calibrator.ts versi dasar sudah sempat dibuat di atas; supaya tidak mengulang file yang sama persis, ini versi lanjutan (src/calibrator-v2.ts) yang menambah peluruhan bobot sampel (recency decay waktu paruh 10 hari) agar minggu terbaru lebih berpengaruh daripada data 3 minggu lalu, validasi Brier score saat memilih min_confidence (supaya ambang batas tidak sekadar mengejar expectancy dari satu-dua outlier), serta pengurutan lessons_json berdasarkan rezim agar cocok disisipkan ke orchestrateAltcoinSentiment maupun generateSentimentJSON.
+
+Peningkatan Utama dari Versi Sebelumnya
+
+• Recency weighting (half-life 10 hari): Setiap baris signal_ledger diberi bobot 0.5 ** (ageDays / 10) sehingga pergeseran kondisi pasar altcoin cepat tertangkap tanpa menghapus memori 30 hari penuh.
+• Skor gabungan expectancy - brierPenalty: Pemilihan min_confidence di rentang 0.55–0.85 menghukum ambang yang probabilitasnya meleset jauh dari hasil aktual (Brier score tinggi), jadi filter lebih stabil lintas minggu.
+• Format lessons_json terindeks rezim: Menghasilkan objek { trend_up: string[], trend_down: string[], range: string[] } (maksimal 3 catatan teratas per rezim) sehingga prompt hanya menyisipkan catatan yang relevan dengan rezim token yang sedang dianalisis dan menghemat token.
+
+Implementasi src/calibrator-v2.ts
+
+ts
+export interface Env {
+  DB: D1Database;
+  SENTIMENT_KV: KVNamespace;
+}
+
+export type Regime = "trend_up" | "trend_down" | "range";
+export type FeatureWeights = { whale: number; sentiment: number; fib: number };
+export type WeightsByRegime = Record<Regime, FeatureWeights>;
+export type LessonsByRegime = Record<Regime, string[]>;
+
+interface GradedRow {
+  regime: Regime;
+  confidence: number;
+  whale_score: number;
+  sentiment_score: number;
+  fib_score: number;
+  status: "WIN" | "LOSS";
+  net_return_pct: number;
+  resolved_at: number;
+}
+
+const REGIMES: Regime[] = ["trend_up", "trend_down", "range"];
+const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+const HALF_LIFE_MS = 10 * 24 * 60 * 60 * 1000;
+const MIN_REGIME_SAMPLES = 30;
+const MIN_BUCKET_SAMPLES = 8;
+const MAX_STEP = 0.08;
+const MIN_WEIGHT = 0.12;
+const MAX_WEIGHT = 0.68;
+const LEARNING_RATE = 0.25;
+
+const clamp = (v: number, lo: number, hi: number): number =>
+  Math.min(hi, Math.max(lo, v));
+const round3 = (v: number): number => Math.round(v * 1000) / 1000;
+const round2 = (v: number): number => Math.round(v * 100) / 100;
+
+function recencyWeight(resolvedAt: number, now: number): number {
+  const age = Math.max(0, now - resolvedAt);
+  return Math.pow(0.5, age / HALF_LIFE_MS);
+}
+
+function normalizeWeights(w: FeatureWeights): FeatureWeights {
+  const b: FeatureWeights = {
+    whale: clamp(w.whale, MIN_WEIGHT, MAX_WEIGHT),
+    sentiment: clamp(w.sentiment, MIN_WEIGHT, MAX_WEIGHT),
+    fib: clamp(w.fib, MIN_WEIGHT, MAX_WEIGHT),
+  };
+  const sum = b.whale + b.sentiment + b.fib;
+  const whale = round3(b.whale / sum);
+  const sentiment = round3(b.sentiment / sum);
+  const fib = round3(1 - whale - sentiment);
+  return { whale, sentiment, fib };
+}
+
+function calibrateRegimeWeights(
+  current: FeatureWeights,
+  rows: GradedRow[],
+  now: number
+): FeatureWeights {
+  if (rows.length < MIN_REGIME_SAMPLES) return current;
+
+  const weightedEdge = (getter: (r: GradedRow) => number): number => {
+    let num = 0;
+    let den = 0;
+    for (const r of rows) {
+      const timeW = recencyWeight(r.resolved_at, now);
+      const magW = clamp(Math.abs(r.net_return_pct) / 2, 0.5, 2.5);
+      const w = timeW * magW;
+      const outcome = r.status === "WIN" ? 1 : -1;
+      num += (clamp(getter(r), 0, 1) - 0.5) * outcome * w;
+      den += w;
+    }
+    return den > 0 ? num / den : 0;
+  };
+
+  const target = normalizeWeights({
+    whale: Math.max(0.05, current.whale + weightedEdge((r) => r.whale_score) * LEARNING_RATE),
+    sentiment: Math.max(
+      0.05,
+      current.sentiment + weightedEdge((r) => r.sentiment_score) * LEARNING_RATE
+    ),
+    fib: Math.max(0.05, current.fib + weightedEdge((r) => r.fib_score) * LEARNING_RATE),
+  });
+
+  return normalizeWeights({
+    whale: current.whale + clamp(target.whale - current.whale, -MAX_STEP, MAX_STEP),
+    sentiment:
+      current.sentiment +
+      clamp(target.sentiment - current.sentiment, -MAX_STEP, MAX_STEP),
+    fib: current.fib + clamp(target.fib - current.fib, -MAX_STEP, MAX_STEP),
+  });
+}
+
+function calibrateConfidenceThreshold(
+  currentThreshold: number,
+  rows: GradedRow[],
+  now: number
+): { threshold: number; brierScore: number | null } {
+  if (rows.length < 40) {
+    return { threshold: currentThreshold, brierScore: null };
+  }
+
+  let bestThreshold = currentThreshold;
+  let bestObjective = -Infinity;
+  let bestBrier: number | null = null;
+
+  for (let t = 0.55; t <= 0.851; t += 0.05) {
+    const threshold = round2(t);
+    const subset = rows.filter((r) => r.confidence >= threshold);
+    if (subset.length < 20) continue;
+
+    let wSum = 0;
+    let retSum = 0;
+    let brierSum = 0;
+    for (const r of subset) {
+      const w = recencyWeight(r.resolved_at, now);
+      const y = r.status === "WIN" ? 1 : 0;
+      const err = clamp(r.confidence, 0, 1) - y;
+      wSum += w;
+      retSum += r.net_return_pct * w;
+      brierSum += err * err * w;
+    }
+
+    const avgReturn = retSum / wSum;
+    const brier = brierSum / wSum;
+    const objective = avgReturn - brier * 1.5;
+
+    if (objective > bestObjective) {
+      bestObjective = objective;
+      bestThreshold = threshold;
+      bestBrier = round3(brier);
+    }
+  }
+
+  const stepped = round2(
+    clamp(bestThreshold, currentThreshold - 0.05, currentThreshold + 0.05)
+  );
+  return { threshold: stepped, brierScore: bestBrier };
+}
+
+function buildLessonsByRegime(rows: GradedRow[], now: number): LessonsByRegime {
+  const out: LessonsByRegime = {
+    trend_up: [],
+    trend_down: [],
+    range: [],
+  };
+
+  for (const regime of REGIMES) {
+    const regimeRows = rows.filter((r) => r.regime === regime);
+    const buckets = new Map<
+      string,
+      { n: number; wSum: number; winW: number; netW: number }
+    >();
+
+    for (const r of regimeRows) {
+      const key = [
+        r.whale_score >= 0.65 ? "whale+" : "whale-",
+        r.sentiment_score >= 0.65 ? "sent+" : "sent-",
+        r.fib_score >= 0.65 ? "fib+" : "fib-",
+      ].join("/");
+      const w = recencyWeight(r.resolved_at, now);
+      const cur = buckets.get(key) ?? { n: 0, wSum: 0, winW: 0, netW: 0 };
+      cur.n += 1;
+      cur.wSum += w;
+      if (r.status === "WIN") cur.winW += w;
+      cur.netW += r.net_return_pct * w;
+      buckets.set(key, cur);
+    }
+
+    const summarized = [...buckets.entries()]
+      .filter(([, b]) => b.n >= MIN_BUCKET_SAMPLES && b.wSum > 0)
+      .map(([pattern, b]) => ({
+        pattern,
+        n: b.n,
+        winPct: Math.round((b.winW / b.wSum) * 100),
+        avgNet: round2(b.netW / b.wSum),
+      }));
+
+    const cautions = summarized
+      .filter((s) => s.avgNet < 0)
+      .sort((a, b) => a.avgNet - b.avgNet)
+      .slice(0, 2)
+      .map(
+        (s) =>
+          `AVOID ${s.pattern} in ${regime} (n=${s.n}, wr=${s.winPct}%, net=${s.avgNet}%)`
+      );
+
+    const edges = summarized
+      .filter((s) => s.avgNet > 0)
+      .sort((a, b) => b.avgNet - a.avgNet)
+      .slice(0, 1)
+      .map(
+        (s) =>
+          `PREFER ${s.pattern} in ${regime} (n=${s.n}, wr=${s.winPct}%, net=+${s.avgNet}%)`
+      );
+
+    out[regime] = [...cautions, ...edges];
+  }
+
+  return out;
+}
+
+export async function runDailyCalibratorV2(env: Env): Promise<{
+  version: string;
+  brierScore: number | null;
+} | null> {
+  const active = await env.DB.prepare(
+    `SELECT version, weights_json, min_confidence
+     FROM model_configs
+     WHERE stage = 'ACTIVE'
+     ORDER BY created_at DESC
+     LIMIT 1`
+  ).first<{
+    version: string;
+    weights_json: string;
+    min_confidence: number;
+  }>();
+
+  if (!active) return null;
+
+  const now = Date.now();
+  const since = now - WINDOW_MS;
+  const { results } = await env.DB.prepare(
+    `SELECT regime, confidence, whale_score, sentiment_score, fib_score,
+            status, net_return_pct, resolved_at
+     FROM signal_ledger
+     WHERE status IN ('WIN', 'LOSS') AND resolved_at >= ?`
+  )
+    .bind(since)
+    .all<GradedRow>();
+
+  if (results.length < MIN_REGIME_SAMPLES) return null;
+
+  const currentWeights: WeightsByRegime = JSON.parse(active.weights_json);
+  const nextWeights = {} as WeightsByRegime;
+
+  for (const regime of REGIMES) {
+    const subset = results.filter((r) => r.regime === regime);
+    nextWeights[regime] = calibrateRegimeWeights(
+      currentWeights[regime],
+      subset,
+      now
+    );
+  }
+
+  const { threshold, brierScore } = calibrateConfidenceThreshold(
+    active.min_confidence,
+    results,
+    now
+  );
+  const lessonsByRegime = buildLessonsByRegime(results, now);
+  const version = `cal-${new Date(now).toISOString().slice(0, 10)}`;
+
+  await env.DB.batch([
+    env.DB.prepare(
+      `UPDATE model_configs SET stage = 'ARCHIVED' WHERE stage = 'SHADOW'`
+    ),
+    env.DB.prepare(
+      `INSERT OR REPLACE INTO model_configs
+         (version, stage, weights_json, min_confidence, lessons_json, sample_size, created_at)
+       VALUES (?, 'SHADOW', ?, ?, ?, ?, ?)`
+    ).bind(
+      version,
+      JSON.stringify(nextWeights),
+      threshold,
+      JSON.stringify(lessonsByRegime),
+      results.length,
+      now
+    ),
+  ]);
+
+  return { version, brierScore };
+}
+Gunakan kode dengan hati-hati.
+
+Cara Membaca lessons_json di Orchestrator
+
+Karena lessons_json di versi ini berbentuk objek per rezim (Record<Regime, string[]>), ambil hanya kunci yang sesuai dengan rezim snapshot saat menyusun prompt RAG (const notes = Array.isArray(config.lessons) ? config.lessons : (config.lessons[snapshot.regime] ?? [])) supaya tetap kompatibel mundur dengan baris seed-v1 yang masih memakai array datar.
+Kalau mau menyatukan semua file tadi ke satu project Cloudflare yang langsung bisa di-deploy, aku bisa buatkan wrangler.toml + src/index.ts gabungan yang menghubungkan Cron 10 menit, Cron harian 0 1 * * *, Queue, KV, dan D1.
+Coba tanpa personalisasi
+
+Endpoint metrik evaluasi publik (GET /api/metrics) yang menampilkan win rate, expectancy, dan jumlah sampel terverifikasi dari D1
+
+Di giliran sebelumnya src/metrics.ts sudah menyediakan agregasi overall, byRegime, dan dailySeries. Supaya tidak mengulang kode yang sama, ini versi produksi ringkas (src/metrics-endpoint.ts) yang menambah perbandingan langsung active vs shadow, validasi filter symbol dinamis dari KV watchlist:tiered, serta ETag + 304 Not Modified agar polling rutin dari frontend Quenvora hampir nol biaya baca.
+
+Peningkatan di src/metrics-endpoint.ts
+
+• Validasi symbol otomatis dari watchlist:tiered: Menggabungkan token inti (SOL, ETH, ARB, SUI) dengan isi T0 + T1 + T2 di KV sehingga filter token panas langsung bekerja tanpa perlu edit kode.
+• Ringkasan shadowCandidate: Menampilkan progres sampel konfigurasi SHADOW terbaru (sampleSize, winRatePct, expectancyPct, dan sisa sampel menuju ambang promosi 100) secara transparan di samping metrik ACTIVE.
+• Hemat bandwidth dengan ETag: Klien yang mengirim If-None-Match yang cocok langsung menerima 304 Not Modified tanpa mengirim ulang body JSON.
+ts
+export interface Env {
+  DB: D1Database;
+  SENTIMENT_KV: KVNamespace;
+}
+
+interface SummaryRow {
+  wins: number | null;
+  losses: number | null;
+  expired: number | null;
+  expectancy_pct: number | null;
+}
+
+interface ConfigRow {
+  version: string;
+  stage: "ACTIVE" | "SHADOW";
+  min_confidence: number;
+}
+
+interface TieredWatchlist {
+  T0?: string[];
+  T1?: string[];
+  T2?: string[];
+}
+
+const VALID_DAYS = new Set([7, 30, 90]);
+const CORE_SYMBOLS = ["SOL", "ETH", "ARB", "SUI"];
+const PROMOTION_MIN_SAMPLES = 100;
+const KV_CACHE_TTL = 300;
+
+const round2 = (n: number | null | undefined): number | null =>
+  typeof n === "number" && Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+
+function summarize(row: SummaryRow | null | undefined) {
+  const wins = Number(row?.wins ?? 0);
+  const losses = Number(row?.losses ?? 0);
+  const expired = Number(row?.expired ?? 0);
+  const verifiedSamples = wins + losses;
+
+  return {
+    verifiedSamples,
+    wins,
+    losses,
+    expired,
+    winRatePct: verifiedSamples > 0 ? round2((wins / verifiedSamples) * 100) : null,
+    expectancyPct: verifiedSamples > 0 ? round2(row?.expectancy_pct) : null,
+  };
+}
+
+async function resolveAllowedSymbols(env: Env): Promise<Set<string>> {
+  const allowed = new Set(CORE_SYMBOLS);
+  const tiered = await env.SENTIMENT_KV.get<TieredWatchlist>("watchlist:tiered", "json");
+  for (const list of [tiered?.T0, tiered?.T1, tiered?.T2]) {
+    if (!Array.isArray(list)) continue;
+    for (const sym of list) {
+      if (typeof sym === "string" && /^[A-Z0-9-]{2,12}$/.test(sym)) {
+        allowed.add(sym);
+      }
+    }
+  }
+  return allowed;
+}
+
+async function sha256Short(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(text)
+  );
+  return [...new Uint8Array(digest)]
+    .slice(0, 8)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+export async function getPublicMetricsResponse(
+  request: Request,
+  env: Env
+): Promise<Response> {
+  const url = new URL(request.url);
+  const requestedDays = Number(url.searchParams.get("days") || "30");
+  const days = VALID_DAYS.has(requestedDays) ? requestedDays : 30;
+  const scope = url.searchParams.get("config") === "all" ? "all" : "active";
+
+  const rawSymbol = (url.searchParams.get("symbol") || "").trim().toUpperCase();
+  const allowedSymbols = rawSymbol ? await resolveAllowedSymbols(env) : null;
+  if (rawSymbol && !allowedSymbols?.has(rawSymbol)) {
+    return Response.json(
+      { error: "Unsupported symbol filter" },
+      { status: 400 }
+    );
+  }
+
+  const symbolKey = rawSymbol || "ALL";
+  const cacheKey = `metrics:v3:${scope}:${days}d:${symbolKey}`;
+  let payload = await env.SENTIMENT_KV.get(cacheKey);
+  let cacheStatus: "hit" | "miss" = "hit";
+
+  if (!payload) {
+    cacheStatus = "miss";
+    const configs = await env.DB.prepare(
+      `SELECT version, stage, min_confidence
+       FROM model_configs
+       WHERE stage IN ('ACTIVE', 'SHADOW')
+       ORDER BY created_at DESC`
+    ).all<ConfigRow>();
+
+    const activeCfg = configs.results.find((c) => c.stage === "ACTIVE") ?? null;
+    const shadowCfg = configs.results.find((c) => c.stage === "SHADOW") ?? null;
+
+    const now = Date.now();
+    const sinceMs = now - days * 24 * 60 * 60 * 1000;
+    const filters = [
+      `resolved_at >= ?`,
+      `status IN ('WIN', 'LOSS', 'EXPIRED')`,
+    ];
+    const args: Array<string | number> = [sinceMs];
+
+    if (scope === "active" && activeCfg) {
+      filters.push(`config_version = ?`);
+      args.push(activeCfg.version);
+    }
+    if (rawSymbol) {
+      filters.push(`symbol = ?`);
+      args.push(rawSymbol);
+    }
+
+    const selectAgg = `
+      SUM(CASE WHEN status = 'WIN' THEN 1 ELSE 0 END) AS wins,
+      SUM(CASE WHEN status = 'LOSS' THEN 1 ELSE 0 END) AS losses,
+      SUM(CASE WHEN status = 'EXPIRED' THEN 1 ELSE 0 END) AS expired,
+      AVG(CASE WHEN status IN ('WIN', 'LOSS') THEN net_return_pct END) AS expectancy_pct
+    `;
+
+    const [mainRow, shadowRow] = await Promise.all([
+      env.DB.prepare(
+        `SELECT ${selectAgg} FROM signal_ledger WHERE ${filters.join(" AND ")}`
+      )
+        .bind(...args)
+        .first<SummaryRow>(),
+      shadowCfg
+        ? env.DB.prepare(
+            `SELECT ${selectAgg}
+             FROM signal_ledger
+             WHERE config_version = ? AND status IN ('WIN', 'LOSS', 'EXPIRED')`
+          )
+            .bind(shadowCfg.version)
+            .first<SummaryRow>()
+        : Promise.resolve(null),
+    ]);
+
+    const shadowSummary = shadowCfg ? summarize(shadowRow) : null;
+
+    payload = JSON.stringify({
+      service: "Quenvora",
+      mode: "read-only-analytics",
+      scope,
+      symbol: symbolKey,
+      windowDays: days,
+      activeConfig: activeCfg
+        ? {
+            version: activeCfg.version,
+            minConfidence: activeCfg.min_confidence,
+          }
+        : null,
+      metrics: summarize(mainRow),
+      shadowCandidate:
+        shadowCfg && shadowSummary
+          ? {
+              version: shadowCfg.version,
+              ...shadowSummary,
+              remainingSamplesForPromotion: Math.max(
+                0,
+                PROMOTION_MIN_SAMPLES - shadowSummary.verifiedSamples
+              ),
+            }
+          : null,
+      notes: {
+        costModelPct: 0.2,
+        rule: "invalidation checked before target within each candle",
+        disclaimer:
+          "Read-only historical analytics after estimated costs; past win rate and expectancy do not guarantee future results.",
+      },
+      updatedAt: new Date(now).toISOString(),
+    });
+
+    await env.SENTIMENT_KV.put(cacheKey, payload, {
+      expirationTtl: KV_CACHE_TTL,
+    });
+  }
+
+  const etag = `"${await sha256Short(payload)}"`;
+  if (request.headers.get("if-none-match") === etag) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        etag,
+        "cache-control": "public, max-age=60, s-maxage=300",
+        "x-metrics-cache": cacheStatus,
+      },
+    });
+  }
+
+  return new Response(payload, {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      etag,
+      "cache-control": "public, max-age=60, s-maxage=300",
+      "x-metrics-cache": cacheStatus,
+    },
+  });
+}
+Gunakan kode dengan hati-hati.
+
+Pendaftaran Route di Worker
+
+ts
+if (url.pathname === "/api/metrics" && request.method === "GET") {
+  return getPublicMetricsResponse(request, env);
+}
+Gunakan kode dengan hati-hati.
+Kalau mau langsung menyatukan semua modul tadi ke satu deployment Cloudflare, aku bisa buatkan file wrangler.toml + src/index.ts gabungan yang menghubungkan Cron 10 menit, Cron harian 0 1 * * *, Queue, KV, dan D1.

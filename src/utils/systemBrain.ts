@@ -731,6 +731,42 @@ export function getActiveSlCooldownMints(): Set<string> {
   return set;
 }
 
+export function getActiveSlCooldownEntries(): SlCooldownEntry[] {
+  const state = loadSystemBrain();
+  const now = Date.now();
+  const byMint = new Map<string, SlCooldownEntry>();
+
+  for (const [k, entry] of Object.entries(state.slCooldowns)) {
+    if (!entry || entry.expiresAt <= now) continue;
+    byMint.set(k.toLowerCase(), { ...entry });
+  }
+
+  const syncedBans = state.serverSyncSnapshot?.bans ?? [];
+  for (const b of syncedBans) {
+    if (!b || !b.m || b.exp <= now) continue;
+    const mk = b.m.toLowerCase();
+    const existing = byMint.get(mk);
+    if (!existing) {
+      byMint.set(mk, {
+        mint: b.m,
+        pairAddress: b.p,
+        chainId: b.c || 'solana',
+        symbol: b.s || 'TOKEN',
+        slAt: b.at || Math.max(0, b.exp - REPEAT_SL_COOLDOWN_MS),
+        expiresAt: b.exp,
+        roiPct: typeof b.r === 'number' ? b.r : -12,
+        hits: Math.max(1, b.h || 1),
+      });
+    } else if (b.exp > existing.expiresAt) {
+      existing.expiresAt = b.exp;
+      existing.hits = Math.max(existing.hits, b.h || 1);
+      existing.roiPct = Math.min(existing.roiPct, typeof b.r === 'number' ? b.r : existing.roiPct);
+    }
+  }
+
+  return Array.from(byMint.values()).sort((a, b) => b.slAt - a.slAt);
+}
+
 export function recordBrainObservation(sig: RecordedSignal): boolean {
   if (sig.outcome !== 'tp1_hit' && sig.outcome !== 'tp2_hit' && sig.outcome !== 'sl_hit') {
     return false;

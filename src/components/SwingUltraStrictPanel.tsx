@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart2,
   ExternalLink,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Wallet,
 } from 'lucide-react';
@@ -32,6 +34,15 @@ import {
   evaluateCoinWithAdaptiveLearning,
 } from '../utils/adaptiveLearning';
 import { isTokenStrictlySlBanned } from '../utils/systemBrain';
+import {
+  CIRCUIT_BREAKER_EVENT,
+  evaluateDailyCircuitBreaker,
+  loadCircuitBreakerConfig,
+  resetCircuitBreakerToStrictDefaults,
+  saveCircuitBreakerConfig,
+  type CircuitBreakerConfig,
+} from '../utils/circuitBreaker';
+import { assessChartContinuation } from '../utils/counterBrain';
 import { ContractSafetyScannerModal } from './ContractSafetyScannerModal';
 import { QuickPositionSizer } from './QuickPositionSizer';
 import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
@@ -98,12 +109,15 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
     const [signalNonce, setSignalNonce] = useState(0);
     const [adaptiveNonce, setAdaptiveNonce] = useState(0);
     const [scannerOpen, setScannerOpen] = useState(false);
+    const [cbConfig, setCbConfig] = useState<CircuitBreakerConfig>(() => loadCircuitBreakerConfig());
 
     useEffect(() => {
       syncExistingHistoryToBrain();
       setAdaptiveNonce((n) => n + 1);
       const onAdaptiveUpdate = () => setAdaptiveNonce((n) => n + 1);
+      const onCbUpdate = () => setCbConfig(loadCircuitBreakerConfig());
       window.addEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+      window.addEventListener(CIRCUIT_BREAKER_EVENT, onCbUpdate);
 
       const slPollId = window.setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
@@ -121,6 +135,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
 
       return () => {
         window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
+        window.removeEventListener(CIRCUIT_BREAKER_EVENT, onCbUpdate);
         window.clearInterval(slPollId);
       };
     }, []);
@@ -158,16 +173,26 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           'ultra_strict'
         );
         const liveProfile = buildAdaptiveProfile('ultra_strict');
-        const toRecord = (json.newlyReleasedEntries ?? []).filter(
-          (c) =>
-            !isTokenStrictlySlBanned({
-              mint: c.mint,
-              pairAddress: c.pairAddress,
-              symbol: c.symbol,
-              chainId: c.chainId,
-              marketCap: c.marketCap,
-            }) && evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
-        );
+        const liveGuard = evaluateDailyCircuitBreaker(loadSignalHistory(), Date.now(), loadCircuitBreakerConfig());
+        const toRecord = liveGuard.tripped
+          ? []
+          : (json.newlyReleasedEntries ?? []).filter(
+              (c) =>
+                c.strictFilterPassed !== false &&
+                c.riskLevel === 'Low' &&
+                c.liquidityUsd >= 20_000 &&
+                (c.accumulatedByWhale?.totalAccumulatedUsd ??
+                  c.accumulatedByWhale?.accumulatedUsd ??
+                  0) >= 2_000 &&
+                !isTokenStrictlySlBanned({
+                  mint: c.mint,
+                  pairAddress: c.pairAddress,
+                  symbol: c.symbol,
+                  chainId: c.chainId,
+                  marketCap: c.marketCap,
+                }) &&
+                evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
+            );
         const rec = recordQualifiedSignals(toRecord, 'ultra_strict');
         if (rec.changed || openCheckChanged) {
           setSignalNonce((n) => n + 1);
@@ -220,10 +245,58 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
       [signalNonce, adaptiveNonce, data?.updatedAt]
     );
 
+    const signalHistorySnap = useMemo(
+      () => loadSignalHistory(),
+      [signalNonce, adaptiveNonce, data?.updatedAt]
+    );
+
+    const dailyGuard = useMemo(
+      () => evaluateDailyCircuitBreaker(signalHistorySnap, Date.now(), cbConfig),
+      [signalHistorySnap, cbConfig]
+    );
+
+    const priorTradeStatsMap = useMemo(() => {
+      const map = new Map<string, { count: number; wins: number; losses: number }>();
+      for (const s of signalHistorySnap) {
+        const key = `${(s.chainId || 'solana').toLowerCase()}:${s.mint.toLowerCase()}`;
+        const prev = map.get(key) ?? { count: 0, wins: 0, losses: 0 };
+        prev.count += 1;
+        if (s.outcome === 'tp1_hit' || s.outcome === 'tp2_hit') prev.wins += 1;
+        else if (s.outcome === 'sl_hit') prev.losses += 1;
+        map.set(key, prev);
+      }
+      return map;
+    }, [signalHistorySnap]);
+
     const entries = useMemo(() => {
+      if (dailyGuard.tripped) return [];
       const list = data?.newlyReleasedEntries ?? [];
       const surviving: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
       for (const coin of list) {
+        const accumUsd =
+          coin.accumulatedByWhale?.totalAccumulatedUsd ??
+          coin.accumulatedByWhale?.accumulatedUsd ??
+          0;
+        const wr = coin.accumulatedByWhale?.winRatePct ?? 0;
+        if (
+          coin.strictFilterPassed === false ||
+          coin.riskLevel !== 'Low' ||
+          !coin.mintAuthorityRenounced ||
+          !coin.freezeAuthorityDisabled ||
+          coin.devDumpDetected ||
+          coin.evmIsHoneypot ||
+          coin.solHasDangerRisk ||
+          coin.liquidityUsd < 20_000 ||
+          coin.rugSafetyScore < 80 ||
+          (coin.whaleTrustScore ?? 0) < 76 ||
+          wr < 72 ||
+          accumUsd < 2_000 ||
+          (coin.marketCap > 0 && coin.liquidityUsd > coin.marketCap * 1.4) ||
+          (coin.expectancy &&
+            (coin.expectancy.expectedPct < 12 || coin.expectancy.profitFactor < 1.8))
+        ) {
+          continue;
+        }
         if (
           isTokenStrictlySlBanned({
             mint: coin.mint,
@@ -234,6 +307,23 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           })
         ) {
           continue;
+        }
+        const key = `${(coin.chainId || 'solana').toLowerCase()}:${coin.mint.toLowerCase()}`;
+        const priorTrades = priorTradeStatsMap.get(key)?.count ?? 0;
+        if (priorTrades >= 2) {
+          const contCheck = assessChartContinuation({
+            priceChange5m: coin.priceChange5m,
+            priceChange1h: coin.priceChange1h,
+            buyRatio5m: coin.buyRatio5m,
+            liquidityUsd: coin.liquidityUsd,
+            volume1h: coin.volume1h,
+            top10HoldersPct: coin.top10HoldersPct,
+            safetyScore: coin.rugSafetyScore,
+            trustScore: coin.whaleTrustScore,
+            devDumpDetected: coin.devDumpDetected,
+            priorTradeCount: priorTrades,
+          });
+          if (!contCheck.allowReentryAfterTwoTrades) continue;
         }
         const evalRes = evaluateCoinWithAdaptiveLearning(coin, adaptiveProfile);
         if (evalRes.allowed) {
@@ -252,17 +342,31 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
         if (ageH !== null && ageH <= 72) return 1;
         return 0;
       };
-      const getWrComposite = (item: EarlyWhaleEntryCoin) =>
-        (deltaMap.get(item.mint) ?? 0) * 1.5 + getTier(item) * 2;
+      const getPotentialScore = (item: EarlyWhaleEntryCoin) => {
+        const accumUsd =
+          item.accumulatedByWhale?.totalAccumulatedUsd ??
+          item.accumulatedByWhale?.accumulatedUsd ??
+          0;
+        const accumBoost = Math.min(18, Math.log10(Math.max(100, accumUsd) / 100) * 7.5);
+        const liqBoost = Math.min(12, Math.log10(Math.max(1_000, item.liquidityUsd) / 1_000) * 6);
+        const pfBoost = Math.min(10, Math.max(0, (item.expectancy?.profitFactor ?? 0) * 3.5));
+        return (
+          (deltaMap.get(item.mint) ?? 0) * 1.5 +
+          getTier(item) * 4 +
+          accumBoost +
+          liqBoost +
+          pfBoost
+        );
+      };
       return surviving
         .map((s) => s.coin)
         .sort(
           (a, b) =>
-            getWrComposite(b) - getWrComposite(a) ||
+            getPotentialScore(b) - getPotentialScore(a) ||
             getTier(b) - getTier(a) ||
             (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
         );
-    }, [data?.newlyReleasedEntries, adaptiveProfile]);
+    }, [data?.newlyReleasedEntries, dailyGuard.tripped, priorTradeStatsMap, adaptiveProfile]);
 
     return (
       <section className="rounded-xl border border-slate-800 bg-[#0F1623] p-4 sm:p-5 space-y-4">
@@ -317,7 +421,71 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           </div>
         )}
 
-        {loading && !data ? (
+        {dailyGuard.tripped ? (
+          <div
+            className={`rounded-xl border px-4 py-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between ${
+              dailyGuard.profitTargetReached
+                ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
+                : 'border-rose-500/45 bg-rose-500/10 text-rose-100'
+            }`}
+          >
+            <div className="flex items-start gap-2.5">
+              {dailyGuard.profitTargetReached ? (
+                <ShieldCheck className="h-4 w-4 text-emerald-300 shrink-0 mt-0.5" />
+              ) : (
+                <ShieldAlert className="h-4 w-4 text-rose-300 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-1">
+                <p className="text-xs font-semibold">
+                  {dailyGuard.profitTargetReached
+                    ? 'Daily 50% Profit Lockout — Ultra-Strict Recommendations Paused'
+                    : 'Stop-Loss / Risk Safety Trigger — Ultra-Strict Recommendations Paused'}
+                </p>
+                <p className="text-[11px] opacity-85 leading-relaxed">
+                  {dailyGuard.reason}. Existing open signals continue to be monitored for TP1/TP2 profit locks and 48h SL ban enforcement.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setCbConfig(
+                    saveCircuitBreakerConfig({
+                      ...cbConfig,
+                      manualResumeDayKey: dailyGuard.dayKey,
+                    })
+                  )
+                }
+                className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+              >
+                Resume Today
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setCbConfig(
+                    saveCircuitBreakerConfig({
+                      ...cbConfig,
+                      enabled: false,
+                      manualResumeDayKey: null,
+                    })
+                  )
+                }
+                className="rounded-lg border border-slate-700 bg-[#090D16] px-3 py-1.5 text-[11px] font-medium text-slate-200 hover:border-slate-500"
+              >
+                Set Manual
+              </button>
+              <button
+                type="button"
+                onClick={() => setCbConfig(resetCircuitBreakerToStrictDefaults())}
+                className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20"
+              >
+                Strict Defaults
+              </button>
+            </div>
+          </div>
+        ) : loading && !data ? (
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             {[1, 2].map((n) => (
               <div
@@ -329,7 +497,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
         ) : entries.length === 0 ? (
           <div className="space-y-3">
             <div className="rounded-lg border border-slate-800 bg-[#090D16] px-4 py-4 text-xs leading-relaxed text-slate-400">
-              No tokens currently pass all Swing Fib ultra-strict safety &amp; momentum checks (Anti-Rug &ge;80, Top-10 &le;38% verified, Liq &ge;$20K, MCap $25K–$2.5M, LP/MCap &le;1.4x, anti-honeypot sell check, Jupiter &le;2% impact, WR &ge;72%, Accum &ge;$2K, PF &ge;1.8x, EV &ge;+12%, Trust &ge;76). Scanning every {intervalSec}s so only genuinely safe setups appear.
+              No tokens currently pass all Swing Fib ultra-strict safety &amp; momentum checks (Anti-Rug &ge;80, Top-10 &le;38% verified, Liq &ge;$20K, MCap $25K–$2.5M, LP/MCap &le;1.4x, anti-honeypot sell check, Jupiter &le;2% impact, WR &ge;72%, Accum &ge;$2K, PF &ge;1.8x, EV &ge;+12%, Trust &ge;76, not SL-banned, and not momentum-exhausted). Scanning every {intervalSec}s so only genuinely safe setups appear.
             </div>
             <ScanDiagnosticsBar diagnostics={data?.scanDiagnostics} />
           </div>
@@ -430,6 +598,27 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                               >
                                 <Wallet className="h-2.5 w-2.5 shrink-0" />
                                 <span>{label}</span>
+                              </span>
+                            );
+                          })()}
+                          {(() => {
+                            const key = `${(coin.chainId || 'solana').toLowerCase()}:${coin.mint.toLowerCase()}`;
+                            const stats = priorTradeStatsMap.get(key);
+                            if (!stats || stats.count === 0) return null;
+                            const isWarnHigh = stats.count >= 2;
+                            return (
+                              <span
+                                title="This coin was previously traded in your signal history"
+                                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold whitespace-nowrap ${
+                                  isWarnHigh
+                                    ? 'border-rose-500/45 bg-rose-500/15 text-rose-200'
+                                    : 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                                }`}
+                              >
+                                <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
+                                <span>
+                                  Traded {stats.count}x · {stats.wins}W/{stats.losses}L
+                                </span>
                               </span>
                             );
                           })()}

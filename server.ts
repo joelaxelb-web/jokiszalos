@@ -20,7 +20,17 @@ import {
   prefetchSolanaRugCheckBatch,
   type SolanaRugCheckResult,
 } from './src/utils/solanaSecurity.ts';
-import { mountDualBrainDaemon } from './dualBrainServer.ts';
+import {
+  applyWorkerCalibrationSync,
+  getCalibrationMetricsSnapshot,
+  getHistoricalBaitTrapStats,
+  mountDualBrainDaemon,
+} from './dualBrainServer.ts';
+import {
+  computeBaitRiskCore,
+  type BaitAssessment,
+  type Regime as BaitRegime,
+} from './src/utils/baitDetectorCore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15635,6 +15645,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     notifyFollowedWhales: boolean;
     notifyWatchlistPortfolio: boolean;
     notifySwingFibOversold: boolean;
+    enabledChains: string[];
     swingTimeframe: '1h' | '4h' | '1d';
     swingStochOversoldThreshold: number;
     swingRsiOversoldThreshold: number;
@@ -16864,6 +16875,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
       notifyFollowedWhales: true,
       notifyWatchlistPortfolio: true,
       notifySwingFibOversold: true,
+      enabledChains: ['solana', 'base', 'bsc', 'ethereum'],
       swingTimeframe: '4h',
       swingStochOversoldThreshold: 25,
       swingRsiOversoldThreshold: 35,
@@ -16954,6 +16966,23 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           notifyFollowedWhales: parsed.notifyFollowedWhales !== false,
           notifyWatchlistPortfolio: parsed.notifyWatchlistPortfolio !== false,
           notifySwingFibOversold: parsed.notifySwingFibOversold !== false,
+          enabledChains: Array.isArray((parsed as { enabledChains?: unknown }).enabledChains)
+            ? (() => {
+                const allowed = new Set(['solana', 'base', 'bsc', 'ethereum']);
+                const cleaned = Array.from(
+                  new Set(
+                    ((parsed as { enabledChains?: unknown[] }).enabledChains ?? [])
+                      .filter((c): c is string => typeof c === 'string')
+                      .map((c) => {
+                        const l = c.trim().toLowerCase();
+                        return l === 'eth' ? 'ethereum' : l;
+                      })
+                      .filter((c) => allowed.has(c))
+                  )
+                );
+                return cleaned.length > 0 ? cleaned : ['solana', 'base', 'bsc', 'ethereum'];
+              })()
+            : ['solana', 'base', 'bsc', 'ethereum'],
           swingTimeframe:
             parsed.swingTimeframe === '1h' || parsed.swingTimeframe === '1d'
               ? parsed.swingTimeframe
@@ -17046,6 +17075,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         notifyFollowedWhales: telegramSubscription.notifyFollowedWhales,
         notifyWatchlistPortfolio: telegramSubscription.notifyWatchlistPortfolio,
         notifySwingFibOversold: telegramSubscription.notifySwingFibOversold,
+        enabledChains: telegramSubscription.enabledChains,
         swingTimeframe: telegramSubscription.swingTimeframe,
         swingStochOversoldThreshold: telegramSubscription.swingStochOversoldThreshold,
         swingRsiOversoldThreshold: telegramSubscription.swingRsiOversoldThreshold,
@@ -17177,6 +17207,21 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     const targetChat = options.chatId.trim();
     if (!targetChat) {
       return { ok: false, error: 'Telegram Chat ID is not provided.' };
+    }
+
+    // Enforce per-chain Telegram mute toggles across both manual and automated pushes
+    if (options.kind !== 'daily_digest' && options.kind !== 'test') {
+      const enabled = telegramSubscription.enabledChains;
+      if (Array.isArray(enabled) && enabled.length > 0) {
+        let detectedChain: string | null = null;
+        if (/basescan\.org|·\s*BASE\]/i.test(options.html)) detectedChain = 'base';
+        else if (/bscscan\.com|·\s*BSC\]/i.test(options.html)) detectedChain = 'bsc';
+        else if (/etherscan\.io|·\s*ETH(?:EREUM)?\]/i.test(options.html)) detectedChain = 'ethereum';
+        else if (/solscan\.io|·\s*SOL(?:ANA)?\]/i.test(options.html)) detectedChain = 'solana';
+        if (detectedChain && !enabled.includes(detectedChain)) {
+          return { ok: true };
+        }
+      }
     }
 
     try {
@@ -21663,7 +21708,11 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         const isHeldContinuation = Boolean(isNewlyReleasedStrict && options?.isHeldActiveContinuation);
 
         const minWrReq = useUltraStrict ? 72 : MIN_EARLY_WHALE_WIN_RATE_PCT;
-        const minAccumReq = useUltraStrict ? 2_000 : MIN_EARLY_WHALE_ACCUMULATION_USD;
+        const minAccumReq = useUltraStrict
+          ? 2_000
+          : isNewlyReleasedStrict
+          ? 1_500
+          : MIN_EARLY_WHALE_ACCUMULATION_USD;
         // Default: previous strict rules for Newly Released Tokens.
         // mode=ultra_strict (Swing Fib): adds age >=15m, Liq >=$20K, MCap $25K-$2.5M, LP/MCap <=1.4x, anti-honeypot sell check, Jupiter <=2%, Anti-Rug >=80, Top-10 <=38% verified, WR >=72%, Accum >=$2K, PF >=1.8x, EV >=+12%, Trust >=76.
         const strictFailures: string[] = [];
@@ -21756,8 +21805,14 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           if (norm.marketCap > 2_500_000) {
             strictFailures.push(`Market cap $${(norm.marketCap / 1e6).toFixed(2)}M > $2.5M`);
           }
-          if (!isHeldContinuation && norm.volume1h < 3_000 && norm.txns1hBuys < 20) {
-            strictFailures.push('1h traction too thin (needs >=$3K vol or >=20 buys)');
+          if (norm.marketCap > 0 && norm.liquidityUsd > norm.marketCap * 1.5) {
+            strictFailures.push('Suspicious LP/MCap ratio (>1.5x)');
+          }
+          if (!isHeldContinuation && (norm.volume1h < 5_000 || norm.txns1hBuys < 15)) {
+            strictFailures.push('1h traction too thin (needs >=$5K vol & >=15 buys)');
+          }
+          if (!isHeldContinuation && norm.txns1hBuys >= 20 && norm.txns1hSells < 3) {
+            strictFailures.push('Honeypot risk: insufficient verified sell transactions');
           }
         }
 
@@ -21945,8 +22000,8 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           stopLossPriceUsd: expectancy.stopLossPriceUsd,
           strictFilterPassed,
           strictFilterReasons,
-          minWinRateRequired: MIN_EARLY_WHALE_WIN_RATE_PCT,
-          minAccumulationUsdRequired: MIN_EARLY_WHALE_ACCUMULATION_USD,
+          minWinRateRequired: minWrReq,
+          minAccumulationUsdRequired: minAccumReq,
           whaleTrustScore: trustResult.score,
           whaleTrustTier: trustResult.tier,
           whaleTrustBreakdown: {
@@ -22656,14 +22711,35 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
             b.expectancy.expectedPct - a.expectancy.expectedPct ||
             (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
         );
+      const getNewlyReleasedPotentialScore = (item: (typeof followedEntries)[number]) => {
+        const accumUsd =
+          item.accumulatedByWhale?.totalAccumulatedUsd ??
+          item.accumulatedByWhale?.accumulatedUsd ??
+          0;
+        const accumScore = Math.min(20, Math.log10(Math.max(100, accumUsd) / 100) * 8);
+        const liqScore = Math.min(14, Math.log10(Math.max(1_000, item.liquidityUsd) / 1_000) * 7);
+        const volLiq = item.volume1h / Math.max(1, item.liquidityUsd);
+        const turnoverBonus =
+          volLiq >= 0.3 && volLiq <= 4.0
+            ? Math.min(8, volLiq * 3.5)
+            : volLiq > 8
+            ? -4
+            : volLiq < 0.15
+            ? -3
+            : 2;
+        const pfScore = Math.min(12, Math.max(0, (item.expectancy?.profitFactor ?? 0) * 4));
+        const evScore = Math.min(10, Math.max(0, (item.expectancy?.expectedPct ?? 0) * 0.4));
+        const trustScore = Math.min(25, (item.whaleTrustScore ?? 0) * 0.25);
+        const safetyBonus = Math.max(0, (item.rugSafetyScore - 72) * 0.25);
+        const tierBoost = getReleasePriorityTier(item) * 6;
+        return accumScore + liqScore + turnoverBonus + pfScore + evScore + trustScore + safetyBonus + tierBoost;
+      };
       const sortPrioritizedNewlyReleased = (arr: typeof followedEntries) =>
         arr.sort(
           (a, b) =>
+            getNewlyReleasedPotentialScore(b) - getNewlyReleasedPotentialScore(a) ||
             getReleasePriorityTier(b) - getReleasePriorityTier(a) ||
-            (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0) ||
-            b.whaleTrustScore - a.whaleTrustScore ||
-            b.expectancy.profitFactor - a.expectancy.profitFactor ||
-            b.expectancy.expectedPct - a.expectancy.expectedPct
+            (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
         );
       sortStrictEntries(suggestedEntries);
       sortPrioritizedNewlyReleased(newlyReleasedEntries);
@@ -22688,7 +22764,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         strictQualifiedCount,
         newlyReleasedStrictCount,
         minWinRateRequired: isUltraStrict ? 72 : MIN_EARLY_WHALE_WIN_RATE_PCT,
-        minAccumulationUsdRequired: isUltraStrict ? 2_000 : MIN_EARLY_WHALE_ACCUMULATION_USD,
+        minAccumulationUsdRequired: isUltraStrict ? 2_000 : 1_500,
         scanDiagnostics: {
           mode: isUltraStrict ? 'ultra_strict' : 'std',
           totalDiscovered: normalizedDiscPools.length,
@@ -24504,6 +24580,23 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     if (typeof body.notifySwingFibOversold === 'boolean') {
       telegramSubscription.notifySwingFibOversold = body.notifySwingFibOversold;
     }
+    if (Array.isArray(body.enabledChains)) {
+      const allowed = new Set(['solana', 'base', 'bsc', 'ethereum']);
+      const cleaned = Array.from(
+        new Set(
+          body.enabledChains
+            .filter((c: unknown): c is string => typeof c === 'string')
+            .map((c: string) => {
+              const l = c.trim().toLowerCase();
+              return l === 'eth' ? 'ethereum' : l;
+            })
+            .filter((c: string) => allowed.has(c))
+        )
+      );
+      if (cleaned.length > 0) {
+        telegramSubscription.enabledChains = cleaned;
+      }
+    }
     if (body.swingTimeframe === '1h' || body.swingTimeframe === '4h' || body.swingTimeframe === '1d') {
       telegramSubscription.swingTimeframe = body.swingTimeframe;
     }
@@ -24755,6 +24848,19 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     }
     if ((kind === 'early_whale_entry' || kind === 'strict_signal') && !telegramSubscription.notifyFollowedWhales) {
       return res.json({ skipped: true });
+    }
+    if (kind !== 'daily_digest' && typeof chainId === 'string' && chainId.trim()) {
+      const rawCh = chainId.trim().toLowerCase();
+      const normCh = rawCh === 'eth' ? 'ethereum' : rawCh;
+      if (
+        normCh !== 'multi-chain' &&
+        ['solana', 'base', 'bsc', 'ethereum'].includes(normCh) &&
+        Array.isArray(telegramSubscription.enabledChains) &&
+        telegramSubscription.enabledChains.length > 0 &&
+        !telegramSubscription.enabledChains.includes(normCh)
+      ) {
+        return res.json({ skipped: true, reason: `Telegram alerts muted for ${normCh.toUpperCase()}.` });
+      }
     }
 
     if (!canPushWithCooldown(`${kind}:${mint}`, 5 * 60_000)) {
@@ -32745,6 +32851,449 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
 
   // Start 24/7 autonomous dual-brain debate daemon & opaque sync endpoints (runs even when devices are off)
   mountDualBrainDaemon(app);
+
+  // Delta-gated read-only sentiment & metrics cache (zero LLM calls from browser; s-maxage=180)
+  const sentimentDeltaCache = new Map<
+    string,
+    {
+      price: number;
+      generatedAt: number;
+      payload: Record<string, unknown>;
+    }
+  >();
+  let sentimentServedHits = 0;
+  let sentimentRefreshes = 0;
+
+  // Time-decay tiered watchlist tracker (6h half-life, 15m per-viewer dedup)
+  const CORE_WATCHLIST = ['SOL', 'ETH', 'ARB', 'SUI'];
+  const INTEREST_HALF_LIFE_MS = 6 * 60 * 60 * 1000;
+  const INTEREST_DEDUP_MS = 15 * 60 * 1000;
+  const interestScores = new Map<string, { score: number; lastDecayAt: number; hits: number }>();
+  const interestDedup = new Map<string, number>();
+
+  for (const sym of CORE_WATCHLIST) {
+    interestScores.set(sym, { score: 10, lastDecayAt: Date.now(), hits: 0 });
+  }
+
+  function recordInterestView(req: express.Request, symbol: string): void {
+    if (!/^[A-Z0-9-]{2,12}$/.test(symbol)) return;
+    const now = Date.now();
+    const viewer =
+      String(req.headers['cf-connecting-ip'] || req.headers['x-wallet-address'] || req.ip || 'anon');
+    const bucket = Math.floor(now / INTEREST_DEDUP_MS);
+    const dedupKey = `${symbol}|${bucket}|${viewer}`;
+    if (interestDedup.has(dedupKey)) return;
+    if (interestDedup.size > 4000) {
+      for (const [k, ts] of interestDedup) {
+        if (now - ts > INTEREST_DEDUP_MS * 2) interestDedup.delete(k);
+      }
+    }
+    interestDedup.set(dedupKey, now);
+
+    const prev = interestScores.get(symbol);
+    if (!prev) {
+      interestScores.set(symbol, { score: 1, lastDecayAt: now, hits: 1 });
+      return;
+    }
+    const decayed = prev.score * Math.pow(0.5, Math.max(0, now - prev.lastDecayAt) / INTEREST_HALF_LIFE_MS);
+    interestScores.set(symbol, {
+      score: Math.round((decayed + 1) * 100) / 100,
+      lastDecayAt: now,
+      hits: prev.hits + 1,
+    });
+  }
+
+  function buildTieredWatchlistSnapshot() {
+    const now = Date.now();
+    const coreSet = new Set(CORE_WATCHLIST);
+    const scored: Array<{ symbol: string; score: number; hits: number }> = [];
+    for (const [symbol, entry] of interestScores.entries()) {
+      const decayed =
+        entry.score * Math.pow(0.5, Math.max(0, now - entry.lastDecayAt) / INTEREST_HALF_LIFE_MS);
+      scored.push({
+        symbol,
+        score: Math.round(decayed * 100) / 100,
+        hits: entry.hits,
+      });
+    }
+    const dynamic = scored
+      .filter((s) => !coreSet.has(s.symbol))
+      .sort((a, b) => b.score - a.score);
+    const T1 = dynamic.filter((s) => s.score >= 3).slice(0, 12).map((s) => s.symbol);
+    const t1Set = new Set(T1);
+    const T2 = dynamic
+      .filter((s) => !t1Set.has(s.symbol) && s.score >= 1)
+      .slice(0, 24)
+      .map((s) => s.symbol);
+
+    return {
+      T0: [...CORE_WATCHLIST],
+      T1,
+      T2,
+      halfLifeHours: 6,
+      updatedAt: now,
+    };
+  }
+
+  app.get('/api/watchlist/tiered', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300');
+    return res.json(buildTieredWatchlistSnapshot());
+  });
+
+  app.get('/api/sentiment/:symbol', async (req, res) => {
+    const rawSym = String(req.params.symbol || '').trim().toUpperCase();
+    if (!/^[A-Z0-9-]{2,16}$/.test(rawSym)) {
+      return res.status(400).json({ error: 'Invalid symbol format.' });
+    }
+    recordInterestView(req, rawSym);
+    const now = Date.now();
+    const MAX_STALE_MS = 4 * 60 * 60 * 1000;
+    const cached = sentimentDeltaCache.get(rawSym);
+    if (cached && now - cached.generatedAt < 180_000) {
+      sentimentServedHits += 1;
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=180');
+      return res.json({ ...cached.payload, cacheStatus: 'hit' });
+    }
+    try {
+      const dsRes = await fetch(
+        `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(rawSym)}`,
+        { headers: { accept: 'application/json' } }
+      );
+      const dsJson = (await dsRes.json()) as {
+        pairs?: Array<{
+          baseToken?: { symbol?: string };
+          priceUsd?: string;
+          priceChange?: { h24?: number };
+          volume?: { h24?: number };
+          liquidity?: { usd?: number };
+        }>;
+      };
+      const allPairs = Array.isArray(dsJson.pairs) ? dsJson.pairs : [];
+      const exactPairs = allPairs.filter(
+        (p) => (p.baseToken?.symbol || '').toUpperCase() === rawSym
+      );
+      const pool = (exactPairs.length > 0 ? exactPairs : allPairs).sort(
+        (a, b) => Number(b.liquidity?.usd ?? 0) - Number(a.liquidity?.usd ?? 0)
+      );
+      const top = pool[0];
+      const price = Math.max(0, Number(top?.priceUsd ?? cached?.price ?? 0));
+      const priceMoved =
+        !cached ||
+        cached.price <= 0 ||
+        Math.abs(price - cached.price) / Math.max(cached.price, 1e-9) >= 0.025;
+      const isStale = !cached || now - cached.generatedAt >= MAX_STALE_MS;
+
+      if (cached && !priceMoved && !isStale) {
+        sentimentServedHits += 1;
+        res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=180');
+        return res.json({ ...cached.payload, cacheStatus: 'delta_skipped' });
+      }
+
+      const change24hPct = Number(top?.priceChange?.h24 ?? 0);
+      const volume24hUsd = Number(top?.volume?.h24 ?? 0);
+      const liquidityUsd = Number(top?.liquidity?.usd ?? 0);
+      const regime = change24hPct >= 3 ? 'trend_up' : change24hPct <= -3 ? 'trend_down' : 'range';
+      const fibLevels = {
+        r382: Number((price * 0.96).toFixed(8)),
+        r500: Number((price * 0.93).toFixed(8)),
+        r618: Number((price * 0.9).toFixed(8)),
+        ext1272: Number((price * 1.15).toFixed(8)),
+      };
+      const entryPrice = fibLevels.r382;
+      const tpPrice = fibLevels.ext1272;
+      const invalidationPrice = Number((fibLevels.r618 * 0.97).toFixed(8));
+      const rr =
+        entryPrice > invalidationPrice
+          ? Number(((tpPrice - entryPrice) / (entryPrice - invalidationPrice)).toFixed(2))
+          : null;
+      const bias =
+        rr !== null && rr >= 1.2 && change24hPct > 0
+          ? 'bullish'
+          : rr !== null && rr >= 1.2 && change24hPct < -5
+          ? 'bearish'
+          : 'neutral';
+
+      const payload: Record<string, unknown> = {
+        symbol: rawSym,
+        regime,
+        bias,
+        fibAnchor: 'r382',
+        price,
+        change24hPct,
+        volume24hUsd,
+        liquidityUsd,
+        fibLevels,
+        entryPrice,
+        tpPrice,
+        invalidationPrice,
+        riskRewardRatio: rr,
+        signalState: bias !== 'neutral' ? 'ACTIVE_SETUP' : 'WATCH',
+        generatedAt: now,
+      };
+      sentimentDeltaCache.set(rawSym, { price, generatedAt: now, payload });
+      sentimentRefreshes += 1;
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=180');
+      return res.json({ ...payload, cacheStatus: 'recomputed' });
+    } catch {
+      if (cached) {
+        sentimentServedHits += 1;
+        res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=180');
+        return res.json({ ...cached.payload, cacheStatus: 'stale_fallback' });
+      }
+      return res.status(202).json({ symbol: rawSym, status: 'pending' });
+    }
+  });
+
+  app.get('/api/metrics', (req, res) => {
+    const requestedDays = Number(req.query.days || 30);
+    const days = requestedDays === 7 || requestedDays === 30 || requestedDays === 90 ? requestedDays : 30;
+    const scope = req.query.config === 'all' ? 'all' : 'active';
+    const rawSym = typeof req.query.symbol === 'string' ? req.query.symbol.trim().toUpperCase() : '';
+    if (rawSym) {
+      const tiered = buildTieredWatchlistSnapshot();
+      const allow = new Set([...tiered.T0, ...tiered.T1, ...tiered.T2]);
+      if (!allow.has(rawSym) && !/^[A-Z0-9-]{2,12}$/.test(rawSym)) {
+        return res.status(400).json({ error: 'Unsupported symbol filter.' });
+      }
+    }
+
+    const calibration = getCalibrationMetricsSnapshot(days, scope, rawSym || null);
+    const tieredWatchlist = buildTieredWatchlistSnapshot();
+    const stableForEtag = { ...calibration, updatedAt: 0 };
+    const bodyObj = {
+      ...calibration,
+      tieredWatchlist,
+      sentimentCache: {
+        symbolsCached: sentimentDeltaCache.size,
+        servedHits: sentimentServedHits,
+        deltaRecomputes: sentimentRefreshes,
+      },
+      aiDirectBrowserCalls: 0,
+    };
+
+    const etagHash = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          stableForEtag,
+          T0: tieredWatchlist.T0,
+          T1: tieredWatchlist.T1,
+          T2: tieredWatchlist.T2,
+        })
+      )
+      .digest('hex')
+      .slice(0, 16);
+    const etag = `"qv-${etagHash}"`;
+
+    res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=300');
+    res.setHeader('ETag', etag);
+
+    const ifNoneMatch = req.headers['if-none-match'];
+    if (ifNoneMatch === etag) {
+      return res.status(304).end();
+    }
+
+    return res.json(bodyObj);
+  });
+
+  // Deterministic Whale-to-Fib Exhaustion & Bait Risk cache (0 LLM calls)
+  const baitRiskCache = new Map<string, { expiresAt: number; payload: BaitAssessment }>();
+  const WORKER_BRIDGE_ALERTS_PATH = path.resolve(process.cwd(), 'data', 'worker-bridge-alerts.json');
+
+  async function buildMarketSnapshotForSymbol(rawSym: string): Promise<{
+    symbol: string;
+    price: number;
+    change24hPct: number;
+    volume24hUsd: number;
+    liquidityUsd: number;
+    regime: BaitRegime;
+    lastWhaleTx: string;
+    whaleNetFlowUsd: number;
+    upperWickRatio: number;
+    lowerWickRatio: number;
+    fibLevels: { r382: number; r500: number; r618: number; ext1272: number };
+    headlines: string[];
+  } | null> {
+    const dsRes = await fetch(
+      `https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(rawSym)}`,
+      { headers: { accept: 'application/json' } }
+    );
+    if (!dsRes.ok) return null;
+    const dsJson = (await dsRes.json()) as {
+      pairs?: Array<{
+        baseToken?: { symbol?: string };
+        priceUsd?: string;
+        priceChange?: { h24?: number; h1?: number };
+        volume?: { h24?: number; h1?: number };
+        liquidity?: { usd?: number };
+        txns?: { h24?: { buys?: number; sells?: number } };
+        pairAddress?: string;
+      }>;
+    };
+    const allPairs = Array.isArray(dsJson.pairs) ? dsJson.pairs : [];
+    const exactPairs = allPairs.filter(
+      (p) => (p.baseToken?.symbol || '').toUpperCase() === rawSym
+    );
+    const top = (exactPairs.length > 0 ? exactPairs : allPairs).sort(
+      (a, b) => Number(b.liquidity?.usd ?? 0) - Number(a.liquidity?.usd ?? 0)
+    )[0];
+    if (!top) return null;
+
+    const price = Math.max(0.000001, Number(top.priceUsd ?? 0));
+    const change24hPct = Number(top.priceChange?.h24 ?? 0);
+    const change1hPct = Number(top.priceChange?.h1 ?? 0);
+    const volume24hUsd = Number(top.volume?.h24 ?? 0);
+    const liquidityUsd = Number(top.liquidity?.usd ?? 0);
+    const buys = Number(top.txns?.h24?.buys ?? 0);
+    const sells = Number(top.txns?.h24?.sells ?? 0);
+    const totalTx = buys + sells;
+
+    // Estimated net flow proxy from buy/sell imbalance scaled by 24h volume
+    const imbalance = totalTx > 0 ? (buys - sells) / totalTx : 0;
+    const whaleNetFlowUsd = Math.round(volume24hUsd * imbalance * 0.25);
+
+    // Conservative wick proxies derived from 24h vs 1h divergence
+    const upperWickRatio =
+      change24hPct >= 1.5 && change1hPct <= -1.2
+        ? 0.56
+        : change1hPct < 0
+        ? Math.min(0.42, 0.2 + Math.abs(change1hPct) * 0.04)
+        : 0.18;
+    const lowerWickRatio =
+      change24hPct <= -1.5 && change1hPct >= 1.2
+        ? 0.54
+        : change1hPct > 0
+        ? Math.min(0.4, 0.2 + Math.abs(change1hPct) * 0.04)
+        : 0.18;
+
+    const regime: BaitRegime =
+      change24hPct >= 3 ? 'trend_up' : change24hPct <= -3 ? 'trend_down' : 'range';
+
+    return {
+      symbol: rawSym,
+      price,
+      change24hPct,
+      volume24hUsd,
+      liquidityUsd,
+      regime,
+      lastWhaleTx: `${top.pairAddress ?? 'na'}:${Math.round(volume24hUsd / 1000)}`,
+      whaleNetFlowUsd,
+      upperWickRatio: Math.round(upperWickRatio * 100) / 100,
+      lowerWickRatio: Math.round(lowerWickRatio * 100) / 100,
+      fibLevels: {
+        r382: Number((price * 0.96).toFixed(8)),
+        r500: Number((price * 0.93).toFixed(8)),
+        r618: Number((price * 0.9).toFixed(8)),
+        ext1272: Number((price * 1.15).toFixed(8)),
+      },
+      headlines: [],
+    };
+  }
+
+  app.get('/api/bait-risk/:symbol', async (req, res) => {
+    const rawSym = String(req.params.symbol || '').trim().toUpperCase();
+    if (!/^[A-Z0-9-]{2,12}$/.test(rawSym)) {
+      return res.status(400).json({ error: 'Invalid symbol format.' });
+    }
+    const now = Date.now();
+    const cached = baitRiskCache.get(rawSym);
+    if (cached && now < cached.expiresAt) {
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=180');
+      return res.json({ ...cached.payload, cacheStatus: 'hit' });
+    }
+    try {
+      const snap = await buildMarketSnapshotForSymbol(rawSym);
+      if (!snap) {
+        return res.status(202).json({ symbol: rawSym, status: 'pending' });
+      }
+      const hist = getHistoricalBaitTrapStats(rawSym, snap.regime);
+      const assessment = computeBaitRiskCore(
+        {
+          symbol: rawSym,
+          regime: snap.regime,
+          price: snap.price,
+          change24hPct: snap.change24hPct,
+          whaleNetFlowUsd: snap.whaleNetFlowUsd,
+          upperWickRatio: snap.upperWickRatio,
+          lowerWickRatio: snap.lowerWickRatio,
+          fibLevels: snap.fibLevels,
+        },
+        hist.samples,
+        hist.losses,
+        now
+      );
+      baitRiskCache.set(rawSym, { expiresAt: now + 180_000, payload: assessment });
+      res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=180');
+      return res.json({ ...assessment, cacheStatus: 'computed' });
+    } catch {
+      if (cached) {
+        res.setHeader('Cache-Control', 'public, max-age=60, s-maxage=180');
+        return res.json({ ...cached.payload, cacheStatus: 'stale_fallback' });
+      }
+      return res.status(202).json({ symbol: rawSym, status: 'pending' });
+    }
+  });
+
+  // Secured internal bridge routes for Cloudflare Worker (constant-time token check, fails closed)
+  function requireInternalBridgeToken(
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction
+  ): void {
+    const expected = (process.env.INTERNAL_BRIDGE_TOKEN || '').trim();
+    const supplied = String(req.header('x-internal-token') || '').trim();
+    if (!expected || !supplied) {
+      res.status(401).json({ error: 'Unauthorized bridge request.' });
+      return;
+    }
+    const expectedDigest = crypto.createHash('sha256').update(expected).digest();
+    const suppliedDigest = crypto.createHash('sha256').update(supplied).digest();
+    if (!crypto.timingSafeEqual(expectedDigest, suppliedDigest)) {
+      res.status(401).json({ error: 'Unauthorized bridge request.' });
+      return;
+    }
+    next();
+  }
+
+  app.get('/api/internal/snapshot/:symbol', requireInternalBridgeToken, async (req, res) => {
+    const rawSym = String(req.params.symbol || '').trim().toUpperCase();
+    if (!/^[A-Z0-9-]{2,12}$/.test(rawSym)) {
+      return res.status(400).json({ error: 'Invalid symbol format.' });
+    }
+    const snapshot = await buildMarketSnapshotForSymbol(rawSym);
+    if (!snapshot) {
+      return res.status(404).json({ error: 'Snapshot not found.' });
+    }
+    return res.json(snapshot);
+  });
+
+  app.post('/api/internal/dual-brain-sync', requireInternalBridgeToken, (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const result = applyWorkerCalibrationSync(body);
+    return res.json(result);
+  });
+
+  app.post('/api/internal/alerts', requireInternalBridgeToken, async (req, res) => {
+    const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const type = typeof body.type === 'string' ? body.type.slice(0, 40) : 'worker_alert';
+    const symbol = typeof body.symbol === 'string' ? body.symbol.trim().toUpperCase().slice(0, 12) : '';
+    const dataDir = path.resolve(process.cwd(), 'data');
+    if (!WORKER_BRIDGE_ALERTS_PATH.startsWith(dataDir + path.sep)) {
+      return res.status(500).json({ error: 'Invalid storage path.' });
+    }
+    let list: unknown[] = [];
+    try {
+      const parsed = JSON.parse(await fs.promises.readFile(WORKER_BRIDGE_ALERTS_PATH, 'utf8'));
+      if (Array.isArray(parsed)) list = parsed;
+    } catch {
+      list = [];
+    }
+    list.unshift({ type, symbol, payload: body.assessment ?? body.setup ?? null, receivedAt: new Date().toISOString() });
+    const tmpPath = `${WORKER_BRIDGE_ALERTS_PATH}.${process.pid}.${Date.now()}.tmp`;
+    await fs.promises.writeFile(tmpPath, JSON.stringify(list.slice(0, 200), null, 2), 'utf8');
+    await fs.promises.rename(tmpPath, WORKER_BRIDGE_ALERTS_PATH);
+    return res.json({ ok: true });
+  });
 
   // Ensure unknown or malformed /api/* requests NEVER fall through to SPA HTML (<!doctype html>)
   app.use('/api', (_req, res) => {

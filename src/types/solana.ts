@@ -1320,6 +1320,7 @@ export interface TelegramSubscriptionState {
   swingStochOversoldThreshold?: number;
   swingRsiOversoldThreshold?: number;
   swingWatchSymbols?: string[];
+  enabledChains?: string[];
   deliveryLogs: TelegramDeliveryLog[];
   lastTickAt: string | null;
 }

@@ -67,6 +67,18 @@ interface TrackedSignalEntry {
   outcome: 'active' | 'tp1_hit' | 'tp2_hit' | 'sl_hit' | 'expired';
 }
 
+export interface AuditLearningRecord {
+  id: string;
+  source: 'simulation_panel' | 'automated_audit';
+  timestamp: number;
+  passedCount: number;
+  failedCount: number;
+  summary: string;
+  brain1Lessons: string[];
+  brain2Lessons: string[];
+  checks: Array<{ name: string; passed: boolean; detail: string }>;
+}
+
 interface DualBrainVaultState {
   version: 1;
   updatedAt: number;
@@ -78,6 +90,8 @@ interface DualBrainVaultState {
   brain1Theories: Brain1TheorySummary[];
   consensus: DualBrainConsensus;
   debateHistory: DebateRoundRecord[];
+  auditLessons: AuditLearningRecord[];
+  workerCalibration?: Record<string, unknown> | null;
 }
 
 interface DexPairLite {
@@ -136,6 +150,7 @@ function createEmptyVault(): DualBrainVaultState {
     brain1Theories: [],
     consensus: createEmptyConsensus(),
     debateHistory: [],
+    auditLessons: [],
   };
 }
 
@@ -523,6 +538,35 @@ function readJsonFileSafe(filePath: string): { state: DualBrainVaultState; repai
           }
         : baseConsensus,
       debateHistory,
+      auditLessons: Array.isArray(parsed.auditLessons)
+        ? parsed.auditLessons
+            .filter((item): item is AuditLearningRecord => isPlainObject(item) && typeof item.id === 'string')
+            .slice(0, 40)
+            .map((item) => ({
+              id: cleanStr(item.id, 64),
+              source: item.source === 'automated_audit' ? 'automated_audit' : 'simulation_panel',
+              timestamp: cleanNum(item.timestamp, Date.now(), 0, 9e15),
+              passedCount: Math.max(0, Math.round(cleanNum(item.passedCount, 0, 0, 200))),
+              failedCount: Math.max(0, Math.round(cleanNum(item.failedCount, 0, 0, 200))),
+              summary: cleanStr(item.summary, 280),
+              brain1Lessons: Array.isArray(item.brain1Lessons)
+                ? item.brain1Lessons.map((s) => cleanStr(s, 220)).filter(Boolean).slice(0, 8)
+                : [],
+              brain2Lessons: Array.isArray(item.brain2Lessons)
+                ? item.brain2Lessons.map((s) => cleanStr(s, 220)).filter(Boolean).slice(0, 8)
+                : [],
+              checks: Array.isArray(item.checks)
+                ? item.checks
+                    .filter(isPlainObject)
+                    .slice(0, 20)
+                    .map((c) => ({
+                      name: cleanStr(c.name, 90),
+                      passed: Boolean(c.passed),
+                      detail: cleanStr(c.detail, 200),
+                    }))
+                : [],
+            }))
+        : [],
     };
     return { state, repaired };
   } catch {
@@ -1168,6 +1212,94 @@ export function mountDualBrainDaemon(app: Express): void {
     return res.json(snapshot);
   });
 
+  // Persist structured audit & simulation results as learning lessons for Brain 1 & Brain 2
+  app.post('/api/brain/audit-learn', (req: Request, res: Response) => {
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    if (!checkRateLimit(ip)) {
+      return res.status(429).json({ error: 'Rate limit exceeded.' });
+    }
+    const body = isPlainObject(req.body) ? req.body : {};
+    const checksRaw = Array.isArray(body.checks) ? body.checks.slice(0, 20) : [];
+    const checks = checksRaw
+      .filter(isPlainObject)
+      .map((c) => ({
+        name: cleanStr(c.name, 90) || 'Rule Check',
+        passed: Boolean(c.passed),
+        detail: cleanStr(c.detail, 200),
+      }));
+
+    if (checks.length === 0) {
+      return res.status(400).json({ error: 'At least one audit check is required.' });
+    }
+
+    const passedCount = checks.filter((c) => c.passed).length;
+    const failedCount = checks.length - passedCount;
+    const now = Date.now();
+    const brain1Lessons = Array.isArray(body.brain1Lessons)
+      ? body.brain1Lessons.map((s) => cleanStr(s, 220)).filter(Boolean).slice(0, 8)
+      : checks.map(
+          (c) =>
+            `[Otak 1] ${c.passed ? 'CONFIRMED' : 'HARDEN'}: ${c.name} — ${c.detail || 'verified'}`
+        );
+    const brain2Lessons = Array.isArray(body.brain2Lessons)
+      ? body.brain2Lessons.map((s) => cleanStr(s, 220)).filter(Boolean).slice(0, 8)
+      : checks.map(
+          (c) =>
+            `[Otak 2 Judge] ${c.passed ? 'RULE_ENFORCED' : 'VETO_GAP'}: ${c.name} — ${c.detail || 'reviewed'}`
+        );
+
+    const record: AuditLearningRecord = {
+      id: `audit-${now}-${Math.random().toString(36).slice(2, 8)}`,
+      source: body.source === 'automated_audit' ? 'automated_audit' : 'simulation_panel',
+      timestamp: now,
+      passedCount,
+      failedCount,
+      summary:
+        cleanStr(body.summary, 280) ||
+        `Audit completed: ${passedCount}/${checks.length} passed (${failedCount} gaps flagged)`,
+      brain1Lessons,
+      brain2Lessons,
+      checks,
+    };
+
+    const v = getVault();
+    if (!Array.isArray(v.auditLessons)) v.auditLessons = [];
+    v.auditLessons.unshift(record);
+    if (v.auditLessons.length > 40) {
+      v.auditLessons = v.auditLessons.slice(0, 40);
+    }
+
+    // If any audit check failed, automatically tighten Brain 2's defensive strictness level
+    if (failedCount > 0) {
+      const curTighten = v.consensus.strategyAdjustments.strictTightenLevel ?? 0;
+      const nextTighten = Math.min(3, curTighten + 1) as 0 | 1 | 2 | 3;
+      v.consensus.strategyAdjustments = enforceConstitutionOnAdjustments(
+        {
+          ...v.consensus.strategyAdjustments,
+          strictTightenLevel: nextTighten,
+        },
+        'std'
+      );
+    }
+    saveVault();
+
+    return res.json({
+      ok: true,
+      record,
+      totalAuditLessons: v.auditLessons.length,
+      strictTightenLevel: v.consensus.strategyAdjustments.strictTightenLevel,
+    });
+  });
+
+  app.get('/api/brain/audit-lessons', (_req: Request, res: Response) => {
+    const v = getVault();
+    return res.json({
+      lessons: Array.isArray(v.auditLessons) ? v.auditLessons.slice(0, 20) : [],
+      total: Array.isArray(v.auditLessons) ? v.auditLessons.length : 0,
+      strictTightenLevel: v.consensus.strategyAdjustments.strictTightenLevel,
+    });
+  });
+
   if (daemonStarted) return;
   daemonStarted = true;
 
@@ -1201,3 +1333,235 @@ export function _testRunDualBrainServerCycle(payload: Record<string, unknown>): 
     forgottenSymbolsCount: Object.keys(v.consensus.forgottenSymbols).length,
   };
 }
+
+export type CalibrationRegime = 'trend_up' | 'trend_down' | 'range';
+
+export interface CalibrationBucketMetrics {
+  sampleSize: number;
+  wins: number;
+  losses: number;
+  expired: number;
+  winRatePct: number | null;
+  expectancyPct: number | null;
+  avgWinPct: number | null;
+  avgLossPct: number | null;
+  profitFactor: number | null;
+  lowSampleWarning: boolean;
+}
+
+export interface CalibrationMetricsSnapshot {
+  windowDays: number;
+  configScope: 'active' | 'all';
+  symbolFilter: string | null;
+  overall: CalibrationBucketMetrics & { openCount: number };
+  byRegime: Record<CalibrationRegime, CalibrationBucketMetrics>;
+  dailySeries: Array<{ day: string; wins: number; losses: number; dailyNetPct: number }>;
+  activeConfig: {
+    version: string;
+    minConfidence: number;
+    strictTightenLevel: number;
+    generation: number;
+    totalAuditLessons: number;
+  };
+  shadowCandidate: {
+    version: string;
+    minConfidence: number;
+    sampleSize: number;
+    requiredSamples: number;
+    readinessPct: number;
+    readyForPromotion: boolean;
+  };
+  methodology: string;
+  updatedAt: number;
+}
+
+const CALIBRATION_ROUND_TRIP_COST_PCT = 0.2;
+const CALIBRATION_MIN_VERIFIED = 30;
+const CALIBRATION_PROMOTION_TARGET = 100;
+
+const round2Metrics = (n: number | null | undefined): number | null =>
+  typeof n === 'number' && Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
+
+function inferObservationRegime(obs: DualBrainObservation): CalibrationRegime {
+  const feats = Array.isArray(obs.features) ? obs.features.join(' ').toLowerCase() : '';
+  if (
+    feats.includes('breakout') ||
+    feats.includes('trend_up') ||
+    feats.includes('momentum') ||
+    (obs.peakRoiPct >= 20 && obs.drawdownPct >= -8)
+  ) {
+    return 'trend_up';
+  }
+  if (
+    feats.includes('trend_down') ||
+    feats.includes('dump') ||
+    (obs.outcome === 'loss' && obs.drawdownPct <= -15)
+  ) {
+    return 'trend_down';
+  }
+  return 'range';
+}
+
+function summarizeBucket(
+  items: Array<{ outcome: 'win' | 'loss'; netRoiPct: number }>,
+  expiredCount = 0
+): CalibrationBucketMetrics {
+  const winsArr = items.filter((i) => i.outcome === 'win');
+  const lossesArr = items.filter((i) => i.outcome === 'loss');
+  const wins = winsArr.length;
+  const losses = lossesArr.length;
+  const sampleSize = wins + losses;
+  const grossWin = winsArr.reduce((s, i) => s + Math.max(0, i.netRoiPct), 0);
+  const grossLossAbs = lossesArr.reduce((s, i) => s + Math.abs(Math.min(0, i.netRoiPct)), 0);
+  const totalNet = items.reduce((s, i) => s + i.netRoiPct, 0);
+
+  return {
+    sampleSize,
+    wins,
+    losses,
+    expired: expiredCount,
+    winRatePct: sampleSize > 0 ? round2Metrics((wins / sampleSize) * 100) : null,
+    expectancyPct: sampleSize > 0 ? round2Metrics(totalNet / sampleSize) : null,
+    avgWinPct: wins > 0 ? round2Metrics(grossWin / wins) : null,
+    avgLossPct: losses > 0 ? round2Metrics(-(grossLossAbs / losses)) : null,
+    profitFactor: grossLossAbs > 0 ? round2Metrics(grossWin / grossLossAbs) : null,
+    lowSampleWarning: sampleSize < CALIBRATION_MIN_VERIFIED,
+  };
+}
+
+/** Read-only honest historical analytics snapshot derived strictly from recorded vault data. */
+export function getCalibrationMetricsSnapshot(
+  days = 30,
+  scope: 'active' | 'all' = 'active',
+  symbolFilter: string | null = null
+): CalibrationMetricsSnapshot {
+  const validDays = days === 7 || days === 30 || days === 90 ? days : 30;
+  const cleanSym = symbolFilter ? symbolFilter.trim().toUpperCase() : null;
+  const now = Date.now();
+  const cutoff = now - validDays * 86_400_000;
+  const v = getVault();
+
+  const matchingObs = v.observations.filter((obs) => {
+    if (obs.recordedAt < cutoff) return false;
+    if (cleanSym && (obs.symbol || '').trim().toUpperCase() !== cleanSym) return false;
+    return obs.outcome === 'win' || obs.outcome === 'loss';
+  });
+
+  const normalized = matchingObs.map((obs) => ({
+    regime: inferObservationRegime(obs),
+    outcome: obs.outcome,
+    netRoiPct: obs.roiPct - CALIBRATION_ROUND_TRIP_COST_PCT,
+    day: new Date(obs.recordedAt).toISOString().slice(0, 10),
+  }));
+
+  const trackedVals = Object.values(v.trackedSignals).filter((t) =>
+    cleanSym ? (t.symbol || '').trim().toUpperCase() === cleanSym : true
+  );
+  const expiredCount = trackedVals.filter(
+    (t) => t.outcome === 'expired' && t.lastCheckedAt >= cutoff
+  ).length;
+  const openCount = trackedVals.filter(
+    (t) => t.outcome === 'active' || t.outcome === 'tp1_hit'
+  ).length;
+
+  const overallBase = summarizeBucket(normalized, expiredCount);
+  const byRegime: Record<CalibrationRegime, CalibrationBucketMetrics> = {
+    trend_up: summarizeBucket(normalized.filter((i) => i.regime === 'trend_up')),
+    trend_down: summarizeBucket(normalized.filter((i) => i.regime === 'trend_down')),
+    range: summarizeBucket(normalized.filter((i) => i.regime === 'range')),
+  };
+
+  const dailyMap = new Map<string, { wins: number; losses: number; dailyNetPct: number }>();
+  for (const item of normalized) {
+    const cur = dailyMap.get(item.day) ?? { wins: 0, losses: 0, dailyNetPct: 0 };
+    if (item.outcome === 'win') cur.wins += 1;
+    else cur.losses += 1;
+    cur.dailyNetPct += item.netRoiPct;
+    dailyMap.set(item.day, cur);
+  }
+  const dailySeries = Array.from(dailyMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([day, row]) => ({
+      day,
+      wins: row.wins,
+      losses: row.losses,
+      dailyNetPct: round2Metrics(row.dailyNetPct) ?? 0,
+    }));
+
+  const strictTightenLevel = v.consensus.strategyAdjustments.strictTightenLevel ?? 0;
+  const activeVersion = `qv-gen-${v.consensus.generation}-t${strictTightenLevel}`;
+  const minConf = Math.min(0.85, Math.max(0.55, Number((0.65 + strictTightenLevel * 0.05).toFixed(2))));
+
+  const allResolvedCount = v.observations.filter(
+    (o) => o.outcome === 'win' || o.outcome === 'loss'
+  ).length;
+  const shadowSamples = Math.min(allResolvedCount, CALIBRATION_PROMOTION_TARGET);
+  const readinessPct = round2Metrics((shadowSamples / CALIBRATION_PROMOTION_TARGET) * 100) ?? 0;
+
+  return {
+    windowDays: validDays,
+    configScope: scope,
+    symbolFilter: cleanSym,
+    overall: { ...overallBase, openCount },
+    byRegime,
+    dailySeries,
+    activeConfig: {
+      version: activeVersion,
+      minConfidence: minConf,
+      strictTightenLevel,
+      generation: v.consensus.generation,
+      totalAuditLessons: Array.isArray(v.auditLessons) ? v.auditLessons.length : 0,
+    },
+    shadowCandidate: {
+      version: `qv-shadow-g${v.consensus.generation + 1}`,
+      minConfidence: Math.min(0.85, Number((minConf + 0.05).toFixed(2))),
+      sampleSize: allResolvedCount,
+      requiredSamples: CALIBRATION_PROMOTION_TARGET,
+      readinessPct,
+      readyForPromotion: allResolvedCount >= CALIBRATION_PROMOTION_TARGET,
+    },
+    methodology:
+      'Conservative read-only historical ledger (0.2% round-trip fee & slippage deducted; invalidation checked before TP). Past metrics do not guarantee future win rates.',
+    updatedAt: now,
+  };
+}
+
+/** Real 30-day historical LOSS rate for a symbol & regime from recorded vault observations. */
+export function getHistoricalBaitTrapStats(
+  symbol: string,
+  regime: CalibrationRegime
+): { samples: number; losses: number } {
+  const cleanSym = symbol.trim().toUpperCase();
+  const cutoff = Date.now() - 30 * 86_400_000;
+  const v = getVault();
+  const matches = v.observations.filter((obs) => {
+    if (obs.recordedAt < cutoff) return false;
+    if ((obs.symbol || '').trim().toUpperCase() !== cleanSym) return false;
+    if (inferObservationRegime(obs) !== regime) return false;
+    return obs.outcome === 'win' || obs.outcome === 'loss';
+  });
+  return {
+    samples: matches.length,
+    losses: matches.filter((o) => o.outcome === 'loss').length,
+  };
+}
+
+/** Merge calibrated metadata pushed from the Cloudflare Worker via authenticated bridge. */
+export function applyWorkerCalibrationSync(payload: Record<string, unknown>): {
+  ok: true;
+  syncedAt: number;
+} {
+  const v = getVault();
+  const syncedAt = Date.now();
+  v.workerCalibration = {
+    calibratedVersion: cleanStr(payload.calibratedVersion, 80) || null,
+    brierScore:
+      typeof payload.brierScore === 'number' && Number.isFinite(payload.brierScore)
+        ? payload.brierScore
+        : null,
+    syncedAt,
+  };
+  saveVault();
+  return { ok: true, syncedAt };
+}
+
