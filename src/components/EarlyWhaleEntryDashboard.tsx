@@ -733,7 +733,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
   }, [data?.followedEntries, filterMode, passesSystemGates, sortCoins]);
 
   const suggestedEntries = useMemo(() => {
-    if (dailyGuard.tripped) return [];
     const scored: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
     for (const item of data?.suggestedEntries ?? []) {
       const gate = passesSystemGates(item, filterMode === 'strict_ev');
@@ -745,13 +744,11 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     return sortCoins(scored.map((s) => s.coin)).sort(
       (a, b) => (deltaMap.get(b.mint) ?? 0) - (deltaMap.get(a.mint) ?? 0)
     );
-  }, [data?.suggestedEntries, dailyGuard.tripped, filterMode, passesSystemGates, sortCoins]);
+  }, [data?.suggestedEntries, filterMode, passesSystemGates, sortCoins]);
 
   const visibleNewlyReleasedEntries = useMemo(() => {
-    // Pause new strict recommendations immediately whenever Daily Guard trips
-    // (1x TP2 +50%, daily profit target, SL limit, max daily loss, or max open cap)
-    if (dailyGuard.tripped) return [];
-
+    // Keep strictly filtered recommendations visible continuously for AI audit & backtesting
+    // even when the daily stop-trade lockout is active (live trade recording stays paused).
     const surviving: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
     for (const coin of data?.newlyReleasedEntries ?? []) {
       // Newly Released Tokens (Strict Selection) ALWAYS enforces every foundational rule + system gate
@@ -801,7 +798,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         getReleaseTier(b) - getReleaseTier(a) ||
         (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
     );
-  }, [data?.newlyReleasedEntries, dailyGuard.tripped, passesSystemGates, sortCoins]);
+  }, [data?.newlyReleasedEntries, passesSystemGates, sortCoins]);
 
   const additionalSuggestedEntries = useMemo(() => {
     const newMintSet = new Set(visibleNewlyReleasedEntries.map((c) => c.mint));
@@ -907,6 +904,14 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 >
                   {chainMeta.shortLabel}
                 </span>
+                {dailyGuard.tripped && (
+                  <span
+                    title="Daily stop-trade lockout is active. Shown continuously with all strict filters, Whale & Snipe tools active for AI audit & backtesting."
+                    className="rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 whitespace-nowrap"
+                  >
+                    Audit / Backtest
+                  </span>
+                )}
                 {(() => {
                   const prior = priorTradeStatsMap.get(
                     `${(coin.chainId || 'solana').toLowerCase()}:${coin.mint.toLowerCase()}`
@@ -1592,7 +1597,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 {dailyGuard.profitTargetReached
                   ? 'Daily 50% Profit Lockout Active'
                   : 'Single SL / Risk Lockout Active'}{' '}
-                — {dailyGuard.reason}
+                — {dailyGuard.reason}. Live signal recording paused; Whale, Snipe &amp; strict recommendations continue in Audit / Backtest mode.
               </span>
             </div>
             <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
@@ -1729,22 +1734,22 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 </span>
               </div>
 
-              {dailyGuard.tripped ? (
+              {dailyGuard.tripped && (
                 <div
-                  className={`rounded-xl border px-4 py-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between ${
+                  className={`rounded-xl border px-4 py-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between ${
                     dailyGuard.profitTargetReached
                       ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
                       : 'border-rose-500/45 bg-rose-500/10 text-rose-100'
                   }`}
                 >
-                  <div className="space-y-1">
+                  <div className="space-y-0.5">
                     <p className="text-xs font-semibold">
                       {dailyGuard.profitTargetReached
-                        ? 'Daily 50% Target Locked — New Recommendations Auto-Paused'
-                        : 'Single SL / Risk Guard Active — New Recommendations Auto-Paused'}
+                        ? 'Daily 50% Target Locked — Showing Coins in Audit / Backtest Mode'
+                        : 'Single SL / Risk Guard Active — Showing Coins in Audit / Backtest Mode'}
                     </p>
                     <p className="text-[11px] opacity-85 leading-relaxed">
-                      {dailyGuard.reason}. Existing open signals continue to be tracked for TP1/TP2 profit locks and 48h SL ban enforcement.
+                      {dailyGuard.reason}. All strict filters, Whale alerts, and Snipe tools remain active below for AI evaluation &amp; backtesting. Live signal recording stays paused.
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1786,7 +1791,9 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                     </button>
                   </div>
                 </div>
-              ) : visibleNewlyReleasedEntries.length > 0 ? (
+              )}
+
+              {visibleNewlyReleasedEntries.length > 0 ? (
                 <div className="space-y-3">
                   <div className="grid grid-cols-1 gap-3.5 sm:gap-4 xl:grid-cols-2">
                     {visibleNewlyReleasedEntries.slice(0, 6).map((coin) => renderEntryCard(coin, true))}

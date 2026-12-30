@@ -269,7 +269,8 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
     }, [signalHistorySnap]);
 
     const entries = useMemo(() => {
-      if (dailyGuard.tripped) return [];
+      // Keep strictly filtered recommendations visible continuously for AI audit & backtesting
+      // even when the daily stop-trade lockout is active.
       const list = data?.newlyReleasedEntries ?? [];
       const surviving: Array<{ coin: EarlyWhaleEntryCoin; scoreDelta: number }> = [];
       for (const coin of list) {
@@ -366,7 +367,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
             getTier(b) - getTier(a) ||
             (b.pairCreatedAt ?? 0) - (a.pairCreatedAt ?? 0)
         );
-    }, [data?.newlyReleasedEntries, dailyGuard.tripped, priorTradeStatsMap, adaptiveProfile]);
+    }, [data?.newlyReleasedEntries, priorTradeStatsMap, adaptiveProfile]);
 
     return (
       <section className="rounded-xl border border-slate-800 bg-[#0F1623] p-4 sm:p-5 space-y-4">
@@ -421,9 +422,9 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           </div>
         )}
 
-        {dailyGuard.tripped ? (
+        {dailyGuard.tripped && (
           <div
-            className={`rounded-xl border px-4 py-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between ${
+            className={`rounded-xl border px-4 py-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between ${
               dailyGuard.profitTargetReached
                 ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
                 : 'border-rose-500/45 bg-rose-500/10 text-rose-100'
@@ -435,14 +436,14 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
               ) : (
                 <ShieldAlert className="h-4 w-4 text-rose-300 shrink-0 mt-0.5" />
               )}
-              <div className="space-y-1">
+              <div className="space-y-0.5">
                 <p className="text-xs font-semibold">
                   {dailyGuard.profitTargetReached
-                    ? 'Daily 50% Profit Lockout — Ultra-Strict Recommendations Paused'
-                    : 'Stop-Loss / Risk Safety Trigger — Ultra-Strict Recommendations Paused'}
+                    ? 'Daily 50% Profit Lockout — Showing Ultra-Strict in Audit / Backtest Mode'
+                    : 'Stop-Loss / Risk Trigger — Showing Ultra-Strict in Audit / Backtest Mode'}
                 </p>
                 <p className="text-[11px] opacity-85 leading-relaxed">
-                  {dailyGuard.reason}. Existing open signals continue to be monitored for TP1/TP2 profit locks and 48h SL ban enforcement.
+                  {dailyGuard.reason}. All strict filters, Whale &amp; Snipe features stay active below for AI evaluation &amp; backtesting. Live signal recording stays paused.
                 </p>
               </div>
             </div>
@@ -485,7 +486,9 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
               </button>
             </div>
           </div>
-        ) : loading && !data ? (
+        )}
+
+        {loading && !data ? (
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             {[1, 2].map((n) => (
               <div
@@ -553,6 +556,14 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                           <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
                             {tierLabel}
                           </span>
+                          {dailyGuard.tripped && (
+                            <span
+                              title="Daily stop-trade lockout is active. Shown continuously for AI audit & backtesting."
+                              className="rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 whitespace-nowrap"
+                            >
+                              Audit / Backtest
+                            </span>
+                          )}
                           {coin.evmSecurityVerified && (
                             <span
                               className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 whitespace-nowrap"
