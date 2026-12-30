@@ -19,6 +19,7 @@ import {
 } from './watchlist';
 import { runDailyCalibratorV2 } from './calibrator-v2';
 import { getPublicMetricsResponse } from './metrics-endpoint';
+import { handleCalibrationReportRequest } from './routes/calibrationReport';
 
 export interface Env {
   DB: D1Database;
@@ -383,6 +384,10 @@ export default {
 
     if (url.pathname === '/api/metrics' && request.method === 'GET') {
       return getPublicMetricsResponse(request, env);
+    }
+
+    if (url.pathname === '/api/analytics/calibration-report' && request.method === 'GET') {
+      return handleCalibrationReportRequest(env.DB as unknown as Parameters<typeof handleCalibrationReportRequest>[0]);
     }
 
     if (url.pathname === '/api/watchlist/tiered' && request.method === 'GET') {

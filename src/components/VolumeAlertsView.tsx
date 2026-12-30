@@ -40,6 +40,7 @@ import { downloadCsvFile } from '../utils/csvExport';
 import { LockoutSimulationPanel } from './LockoutSimulationPanel';
 import { CalibrationMetricsCard } from './CalibrationMetricsCard';
 import { BaitRiskCard } from './BaitRiskCard';
+import { CalibrationSummary } from './CalibrationSummary';
 
 interface VolumeAlertsViewProps {
   config: AlertRuleConfig;
@@ -1569,6 +1570,9 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
 
     {/* Deterministic Whale-to-Fib Exhaustion & Bait Detector */}
     <BaitRiskCard />
+
+    {/* Read-Only Walk-Forward Out-of-Sample Evaluation */}
+    <CalibrationSummary />
 
     {/* Hidden Coins Section */}
     <section

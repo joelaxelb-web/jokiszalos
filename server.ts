@@ -24,6 +24,7 @@ import {
   applyWorkerCalibrationSync,
   getCalibrationMetricsSnapshot,
   getHistoricalBaitTrapStats,
+  getWalkForwardCalibrationSnapshot,
   mountDualBrainDaemon,
 } from './dualBrainServer.ts';
 import {
@@ -33293,6 +33294,31 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
     await fs.promises.writeFile(tmpPath, JSON.stringify(list.slice(0, 200), null, 2), 'utf8');
     await fs.promises.rename(tmpPath, WORKER_BRIDGE_ALERTS_PATH);
     return res.json({ ok: true });
+  });
+
+  // Read-only walk-forward frozen-spec calibration report (0 LLM calls, ETag + 300s cache)
+  app.get('/api/analytics/calibration-report', async (req, res) => {
+    try {
+      const rawTrain = Number(req.query.trainDays ?? 30);
+      const rawTest = Number(req.query.testDays ?? 7);
+      const trainDays = Number.isFinite(rawTrain) ? Math.min(90, Math.max(1, Math.floor(rawTrain))) : 30;
+      const testDays = Number.isFinite(rawTest) ? Math.min(30, Math.max(1, Math.floor(rawTest))) : 7;
+
+      const report = await getWalkForwardCalibrationSnapshot(trainDays, testDays);
+      const bodyJson = JSON.stringify(report);
+      const etag = `"cal-${crypto.createHash('sha256').update(bodyJson).digest('hex').slice(0, 16)}"`;
+
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.setHeader('ETag', etag);
+
+      if (req.headers['if-none-match'] === etag) {
+        return res.status(304).end();
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.send(bodyJson);
+    } catch {
+      return res.status(500).json({ error: 'Unable to compute calibration report.' });
+    }
   });
 
   // Ensure unknown or malformed /api/* requests NEVER fall through to SPA HTML (<!doctype html>)
