@@ -44,7 +44,6 @@ import { ContractSafetyScannerModal } from './ContractSafetyScannerModal';
 import { DismissedCoinsManager } from './DismissedCoinsManager';
 import { QuickPositionSizer } from './QuickPositionSizer';
 import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
-import { SignalPerformancePanel } from './SignalPerformancePanel';
 import {
   loadSignalHistory,
   recordQualifiedSignals,
@@ -58,22 +57,10 @@ import {
   evaluateCoinWithAdaptiveLearning,
 } from '../utils/adaptiveLearning';
 import {
-  getActiveSlCooldownEntries,
   isTokenStrictlySlBanned,
   runAndLogDualBrainValidation,
 } from '../utils/systemBrain';
-import {
-  CIRCUIT_BREAKER_EVENT,
-  evaluateDailyCircuitBreaker,
-  loadCircuitBreakerConfig,
-  resetCircuitBreakerToStrictDefaults,
-  saveCircuitBreakerConfig,
-  type CircuitBreakerConfig,
-} from '../utils/circuitBreaker';
 import { assessChartContinuation } from '../utils/counterBrain';
-import { TpSlDistanceBar } from './TpSlDistanceBar';
-import { SlBanTrackerPanel } from './SlBanTrackerPanel';
-import { TokenBreakdownModal } from './TokenBreakdownModal';
 
 interface EarlyWhaleEntryDashboardProps {
   selectedChain?: PumpFunChainId;
@@ -274,21 +261,17 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
   const [timerResetNonce, setTimerResetNonce] = useState(0);
   const [showAllFollowedCards, setShowAllFollowedCards] = useState(false);
   const [showDismissedManager, setShowDismissedManager] = useState(false);
-  const [breakdownCoin, setBreakdownCoin] = useState<EarlyWhaleEntryCoin | null>(null);
   const [followingAddr, setFollowingAddr] = useState<string | null>(null);
   const [addedWatchlist, setAddedWatchlist] = useState<Set<string>>(new Set());
   const [signalNonce, setSignalNonce] = useState(0);
   const [adaptiveNonce, setAdaptiveNonce] = useState(0);
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [cbConfig, setCbConfig] = useState<CircuitBreakerConfig>(() => loadCircuitBreakerConfig());
 
   useEffect(() => {
     syncExistingHistoryToBrain();
     setAdaptiveNonce((n) => n + 1);
     const onAdaptiveUpdate = () => setAdaptiveNonce((n) => n + 1);
-    const onCbUpdate = () => setCbConfig(loadCircuitBreakerConfig());
     window.addEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
-    window.addEventListener(CIRCUIT_BREAKER_EVENT, onCbUpdate);
 
     // Silent background price check so SL dumps lock into 48h cooldown quickly even when history log is collapsed
     const slPollId = window.setInterval(() => {
@@ -307,7 +290,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
 
     return () => {
       window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
-      window.removeEventListener(CIRCUIT_BREAKER_EVENT, onCbUpdate);
       window.clearInterval(slPollId);
     };
   }, []);
@@ -373,44 +355,37 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
           'std'
         );
         const liveProfile = buildAdaptiveProfile('std');
-        const liveGuard = evaluateDailyCircuitBreaker(
-          loadSignalHistory(),
-          Date.now(),
-          loadCircuitBreakerConfig()
-        );
-        const toRecord = liveGuard.tripped
-          ? []
-          : (json.newlyReleasedEntries ?? []).filter((c) => {
-              const wr = c.accumulatedByWhale?.winRatePct ?? 0;
-              const accumUsd =
-                c.accumulatedByWhale?.totalAccumulatedUsd ??
-                c.accumulatedByWhale?.accumulatedUsd ??
-                0;
-              return (
-                c.strictFilterPassed !== false &&
-                c.riskLevel === 'Low' &&
-                c.mintAuthorityRenounced &&
-                c.freezeAuthorityDisabled &&
-                !c.devDumpDetected &&
-                !c.evmIsHoneypot &&
-                !c.solHasDangerRisk &&
-                c.liquidityUsd >= 10_000 &&
-                (c.marketCap <= 0 ||
-                  (c.marketCap <= 2_500_000 && c.liquidityUsd <= c.marketCap * 1.5)) &&
-                c.volume1h >= 5_000 &&
-                c.rugSafetyScore >= 72 &&
-                wr >= (c.minWinRateRequired ?? 70) &&
-                accumUsd >= Math.max(1_500, c.minAccumulationUsdRequired ?? 1_500) &&
-                !isTokenStrictlySlBanned({
-                  mint: c.mint,
-                  pairAddress: c.pairAddress,
-                  symbol: c.symbol,
-                  chainId: c.chainId,
-                  marketCap: c.marketCap,
-                }) &&
-                evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
-              );
-            });
+        const toRecord = (json.newlyReleasedEntries ?? []).filter((c) => {
+          const wr = c.accumulatedByWhale?.winRatePct ?? 0;
+          const accumUsd =
+            c.accumulatedByWhale?.totalAccumulatedUsd ??
+            c.accumulatedByWhale?.accumulatedUsd ??
+            0;
+          return (
+            c.strictFilterPassed !== false &&
+            c.riskLevel === 'Low' &&
+            c.mintAuthorityRenounced &&
+            c.freezeAuthorityDisabled &&
+            !c.devDumpDetected &&
+            !c.evmIsHoneypot &&
+            !c.solHasDangerRisk &&
+            c.liquidityUsd >= 7_500 &&
+            (c.marketCap <= 0 ||
+              (c.marketCap <= 15_000_000 && c.liquidityUsd <= c.marketCap * 2.2)) &&
+            c.volume1h >= 1_500 &&
+            c.rugSafetyScore >= 65 &&
+            wr >= Math.min(c.minWinRateRequired ?? 70, 55) &&
+            accumUsd >= Math.max(1_000, c.minAccumulationUsdRequired ?? 1_000) &&
+            !isTokenStrictlySlBanned({
+              mint: c.mint,
+              pairAddress: c.pairAddress,
+              symbol: c.symbol,
+              chainId: c.chainId,
+              marketCap: c.marketCap,
+            }) &&
+            evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
+          );
+        });
         const rec = recordQualifiedSignals(toRecord, 'std');
         if (rec.changed || openCheckChanged) {
           setSignalNonce((n) => n + 1);
@@ -567,23 +542,23 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
       if (item.strictFilterPassed === false) return false;
       const { whaleWinRate, whaleTotalAccumUsd, ev, trustScore } = getCoinMetrics(item);
       const isNewStrict = item.source === 'newly_released_strict';
-      const minWr = item.minWinRateRequired ?? 70;
+      const minWr = Math.min(item.minWinRateRequired ?? 70, 55);
       const minAccum = Math.max(
-        isNewStrict ? 1_500 : 1_000,
+        1_000,
         item.minAccumulationUsdRequired ?? 1_000
       );
-      const minLiq = isNewStrict ? 10_000 : 4_000;
+      const minLiq = isNewStrict ? 7_500 : 4_000;
       const lpMcapOk =
         !isNewStrict ||
         item.marketCap <= 0 ||
-        (item.marketCap <= 2_500_000 && item.liquidityUsd <= item.marketCap * 1.5);
-      const volOk = !isNewStrict || item.volume1h >= 5_000;
+        (item.marketCap <= 15_000_000 && item.liquidityUsd <= item.marketCap * 2.2);
+      const volOk = !isNewStrict || item.volume1h >= 1_500;
       const buyRatioOk =
-        typeof item.buyRatio5m !== 'number' || !isNewStrict || item.buyRatio5m >= 52;
+        typeof item.buyRatio5m !== 'number' || !isNewStrict || item.buyRatio5m >= 44;
       const top10Ok =
         item.top10HoldersPct === null ||
         item.top10HoldersPct === undefined ||
-        item.top10HoldersPct <= 45;
+        item.top10HoldersPct <= 50;
       const tpRangeOk =
         !isNewStrict ||
         !item.expectancy ||
@@ -604,10 +579,10 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         buyRatioOk &&
         top10Ok &&
         tpRangeOk &&
-        item.rugSafetyScore >= 72 &&
-        ev.expectedPct >= 10 &&
-        ev.profitFactor >= 1.5 &&
-        trustScore >= 70
+        item.rugSafetyScore >= 65 &&
+        ev.expectedPct >= 6 &&
+        ev.profitFactor >= 1.3 &&
+        trustScore >= 60
       );
     },
     [getCoinMetrics]
@@ -658,11 +633,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
   const signalHistorySnap = useMemo(
     () => loadSignalHistory(),
     [signalNonce, adaptiveNonce, data?.updatedAt]
-  );
-
-  const dailyGuard = useMemo(
-    () => evaluateDailyCircuitBreaker(signalHistorySnap, Date.now(), cbConfig),
-    [signalHistorySnap, cbConfig]
   );
 
   const priorTradeStatsMap = useMemo(() => {
@@ -904,14 +874,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 >
                   {chainMeta.shortLabel}
                 </span>
-                {dailyGuard.tripped && (
-                  <span
-                    title="Daily stop-trade lockout is active. Shown continuously with all strict filters, Whale & Snipe tools active for AI audit & backtesting."
-                    className="rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 whitespace-nowrap"
-                  >
-                    Audit / Backtest
-                  </span>
-                )}
                 {(() => {
                   const prior = priorTradeStatsMap.get(
                     `${(coin.chainId || 'solana').toLowerCase()}:${coin.mint.toLowerCase()}`
@@ -1170,13 +1132,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
               <strong className="text-red-400">{formatPrice(slPrice)}</strong>
             </div>
           </div>
-          <TpSlDistanceBar
-            currentPriceUsd={coin.priceUsd}
-            entryPriceUsd={coin.priceUsd}
-            tp1PriceUsd={tp25Price}
-            tp2PriceUsd={tp50Price}
-            slPriceUsd={slPrice}
-          />
           <p className="font-sans text-[10px] text-cyan-300">
             {ev.tradesForDaily25
               ? `Daily Target ≥+25%: needs ~${ev.tradesForDaily25} EV+ setups · PF ${ev.profitFactor.toFixed(2)}x · Whale Trust ${trustScore}/100 (WR ${trustBreakdown.winRateContribution} + PF/EV ${trustBreakdown.profitFactorContribution})`
@@ -1288,15 +1243,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
             >
               <BarChart2 className="h-3.5 w-3.5 shrink-0" />
               <span>Open Chart</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setBreakdownCoin(coin)}
-              className="inline-flex min-h-[38px] flex-1 sm:flex-none items-center justify-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/12 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/20 transition-colors whitespace-nowrap max-w-full min-w-0"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>Breakdown</span>
             </button>
 
             <button
@@ -1578,53 +1524,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
 
       {/* Content */}
       <div className="p-3.5 sm:p-5 space-y-4 sm:space-y-5">
-        {dailyGuard.tripped && (
-          <div
-            role="status"
-            className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs ${
-              dailyGuard.profitTargetReached
-                ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-100'
-                : 'border-rose-500/45 bg-rose-500/12 text-rose-100'
-            }`}
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              {dailyGuard.profitTargetReached ? (
-                <ShieldCheck className="h-4 w-4 text-emerald-300 shrink-0" />
-              ) : (
-                <ShieldAlert className="h-4 w-4 text-rose-300 shrink-0" />
-              )}
-              <span className="font-medium leading-snug">
-                {dailyGuard.profitTargetReached
-                  ? 'Daily 50% Profit Lockout Active'
-                  : 'Single SL / Risk Lockout Active'}{' '}
-                — {dailyGuard.reason}. Live signal recording paused; Whale, Snipe &amp; strict recommendations continue in Audit / Backtest mode.
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
-              <button
-                type="button"
-                onClick={() =>
-                  setCbConfig(
-                    saveCircuitBreakerConfig({
-                      ...cbConfig,
-                      manualResumeDayKey: dailyGuard.dayKey,
-                    })
-                  )
-                }
-                className="rounded border border-amber-400/50 bg-amber-500/20 px-2 py-1 text-amber-100 hover:bg-amber-500/30"
-              >
-                Resume Today
-              </button>
-              <button
-                type="button"
-                onClick={() => setCbConfig(resetCircuitBreakerToStrictDefaults())}
-                className="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-emerald-100 hover:bg-emerald-500/25"
-              >
-                Strict Defaults
-              </button>
-            </div>
-          </div>
-        )}
         {showDismissedManager && onDismissCoin && onRestoreCoin && onClearDismissedCoins && (
           <DismissedCoinsManager
             dismissedCoins={dismissedCoins}
@@ -1734,65 +1633,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                 </span>
               </div>
 
-              {dailyGuard.tripped && (
-                <div
-                  className={`rounded-xl border px-4 py-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between ${
-                    dailyGuard.profitTargetReached
-                      ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
-                      : 'border-rose-500/45 bg-rose-500/10 text-rose-100'
-                  }`}
-                >
-                  <div className="space-y-0.5">
-                    <p className="text-xs font-semibold">
-                      {dailyGuard.profitTargetReached
-                        ? 'Daily 50% Target Locked — Showing Coins in Audit / Backtest Mode'
-                        : 'Single SL / Risk Guard Active — Showing Coins in Audit / Backtest Mode'}
-                    </p>
-                    <p className="text-[11px] opacity-85 leading-relaxed">
-                      {dailyGuard.reason}. All strict filters, Whale alerts, and Snipe tools remain active below for AI evaluation &amp; backtesting. Live signal recording stays paused.
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCbConfig(
-                          saveCircuitBreakerConfig({
-                            ...cbConfig,
-                            manualResumeDayKey: dailyGuard.dayKey,
-                          })
-                        )
-                      }
-                      className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
-                    >
-                      Resume Today
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCbConfig(
-                          saveCircuitBreakerConfig({
-                            ...cbConfig,
-                            enabled: false,
-                            manualResumeDayKey: null,
-                          })
-                        )
-                      }
-                      className="rounded-lg border border-slate-700 bg-[#090D16] px-3 py-1.5 text-[11px] font-medium text-slate-200 hover:border-slate-500"
-                    >
-                      Set Manual
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCbConfig(resetCircuitBreakerToStrictDefaults())}
-                      className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20"
-                    >
-                      Strict Defaults
-                    </button>
-                  </div>
-                </div>
-              )}
-
               {visibleNewlyReleasedEntries.length > 0 ? (
                 <div className="space-y-3">
                   <div className="grid grid-cols-1 gap-3.5 sm:gap-4 xl:grid-cols-2">
@@ -1808,102 +1648,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                   <ScanDiagnosticsBar diagnostics={data?.scanDiagnostics} />
                 </div>
               )}
-
-              <SignalPerformancePanel
-                mode="std"
-                refreshNonce={signalNonce}
-                title="Newly Released Signal ROI & History"
-                onInspectSymbol={(symbolOrMint) => {
-                  const key = symbolOrMint.toLowerCase();
-                  const liveMatch = [
-                    ...(data?.newlyReleasedEntries ?? []),
-                    ...(data?.followedEntries ?? []),
-                    ...(data?.suggestedEntries ?? []),
-                  ].find(
-                    (c) =>
-                      c.mint.toLowerCase() === key || c.symbol.toLowerCase() === key
-                  );
-                  if (liveMatch) {
-                    onOpenChart({
-                      mint: liveMatch.mint,
-                      pairAddress: liveMatch.pairAddress,
-                      symbol: liveMatch.symbol,
-                      name: liveMatch.name,
-                      priceUsd: liveMatch.priceUsd,
-                      url: liveMatch.url,
-                      chainId: liveMatch.chainId,
-                    });
-                    return;
-                  }
-                  const sigMatch = loadSignalHistory().find(
-                    (s) =>
-                      s.mint.toLowerCase() === key || s.symbol.toLowerCase() === key
-                  );
-                  if (sigMatch) {
-                    onOpenChart({
-                      mint: sigMatch.mint,
-                      pairAddress: sigMatch.pairAddress || sigMatch.mint,
-                      symbol: sigMatch.symbol,
-                      name: sigMatch.name || sigMatch.symbol,
-                      priceUsd: sigMatch.currentPriceUsd || sigMatch.entryPriceUsd,
-                      url: buildChainDexTradeUrl({
-                        action: 'buy',
-                        mint: sigMatch.mint,
-                        pairAddress: sigMatch.pairAddress,
-                        chainId: sigMatch.chainId,
-                      }),
-                      chainId: sigMatch.chainId,
-                    });
-                  }
-                }}
-              />
-
-              <SlBanTrackerPanel
-                refreshNonce={signalNonce}
-                onInspectSymbol={(symbolOrMint) => {
-                  const key = symbolOrMint.toLowerCase();
-                  const sigMatch = loadSignalHistory().find(
-                    (s) =>
-                      s.mint.toLowerCase() === key || s.symbol.toLowerCase() === key
-                  );
-                  if (sigMatch) {
-                    onOpenChart({
-                      mint: sigMatch.mint,
-                      pairAddress: sigMatch.pairAddress || sigMatch.mint,
-                      symbol: sigMatch.symbol,
-                      name: sigMatch.name || sigMatch.symbol,
-                      priceUsd: sigMatch.currentPriceUsd || sigMatch.entryPriceUsd,
-                      url: buildChainDexTradeUrl({
-                        action: 'buy',
-                        mint: sigMatch.mint,
-                        pairAddress: sigMatch.pairAddress,
-                        chainId: sigMatch.chainId,
-                      }),
-                      chainId: sigMatch.chainId,
-                    });
-                    return;
-                  }
-                  const banMatch = getActiveSlCooldownEntries().find(
-                    (b) =>
-                      b.mint.toLowerCase() === key || b.symbol.toLowerCase() === key
-                  );
-                  const resolvedChain = banMatch?.chainId || 'solana';
-                  onOpenChart({
-                    mint: banMatch?.mint || symbolOrMint,
-                    pairAddress: banMatch?.pairAddress || banMatch?.mint || symbolOrMint,
-                    symbol: banMatch?.symbol || symbolOrMint.slice(0, 8),
-                    name: banMatch?.symbol || symbolOrMint,
-                    priceUsd: 0,
-                    url: buildChainDexTradeUrl({
-                      action: 'buy',
-                      mint: banMatch?.mint || symbolOrMint,
-                      pairAddress: banMatch?.pairAddress,
-                      chainId: resolvedChain,
-                    }),
-                    chainId: resolvedChain,
-                  });
-                }}
-              />
             </div>
           </div>
         )}
@@ -1924,30 +1668,6 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         isOpen={scannerOpen}
         onClose={() => setScannerOpen(false)}
         onOpenChart={onOpenChart}
-      />
-
-      <TokenBreakdownModal
-        coin={breakdownCoin}
-        priorStats={
-          breakdownCoin
-            ? priorTradeStatsMap.get(
-                `${(breakdownCoin.chainId || 'solana').toLowerCase()}:${breakdownCoin.mint.toLowerCase()}`
-              ) ?? null
-            : null
-        }
-        isStrictlyQualified={breakdownCoin ? passesStrictFilter(breakdownCoin) : false}
-        onClose={() => setBreakdownCoin(null)}
-        onOpenChart={(c) =>
-          onOpenChart({
-            mint: c.mint,
-            pairAddress: c.pairAddress,
-            symbol: c.symbol,
-            name: c.name,
-            priceUsd: c.priceUsd,
-            url: c.url,
-            chainId: c.chainId,
-          })
-        }
       />
     </section>
   );

@@ -349,16 +349,10 @@ function deriveRole(
   avgDrawdownPct: number
 ): BrainTheoryRole {
   const isSingleChainOnly = order === 1 && signature.startsWith('ch:');
-  if (order === 2 && losses >= 3 && smoothedWr <= 0.34 && avgRoiPct < -3) {
+  if (order === 2 && losses >= 6 && smoothedWr <= 0.25 && avgRoiPct < -8) {
     return 'companion_veto';
   }
-  if (order === 2 && losses >= 2 && smoothedWr <= 0.42 && avgDrawdownPct <= -11) {
-    return 'companion_veto';
-  }
-  if (!isSingleChainOnly && order === 1 && losses >= 4 && smoothedWr <= 0.3 && avgRoiPct < -4) {
-    return 'companion_veto';
-  }
-  if (!isSingleChainOnly && order === 1 && losses >= 3 && smoothedWr <= 0.36 && avgDrawdownPct <= -12) {
+  if (order === 2 && losses >= 5 && smoothedWr <= 0.3 && avgDrawdownPct <= -16) {
     return 'companion_veto';
   }
   if (total >= 2 && smoothedWr >= 0.64 && avgRoiPct > 2) {
@@ -1066,9 +1060,9 @@ export function evaluateCandidateWithSystemBrain(
     })
   );
 
-  // 1d) Otak 1 one-strike mistake memory: never fall into the exact same risky mistake twice!
+  // 1d) Otak 1 mistake memory: hard-block only in strict constitution mode; apply ranking penalty on discovery views
   const strikeHit = findMatchingOneStrikeLock(featSet, state);
-  if (strikeHit) {
+  if (strikeHit && input.enforceStrictConstitution) {
     return {
       blocked: true,
       blockKind: 'one_strike_repeat',
@@ -1077,6 +1071,7 @@ export function evaluateCandidateWithSystemBrain(
       matchedCautions: 1,
     };
   }
+  const strikePenalty = strikeHit ? 14 : 0;
 
   let scoreDelta = 0;
   let matchedBoosts = 0;
@@ -1131,7 +1126,7 @@ export function evaluateCandidateWithSystemBrain(
     }
   }
 
-  if (vetoHit || counterVetoHit) {
+  if ((vetoHit || counterVetoHit) && input.enforceStrictConstitution) {
     return {
       blocked: true,
       blockKind: counterVetoHit ? 'counter_veto' : 'companion_veto',
@@ -1139,6 +1134,14 @@ export function evaluateCandidateWithSystemBrain(
       matchedBoosts,
       matchedCautions: matchedCautions + 1,
     };
+  }
+  if (vetoHit || counterVetoHit) {
+    scoreDelta -= 18;
+    matchedCautions += 1;
+  }
+  if (strikePenalty > 0) {
+    scoreDelta -= strikePenalty;
+    matchedCautions += 1;
   }
 
   const appliedCautions = new Set<string>();

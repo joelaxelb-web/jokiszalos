@@ -410,11 +410,11 @@ export interface CompiledBrainSyncSnapshot {
 const FORGET_SINGLE_CATASTROPHIC_MS = 30 * 24 * 3_600_000; // 30 days
 const FORGET_REPEAT_OFFENDER_MS = 90 * 24 * 3_600_000; // 90 days
 const FORGET_COPYCAT_FAMILY_MS = 14 * 24 * 3_600_000; // 14 days
-const ONE_STRIKE_LOCK_MS = 14 * 24 * 3_600_000; // 14 days: never repeat the exact same mistake twice
+const ONE_STRIKE_LOCK_MS = 3 * 24 * 3_600_000; // 3 days cooldown for specific high-risk mistake combos
 const REPEAT_SL_WINDOW_MS = 14 * 24 * 3_600_000; // 2+ SL within 14d => forget
-const MAX_COUNTER_PATTERNS = 120;
+const MAX_COUNTER_PATTERNS = 24;
 const MAX_FORGOTTEN_ENTRIES = 600;
-const MAX_ONE_STRIKE_LOCKS = 160;
+const MAX_ONE_STRIKE_LOCKS = 24;
 
 const MAJOR_TICKERS = new Set([
   'btc', 'eth', 'sol', 'bnb', 'usdc', 'usdt', 'dai', 'wbtc', 'weth', 'wsol',
@@ -654,23 +654,25 @@ export function buildOneStrikeSignature(features: string[]): string | null {
   });
   const chosen = unique.slice(0, 3).sort();
   if (chosen.length < 3) return null;
-  // Require at least one concrete risk marker so healthy blue-chip combos are not falsely locked on a fluke SL
-  const hasRiskMarker = chosen.some(
+  // Require at least one concrete high-risk marker (never lock healthy high-safety setups on modest momentum)
+  const hasHighRiskMarker = chosen.some(
     (f) =>
       f === 'liq:lt20k' ||
       f === 'age:lt1h' ||
       f === 'm5:gt15' ||
-      f === 'br5:lt60' ||
       f === 't10:wide' ||
       f === 'lp:low' ||
       f === 'sf:base' ||
       f === 'tr:base'
   );
-  if (!hasRiskMarker) return null;
+  if (!hasHighRiskMarker) return null;
+  if (chosen.includes('sf:high') && !chosen.includes('liq:lt20k') && !chosen.includes('t10:wide') && !chosen.includes('lp:low')) {
+    return null;
+  }
   return chosen.join('+');
 }
 
-/** Update Brain 1's 1-strike mistake memory: 1 loss on a risky composite fingerprint locks it for 14 days. */
+/** Update Brain 1's mistake memory: locks repeated or severe tail-loss risky composite fingerprints for 3 days. */
 export function auditOneStrikeLocks(
   observations: DualBrainObservation[],
   existing: Record<string, OneStrikeMistakeLock> | undefined,
@@ -683,10 +685,20 @@ export function auditOneStrikeLocks(
     if (e && e.expiresAt > now) locks[k] = e;
   }
 
+  const lossCounts = new Map<string, number>();
   for (const obs of observations) {
     if (obs.outcome !== 'loss') continue;
     const sig = buildOneStrikeSignature(obs.features);
     if (!sig) continue;
+    lossCounts.set(sig, (lossCounts.get(sig) ?? 0) + 1);
+  }
+
+  for (const obs of observations) {
+    if (obs.outcome !== 'loss') continue;
+    const sig = buildOneStrikeSignature(obs.features);
+    if (!sig) continue;
+    const count = lossCounts.get(sig) ?? 0;
+    if (count < 2 && obs.drawdownPct > -22) continue;
     const exp = obs.recordedAt + ONE_STRIKE_LOCK_MS;
     if (exp <= now) continue;
     const prev = locks[sig];
@@ -1088,20 +1100,15 @@ export function runDualBrainDebate(params: {
     let role: CounterPatternRole = 'neutral';
     let challengeKind: CounterChallengeKind = 'loss_cluster_challenge';
 
-    if (!isSingleChain) {
-      if (b.order === 3 && b.losses >= 3 && lossRate >= 0.72 && expectancyPct < -4) {
+    if (!isSingleChain && b.order >= 2) {
+      // Require strong repeated statistical evidence before issuing a hard counter-veto
+      if (b.order === 3 && b.losses >= 5 && lossRate >= 0.8 && expectancyPct < -6) {
         role = 'counter_veto';
         challengeKind = 'loss_cluster_challenge';
-      } else if (b.order === 2 && b.losses >= 3 && lossRate >= 0.65 && expectancyPct < -3.5) {
+      } else if (b.order === 2 && b.losses >= 6 && lossRate >= 0.8 && expectancyPct < -7) {
         role = 'counter_veto';
         challengeKind = 'loss_cluster_challenge';
-      } else if (b.order === 2 && b.losses >= 2 && b.worstDd <= -22 && expectancyPct < -6) {
-        role = 'counter_veto';
-        challengeKind = 'tail_risk_challenge';
-      } else if (b.order === 1 && b.losses >= 4 && lossRate >= 0.68 && expectancyPct < -4) {
-        role = 'counter_veto';
-        challengeKind = 'loss_cluster_challenge';
-      } else if (b.order === 1 && b.losses >= 3 && avgDrawdownPct <= -13 && expectancyPct < -5) {
+      } else if (b.order === 2 && b.losses >= 4 && b.worstDd <= -28 && expectancyPct < -10) {
         role = 'counter_veto';
         challengeKind = 'tail_risk_challenge';
       }
@@ -1259,35 +1266,35 @@ export function runDualBrainDebate(params: {
   let extraTrustBoost = 0;
   let extraEvBoost = 0;
 
-  if (recent20.length >= 6 && (rWr < 38 || rAvgDd <= -12 || rAvgRoi <= -5)) {
+  if (recent20.length >= 10 && (rWr < 25 || rAvgDd <= -18 || rAvgRoi <= -8)) {
     strictTightenLevel = 3;
-    extraSafetyBoost = 6;
-    extraTrustBoost = 5;
-    extraEvBoost = 3;
-  } else if (recent20.length >= 4 && (rWr < 48 || rAvgDd <= -9.5 || rAvgRoi <= -2.5)) {
-    strictTightenLevel = 2;
     extraSafetyBoost = 4;
     extraTrustBoost = 3;
     extraEvBoost = 2;
-  } else if (recent20.length >= 3 && (rWr < 56 || rAvgDd <= -7.5)) {
-    strictTightenLevel = 1;
+  } else if (recent20.length >= 8 && (rWr < 35 || rAvgDd <= -14 || rAvgRoi <= -5)) {
+    strictTightenLevel = 2;
     extraSafetyBoost = 2;
     extraTrustBoost = 2;
     extraEvBoost = 1;
+  } else if (recent20.length >= 6 && (rWr < 45 || rAvgDd <= -11)) {
+    strictTightenLevel = 1;
+    extraSafetyBoost = 1;
+    extraTrustBoost = 1;
+    extraEvBoost = 0;
   }
 
-  const hasWeak = (sig: string, minLosses = 2, maxWr = 0.45): boolean => {
+  const hasWeak = (sig: string, minLosses = 4, maxWr = 0.35): boolean => {
     const b = buckets.get(sig);
     if (!b) return false;
     const total = b.wins + b.losses;
     return b.losses >= minLosses && b.wins / Math.max(1, total) <= maxWr;
   };
 
-  const minLiquidityUsd = hasWeak('liq:lt20k', 2, 0.42) ? 22_000 : null;
-  const maxMove5mCap = hasWeak('m5:gt15', 2, 0.42) ? 14 : null;
-  const avoidEarlyAgeHours = hasWeak('age:lt1h', 3, 0.4) ? 1 : null;
-  const maxTop10Cap = hasWeak('t10:wide', 2, 0.45) ? (strictTightenLevel >= 3 ? 28 : 34) : null;
-  const minProfitFactorFloor = strictTightenLevel >= 3 ? 1.9 : strictTightenLevel >= 2 ? 1.7 : null;
+  const minLiquidityUsd = hasWeak('liq:lt20k', 4, 0.35) ? 18_000 : null;
+  const maxMove5mCap = hasWeak('m5:gt15', 4, 0.35) ? 22 : null;
+  const avoidEarlyAgeHours = hasWeak('age:lt1h', 5, 0.32) ? 0.5 : null;
+  const maxTop10Cap = hasWeak('t10:wide', 4, 0.35) ? (strictTightenLevel >= 3 ? 35 : 40) : null;
+  const minProfitFactorFloor = strictTightenLevel >= 3 ? 1.65 : strictTightenLevel >= 2 ? 1.5 : null;
 
   if (strictTightenLevel > 0) {
     exchanges.push({

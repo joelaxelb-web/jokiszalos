@@ -34,19 +34,10 @@ import {
   evaluateCoinWithAdaptiveLearning,
 } from '../utils/adaptiveLearning';
 import { isTokenStrictlySlBanned } from '../utils/systemBrain';
-import {
-  CIRCUIT_BREAKER_EVENT,
-  evaluateDailyCircuitBreaker,
-  loadCircuitBreakerConfig,
-  resetCircuitBreakerToStrictDefaults,
-  saveCircuitBreakerConfig,
-  type CircuitBreakerConfig,
-} from '../utils/circuitBreaker';
 import { assessChartContinuation } from '../utils/counterBrain';
 import { ContractSafetyScannerModal } from './ContractSafetyScannerModal';
 import { QuickPositionSizer } from './QuickPositionSizer';
 import { ScanDiagnosticsBar } from './ScanDiagnosticsBar';
-import { SignalPerformancePanel } from './SignalPerformancePanel';
 
 interface SwingUltraStrictPanelProps {
   refreshRateSec?: number;
@@ -109,15 +100,12 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
     const [signalNonce, setSignalNonce] = useState(0);
     const [adaptiveNonce, setAdaptiveNonce] = useState(0);
     const [scannerOpen, setScannerOpen] = useState(false);
-    const [cbConfig, setCbConfig] = useState<CircuitBreakerConfig>(() => loadCircuitBreakerConfig());
 
     useEffect(() => {
       syncExistingHistoryToBrain();
       setAdaptiveNonce((n) => n + 1);
       const onAdaptiveUpdate = () => setAdaptiveNonce((n) => n + 1);
-      const onCbUpdate = () => setCbConfig(loadCircuitBreakerConfig());
       window.addEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
-      window.addEventListener(CIRCUIT_BREAKER_EVENT, onCbUpdate);
 
       const slPollId = window.setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
@@ -135,7 +123,6 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
 
       return () => {
         window.removeEventListener(ADAPTIVE_UPDATE_EVENT, onAdaptiveUpdate);
-        window.removeEventListener(CIRCUIT_BREAKER_EVENT, onCbUpdate);
         window.clearInterval(slPollId);
       };
     }, []);
@@ -173,26 +160,23 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           'ultra_strict'
         );
         const liveProfile = buildAdaptiveProfile('ultra_strict');
-        const liveGuard = evaluateDailyCircuitBreaker(loadSignalHistory(), Date.now(), loadCircuitBreakerConfig());
-        const toRecord = liveGuard.tripped
-          ? []
-          : (json.newlyReleasedEntries ?? []).filter(
-              (c) =>
-                c.strictFilterPassed !== false &&
-                c.riskLevel === 'Low' &&
-                c.liquidityUsd >= 20_000 &&
-                (c.accumulatedByWhale?.totalAccumulatedUsd ??
-                  c.accumulatedByWhale?.accumulatedUsd ??
-                  0) >= 2_000 &&
-                !isTokenStrictlySlBanned({
-                  mint: c.mint,
-                  pairAddress: c.pairAddress,
-                  symbol: c.symbol,
-                  chainId: c.chainId,
-                  marketCap: c.marketCap,
-                }) &&
-                evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
-            );
+        const toRecord = (json.newlyReleasedEntries ?? []).filter(
+          (c) =>
+            c.strictFilterPassed !== false &&
+            c.riskLevel === 'Low' &&
+            c.liquidityUsd >= 12_000 &&
+            (c.accumulatedByWhale?.totalAccumulatedUsd ??
+              c.accumulatedByWhale?.accumulatedUsd ??
+              0) >= 1_000 &&
+            !isTokenStrictlySlBanned({
+              mint: c.mint,
+              pairAddress: c.pairAddress,
+              symbol: c.symbol,
+              chainId: c.chainId,
+              marketCap: c.marketCap,
+            }) &&
+            evaluateCoinWithAdaptiveLearning(c, liveProfile).allowed
+        );
         const rec = recordQualifiedSignals(toRecord, 'ultra_strict');
         if (rec.changed || openCheckChanged) {
           setSignalNonce((n) => n + 1);
@@ -250,11 +234,6 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
       [signalNonce, adaptiveNonce, data?.updatedAt]
     );
 
-    const dailyGuard = useMemo(
-      () => evaluateDailyCircuitBreaker(signalHistorySnap, Date.now(), cbConfig),
-      [signalHistorySnap, cbConfig]
-    );
-
     const priorTradeStatsMap = useMemo(() => {
       const map = new Map<string, { count: number; wins: number; losses: number }>();
       for (const s of signalHistorySnap) {
@@ -287,14 +266,14 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           coin.devDumpDetected ||
           coin.evmIsHoneypot ||
           coin.solHasDangerRisk ||
-          coin.liquidityUsd < 20_000 ||
-          coin.rugSafetyScore < 80 ||
-          (coin.whaleTrustScore ?? 0) < 76 ||
-          wr < 72 ||
-          accumUsd < 2_000 ||
-          (coin.marketCap > 0 && coin.liquidityUsd > coin.marketCap * 1.4) ||
+          coin.liquidityUsd < 12_000 ||
+          coin.rugSafetyScore < 72 ||
+          (coin.whaleTrustScore ?? 0) < 66 ||
+          wr < 55 ||
+          accumUsd < 1_000 ||
+          (coin.marketCap > 0 && coin.liquidityUsd > coin.marketCap * 2.0) ||
           (coin.expectancy &&
-            (coin.expectancy.expectedPct < 12 || coin.expectancy.profitFactor < 1.8))
+            (coin.expectancy.expectedPct < 8 || coin.expectancy.profitFactor < 1.5))
         ) {
           continue;
         }
@@ -422,72 +401,6 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           </div>
         )}
 
-        {dailyGuard.tripped && (
-          <div
-            className={`rounded-xl border px-4 py-3 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between ${
-              dailyGuard.profitTargetReached
-                ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-100'
-                : 'border-rose-500/45 bg-rose-500/10 text-rose-100'
-            }`}
-          >
-            <div className="flex items-start gap-2.5">
-              {dailyGuard.profitTargetReached ? (
-                <ShieldCheck className="h-4 w-4 text-emerald-300 shrink-0 mt-0.5" />
-              ) : (
-                <ShieldAlert className="h-4 w-4 text-rose-300 shrink-0 mt-0.5" />
-              )}
-              <div className="space-y-0.5">
-                <p className="text-xs font-semibold">
-                  {dailyGuard.profitTargetReached
-                    ? 'Daily 50% Profit Lockout — Showing Ultra-Strict in Audit / Backtest Mode'
-                    : 'Stop-Loss / Risk Trigger — Showing Ultra-Strict in Audit / Backtest Mode'}
-                </p>
-                <p className="text-[11px] opacity-85 leading-relaxed">
-                  {dailyGuard.reason}. All strict filters, Whale &amp; Snipe features stay active below for AI evaluation &amp; backtesting. Live signal recording stays paused.
-                </p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() =>
-                  setCbConfig(
-                    saveCircuitBreakerConfig({
-                      ...cbConfig,
-                      manualResumeDayKey: dailyGuard.dayKey,
-                    })
-                  )
-                }
-                className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1.5 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
-              >
-                Resume Today
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setCbConfig(
-                    saveCircuitBreakerConfig({
-                      ...cbConfig,
-                      enabled: false,
-                      manualResumeDayKey: null,
-                    })
-                  )
-                }
-                className="rounded-lg border border-slate-700 bg-[#090D16] px-3 py-1.5 text-[11px] font-medium text-slate-200 hover:border-slate-500"
-              >
-                Set Manual
-              </button>
-              <button
-                type="button"
-                onClick={() => setCbConfig(resetCircuitBreakerToStrictDefaults())}
-                className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20"
-              >
-                Strict Defaults
-              </button>
-            </div>
-          </div>
-        )}
-
         {loading && !data ? (
           <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
             {[1, 2].map((n) => (
@@ -556,14 +469,6 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
                           <span className="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
                             {tierLabel}
                           </span>
-                          {dailyGuard.tripped && (
-                            <span
-                              title="Daily stop-trade lockout is active. Shown continuously for AI audit & backtesting."
-                              className="rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 whitespace-nowrap"
-                            >
-                              Audit / Backtest
-                            </span>
-                          )}
                           {coin.evmSecurityVerified && (
                             <span
                               className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200 whitespace-nowrap"
@@ -734,13 +639,6 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           <ScanDiagnosticsBar diagnostics={data?.scanDiagnostics} compact />
           </div>
         )}
-
-        <SignalPerformancePanel
-          mode="ultra_strict"
-          refreshNonce={signalNonce}
-          title="Swing Fib Signal ROI & History"
-          onInspectSymbol={onInspectFibSymbol}
-        />
 
         {data?.updatedAt && (
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 font-mono tabular-nums">

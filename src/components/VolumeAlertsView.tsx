@@ -37,10 +37,6 @@ import {
   shortenAddress,
 } from '../utils/solanaWallet';
 import { downloadCsvFile } from '../utils/csvExport';
-import { LockoutSimulationPanel } from './LockoutSimulationPanel';
-import { CalibrationMetricsCard } from './CalibrationMetricsCard';
-import { BaitRiskCard } from './BaitRiskCard';
-import { CalibrationSummary } from './CalibrationSummary';
 
 interface VolumeAlertsViewProps {
   config: AlertRuleConfig;
@@ -1561,18 +1557,6 @@ export const VolumeAlertsView: React.FC<VolumeAlertsViewProps> = ({
         )}
       </div>
     </div>
-
-    {/* Profit Lockout & Single Stop-Loss Simulation Sandbox */}
-    <LockoutSimulationPanel />
-
-    {/* Read-Only Closed-Loop Calibration Metrics */}
-    <CalibrationMetricsCard />
-
-    {/* Deterministic Whale-to-Fib Exhaustion & Bait Detector */}
-    <BaitRiskCard />
-
-    {/* Read-Only Walk-Forward Out-of-Sample Evaluation */}
-    <CalibrationSummary />
 
     {/* Hidden Coins Section */}
     <section
