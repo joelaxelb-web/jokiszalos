@@ -8,6 +8,7 @@ import {
 export interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
   all<T = Record<string, unknown>>(): Promise<{ results?: T[] }>;
+  run?(): Promise<unknown>;
 }
 
 export interface D1DatabaseLike {

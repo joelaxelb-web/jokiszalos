@@ -30,6 +30,25 @@
   "deliveryLogs": [],
   "recentServerAlerts": [
     {
+      "id": "srv-early-0xB2000000000000000000008501b13360000cb2EC-1798594620589",
+      "chainId": "ethereum",
+      "mint": "0xB2000000000000000000008501b13360000cb2EC",
+      "pairAddress": "0xE7030bE388b8E247aBe0C9fa876673e83fBcBD3C",
+      "symbol": "cbZEC",
+      "name": "Coinbase Wrapped ZEC",
+      "dexId": "aero",
+      "priceUsd": 874.31,
+      "priceChange5m": 0,
+      "volume5m": 0,
+      "avg5mBaseline": 2953.9625,
+      "spikeMultiplier": 1.5,
+      "buyRatio": 70.4,
+      "timestamp": "2026-12-30T01:37:00.589Z",
+      "read": false,
+      "alertKind": "whale_early_safe",
+      "note": "Pool Newly Observed · Anti-Dump 100/100 · Whale WR 75% · Accumulated +$107,034 (6x buys) · E=+26.05% (TP +25%..+50%)"
+    },
+    {
       "id": "srv-swing-NEAR-1798594501938",
       "chainId": "solana",
       "mint": "swing:NEAR",
@@ -484,26 +503,7 @@
       "read": false,
       "alertKind": "whale_repeat_buy",
       "note": "Tracked Whale (Active Whale · WR 77%, 12x buys) · Buy Pressure 62% · Target +25%..+50%"
-    },
-    {
-      "id": "srv-whale-4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R-1797585683730",
-      "chainId": "solana",
-      "mint": "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
-      "pairAddress": "2AXXcN6oN9bBT5owwmTH53C7QHUXvhLeu718Kqt8rvY2",
-      "symbol": "RAY",
-      "name": "Raydium",
-      "dexId": "raydium",
-      "priceUsd": 1.2,
-      "priceChange5m": 0.09,
-      "volume5m": 1707.96,
-      "avg5mBaseline": 504.8341666666667,
-      "spikeMultiplier": 3.38,
-      "buyRatio": 59.7,
-      "timestamp": "2026-12-18T09:21:23.730Z",
-      "read": false,
-      "alertKind": "whale_repeat_buy",
-      "note": "Tracked Whale (Active Whale · WR 77%, 10x buys) · Buy Pressure 60% · Target +25%..+50%"
     }
   ],
-  "lastTickAt": "2026-12-30T01:34:51.104Z"
+  "lastTickAt": "2026-12-30T01:36:42.114Z"
 }

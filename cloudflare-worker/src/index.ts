@@ -20,6 +20,8 @@ import {
 import { runDailyCalibratorV2 } from './calibrator-v2';
 import { getPublicMetricsResponse } from './metrics-endpoint';
 import { handleCalibrationReportRequest } from './routes/calibrationReport';
+import { settleDueSignalsFromD1 } from '../../src/analytics/cronEvaluator';
+import type { D1DatabaseLike } from '../../src/analytics/d1SignalStore';
 
 export interface Env {
   DB: D1Database;
@@ -236,6 +238,7 @@ export default {
     const minute = new Date(event.scheduledTime || now).getUTCMinutes();
 
     await gradeOpenSignals(env);
+    await settleDueSignalsFromD1(env.DB as unknown as D1DatabaseLike, now);
     await maybeRollbackActiveConfig(env);
 
     const watchlist =
@@ -387,7 +390,22 @@ export default {
     }
 
     if (url.pathname === '/api/analytics/calibration-report' && request.method === 'GET') {
-      return handleCalibrationReportRequest(env.DB as unknown as Parameters<typeof handleCalibrationReportRequest>[0]);
+      try {
+        return await handleCalibrationReportRequest(env.DB as unknown as D1DatabaseLike);
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Failed to load calibration report';
+        return new Response(
+          JSON.stringify({
+            mode: 'read-only-research-analytics',
+            error: message,
+          }),
+          {
+            status: 500,
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          }
+        );
+      }
     }
 
     if (url.pathname === '/api/watchlist/tiered' && request.method === 'GET') {

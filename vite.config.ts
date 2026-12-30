@@ -91,6 +91,10 @@ export default defineConfig(() => {
       ...(process.env.USE_WORKER_PROXY === 'true'
         ? {
             proxy: {
+              '/api/analytics/calibration-report': {
+                target: process.env.VITE_WORKER_PROXY_TARGET || 'http://127.0.0.1:8787',
+                changeOrigin: true,
+              },
               '/api/sentiment': process.env.VITE_WORKER_PROXY_TARGET || 'http://127.0.0.1:8787',
               '/api/metrics': process.env.VITE_WORKER_PROXY_TARGET || 'http://127.0.0.1:8787',
               '/api/bait-risk': process.env.VITE_WORKER_PROXY_TARGET || 'http://127.0.0.1:8787',

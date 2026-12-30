@@ -33296,8 +33296,39 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
     return res.json({ ok: true });
   });
 
-  // Read-only walk-forward frozen-spec calibration report (0 LLM calls, ETag + 300s cache)
+  // Read-only walk-forward frozen-spec calibration report (0 LLM calls, optional Worker D1 forwarder + ETag)
   app.get('/api/analytics/calibration-report', async (req, res) => {
+    const workerBase = (process.env.WORKER_BASE_URL || '').trim().replace(/\/+$/, '');
+    const bridgeToken = (process.env.INTERNAL_BRIDGE_TOKEN || '').trim();
+    const validWorkerUrl = workerBase ? parseValidHttpUrl(workerBase) : null;
+
+    if (validWorkerUrl && bridgeToken) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 5_000);
+      try {
+        const upstream = await fetch(
+          `${validWorkerUrl.replace(/\/+$/, '')}/api/analytics/calibration-report`,
+          {
+            method: 'GET',
+            signal: controller.signal,
+            headers: {
+              'x-internal-bridge-token': bridgeToken,
+              Accept: 'application/json',
+            },
+          }
+        );
+        if (upstream.ok) {
+          const body = await upstream.text();
+          res.setHeader('Cache-Control', 'public, max-age=300');
+          return res.status(upstream.status).type('application/json; charset=utf-8').send(body);
+        }
+      } catch {
+        // Fall through to local live vault evaluation if upstream Worker is unreachable
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
     try {
       const rawTrain = Number(req.query.trainDays ?? 30);
       const rawTest = Number(req.query.testDays ?? 7);
