@@ -1,3 +1,12 @@
+export interface EvmTopHolder {
+  address: string;
+  balance: number;
+  pct: number;
+  isContract: boolean;
+  isLocked: boolean;
+  tag: string;
+}
+
 export interface EvmTokenSecurityResult {
   verified: boolean;
   chainId: string;
@@ -14,6 +23,9 @@ export interface EvmTokenSecurityResult {
   cannotSellAll: boolean;
   top10HoldersPct: number | null;
   holderCount: number | null;
+  creatorAddress?: string | null;
+  creatorPercent?: number | null;
+  topHolders: EvmTopHolder[];
   source: 'GoPlus' | 'Honeypot.is';
   checkedAt: number;
 }
@@ -76,15 +88,35 @@ function parseGoPlusEntry(
   const sellTaxPct = parseTaxPct(raw.sell_tax);
 
   let top10HoldersPct: number | null = null;
+  const topHolders: EvmTopHolder[] = [];
   if (Array.isArray(raw.holders) && raw.holders.length > 0) {
     let sum = 0;
     let validCount = 0;
-    for (const h of raw.holders.slice(0, 10)) {
-      const rec = h as { percent?: string | number; is_contract?: number; is_locked?: number };
-      if (rec?.is_locked === 1) continue;
-      const pct = Number(rec?.percent ?? NaN);
-      if (Number.isFinite(pct) && pct >= 0) {
-        sum += pct <= 1 ? pct * 100 : pct;
+    for (const h of raw.holders.slice(0, 15)) {
+      const rec = h as {
+        address?: string;
+        balance?: string | number;
+        percent?: string | number;
+        is_contract?: number;
+        is_locked?: number;
+        tag?: string;
+      };
+      const holderAddr = typeof rec?.address === 'string' ? rec.address.trim() : '';
+      const balNum = Number(rec?.balance ?? 0);
+      const pctRaw = Number(rec?.percent ?? NaN);
+      const pct = Number.isFinite(pctRaw) && pctRaw >= 0 ? (pctRaw <= 1 ? pctRaw * 100 : pctRaw) : 0;
+      if (holderAddr) {
+        topHolders.push({
+          address: holderAddr,
+          balance: Number.isFinite(balNum) && balNum >= 0 ? balNum : 0,
+          pct: Number(Math.min(100, Math.max(0, pct)).toFixed(3)),
+          isContract: Number(rec?.is_contract ?? 0) === 1,
+          isLocked: Number(rec?.is_locked ?? 0) === 1,
+          tag: typeof rec?.tag === 'string' ? rec.tag.trim() : '',
+        });
+      }
+      if (validCount < 10 && rec?.is_locked !== 1 && Number.isFinite(pctRaw) && pctRaw >= 0) {
+        sum += pct;
         validCount += 1;
       }
     }
@@ -92,6 +124,16 @@ function parseGoPlusEntry(
       top10HoldersPct = Number(Math.min(100, Math.max(0, sum)).toFixed(1));
     }
   }
+
+  const creatorAddress =
+    typeof raw.creator_address === 'string' && raw.creator_address.trim()
+      ? raw.creator_address.trim()
+      : null;
+  const creatorPctRaw = Number(raw.creator_percent ?? NaN);
+  const creatorPercent =
+    Number.isFinite(creatorPctRaw) && creatorPctRaw >= 0
+      ? Number(Math.min(100, creatorPctRaw <= 1 ? creatorPctRaw * 100 : creatorPctRaw).toFixed(2))
+      : null;
 
   const rawHolders = Number(raw.holder_count ?? NaN);
   const holderCount = Number.isFinite(rawHolders) && rawHolders > 0 ? Math.round(rawHolders) : null;
@@ -112,6 +154,9 @@ function parseGoPlusEntry(
     cannotSellAll,
     top10HoldersPct,
     holderCount,
+    creatorAddress,
+    creatorPercent,
+    topHolders,
     source: 'GoPlus',
     checkedAt: Date.now(),
   };
@@ -203,6 +248,7 @@ export async function fetchEvmTokenSecurity(
             cannotSellAll: Boolean(json.honeypotResult.isHoneypot),
             top10HoldersPct: null,
             holderCount: Number.isFinite(holderNum) && holderNum > 0 ? Math.round(holderNum) : null,
+            topHolders: [],
             source: 'Honeypot.is',
             checkedAt: Date.now(),
           };

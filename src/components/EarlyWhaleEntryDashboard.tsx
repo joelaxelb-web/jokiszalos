@@ -319,6 +319,11 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
     pushNotifyEnabledRef.current = pushNotifyEnabled;
   }, [pushNotifyEnabled]);
 
+  const hasDataRef = useRef(false);
+  useEffect(() => {
+    hasDataRef.current = Boolean(data);
+  }, [data]);
+
   const fetchEntries = useCallback(
     async (forceRefresh = false, options?: { silent?: boolean }) => {
       if (inFlightRef.current) {
@@ -326,7 +331,7 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         return;
       }
       inFlightRef.current = true;
-      const showSpinner = forceRefresh && !options?.silent;
+      const showSpinner = forceRefresh && !options?.silent && !hasDataRef.current;
       if (showSpinner) {
         setLoading(true);
         setError(null);

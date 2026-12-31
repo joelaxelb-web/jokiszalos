@@ -116,16 +116,21 @@ export const MomentumSniperView: React.FC<MomentumSniperViewProps> = ({
 
   const inFlightRef = useRef(false);
 
+  const hasDataRef = useRef(false);
+  useEffect(() => {
+    hasDataRef.current = candidates.length > 0;
+  }, [candidates.length]);
+
   const fetchCandidates = async (showSpinner = false, forceRefresh = false) => {
     if (inFlightRef.current && !showSpinner && !forceRefresh) return;
     inFlightRef.current = true;
-    if (showSpinner) setLoading(true);
+    const shouldShowSpinner = showSpinner && !hasDataRef.current;
+    if (shouldShowSpinner) setLoading(true);
     try {
-      const shouldBypass = forceRefresh || showSpinner;
       const res = await fetch(
         `/api/solana/snipe?minLiquidity=${minLiquidity}&maxMcap=${maxMcap}&chain=${encodeURIComponent(
           activeChain
-        )}${shouldBypass ? '&refresh=1' : ''}`
+        )}${forceRefresh ? '&refresh=1' : ''}`
       );
       if (!res.ok) {
         const errData = (await res.json().catch(() => ({}))) as { error?: string };
@@ -135,25 +140,28 @@ export const MomentumSniperView: React.FC<MomentumSniperViewProps> = ({
         candidates: SnipeCandidate[];
         updatedAt: string;
       };
-      setCandidates(data.candidates ?? []);
+      const nextList = data.candidates ?? [];
+      if (nextList.length > 0 || !hasDataRef.current || forceRefresh) {
+        setCandidates(nextList);
+        setSelectedMint((prev) => {
+          if (prev && nextList.some((c) => c.mint === prev)) return prev;
+          return nextList[0]?.mint ?? null;
+        });
+      }
       setUpdatedAt(data.updatedAt);
       setError(null);
-      setSelectedMint((prev) => {
-        if (prev && (data.candidates ?? []).some((c) => c.mint === prev)) return prev;
-        return data.candidates?.[0]?.mint ?? null;
-      });
     } catch (err) {
-      if (showSpinner) {
+      if (shouldShowSpinner) {
         setError(err instanceof Error ? err.message : 'Failed to load snipe scanner.');
       }
     } finally {
       inFlightRef.current = false;
-      if (showSpinner) setLoading(false);
+      if (shouldShowSpinner) setLoading(false);
     }
   };
 
   useEffect(() => {
-    void fetchCandidates(true, true);
+    void fetchCandidates(!hasDataRef.current, false);
     if (isAutoRefreshPaused) return;
     const intervalMs = Math.max(3, refreshRateSec) * 1000;
     const interval = window.setInterval(() => {
@@ -162,7 +170,7 @@ export const MomentumSniperView: React.FC<MomentumSniperViewProps> = ({
     }, intervalMs);
     const handleVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
-        void fetchCandidates(false, true);
+        void fetchCandidates(false, false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);

@@ -432,6 +432,15 @@ const MarketTokenRow: React.FC<MarketTokenRowProps> = React.memo(
               );
               const isProfit = pnlPct !== null && pnlPct >= 0;
 
+              const topShare =
+                typeof primaryWhale.sharePct === 'number' && primaryWhale.sharePct > 0
+                  ? primaryWhale.sharePct
+                  : null;
+              const sumShare = list.reduce(
+                (acc, w) => acc + (typeof w.sharePct === 'number' && w.sharePct > 0 ? w.sharePct : 0),
+                0
+              );
+
               return (
                 <div
                   className={compactView ? 'flex items-center gap-1.5' : 'space-y-0.5'}
@@ -439,8 +448,12 @@ const MarketTokenRow: React.FC<MarketTokenRowProps> = React.memo(
                     primaryWhale.avgBuyPriceUsd
                       ? `Whale ${primaryWhale.walletAddress} · Avg Buy ${formatPrice(
                           primaryWhale.avgBuyPriceUsd
-                        )} vs Spot ${formatPrice(token.priceUsd)}`
-                      : `Top Holder ${primaryWhale.walletAddress}`
+                        )} vs Spot ${formatPrice(token.priceUsd)}${
+                          topShare !== null ? ` · ${topShare.toFixed(2)}% supply` : ''
+                        }`
+                      : `Top Holder ${primaryWhale.walletAddress}${
+                          topShare !== null ? ` · ${topShare.toFixed(2)}% supply` : ''
+                        }${sumShare > 0 ? ` · Top ${list.length}: ${sumShare.toFixed(1)}%` : ''}`
                   }
                 >
                 <div className="flex items-center gap-1.5">
@@ -462,6 +475,18 @@ const MarketTokenRow: React.FC<MarketTokenRowProps> = React.memo(
                       )}
                       ({formatCompactSignedPct(pnlPct)})
                     </span>
+                  ) : topShare !== null ? (
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums ${
+                        topShare >= 15
+                          ? 'border-red-500/40 bg-red-500/15 text-red-300'
+                          : topShare >= 5
+                          ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                          : 'border-cyan-500/35 bg-cyan-500/10 text-cyan-200'
+                      }`}
+                    >
+                      {topShare.toFixed(topShare >= 10 ? 1 : 2)}%
+                    </span>
                   ) : (
                     <span className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
                       Hold
@@ -471,7 +496,15 @@ const MarketTokenRow: React.FC<MarketTokenRowProps> = React.memo(
                 {!compactView && (
                   <p className="font-mono text-[10px] text-slate-500 tabular-nums">
                     {primaryWhale.avgBuyPriceUsd
-                      ? `Avg ${formatPrice(primaryWhale.avgBuyPriceUsd)}`
+                      ? `Avg ${formatPrice(primaryWhale.avgBuyPriceUsd)}${
+                          topShare !== null ? ` · ${topShare.toFixed(1)}%` : ''
+                        }`
+                      : sumShare > 0
+                      ? `Top ${list.length}: ${sumShare.toFixed(1)}%${
+                          primaryWhale.holdingUsd > 0
+                            ? ` · ${formatCompactUsd(primaryWhale.holdingUsd)}`
+                            : ''
+                        }`
                       : primaryWhale.holdingUsd > 0
                       ? `${formatCompactUsd(primaryWhale.holdingUsd)} hold`
                       : `${list.length} whale`}
@@ -962,8 +995,8 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
     const snapshot = tokensRef.current;
     if (snapshot.length === 0 || batchWhaleInFlightRef.current) return;
     const pairsList = snapshot
-      .slice(0, 16)
-      .map((t) => `${t.mint}:${t.pairAddress}`)
+      .slice(0, 30)
+      .map((t) => `${t.mint}:${t.pairAddress}:${t.chainId || 'solana'}`)
       .join(',');
     if (!pairsList) return;
     if (!force && pairsList === lastBatchPairsKeyRef.current) return;
@@ -1049,22 +1082,16 @@ export const MarketScannerView: React.FC<MarketScannerViewProps> = React.memo(({
   const aiTrendInitRef = useRef(false);
   useEffect(() => {
     if (tokens.length === 0) return;
-    const cancelIdle = scheduleIdleWork(
-      () => {
-        if (!aiTrendInitRef.current) {
-          aiTrendInitRef.current = true;
-          void refreshAiTrends(false);
-        }
-        void refreshBatchTopWhales(false);
-      },
-      { delayMs: 320, timeoutMs: 1200 }
-    );
-    return cancelIdle;
+    if (!aiTrendInitRef.current) {
+      aiTrendInitRef.current = true;
+      void refreshAiTrends(false);
+    }
+    void refreshBatchTopWhales(false);
   }, [tokens.length, refreshAiTrends, refreshBatchTopWhales]);
 
   useEffect(() => {
     if (isAutoRefreshPaused) return;
-    const intervalMs = Math.max(20, refreshRateSec * 4) * 1000;
+    const intervalMs = Math.max(12, refreshRateSec * 2) * 1000;
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void refreshAiTrends(false);

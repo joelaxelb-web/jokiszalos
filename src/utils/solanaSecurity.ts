@@ -155,3 +155,129 @@ export async function prefetchSolanaRugCheckBatch(
   });
   await Promise.allSettled(workers);
 }
+
+export interface SolanaTopHolder {
+  owner: string;
+  tokenAccount: string;
+  uiAmount: number;
+  pct: number;
+  insider: boolean;
+}
+
+export interface SolanaTopHoldersReport {
+  holders: SolanaTopHolder[];
+  top10ConcentrationPct: number | null;
+  totalSupplyUi: number | null;
+  creator: string | null;
+  mintAuthorityRenounced: boolean | null;
+  freezeAuthorityDisabled: boolean | null;
+}
+
+const fullReportCache = new Map<string, { data: SolanaTopHoldersReport | null; ts: number }>();
+const fullReportInFlight = new Map<string, Promise<SolanaTopHoldersReport | null>>();
+
+export async function fetchSolanaTopHoldersFromRugCheck(
+  mint: string,
+  fetchImpl: typeof fetch = fetch
+): Promise<SolanaTopHoldersReport | null> {
+  const clean = (mint || '').trim();
+  if (!isValidSolanaMint(clean)) return null;
+
+  const now = Date.now();
+  const cached = fullReportCache.get(clean);
+  if (cached) {
+    const ttl = cached.data ? 120_000 : 45_000;
+    if (now - cached.ts < ttl) {
+      return cached.data;
+    }
+  }
+
+  const pending = fullReportInFlight.get(clean);
+  if (pending) return pending;
+
+  const runner = (async (): Promise<SolanaTopHoldersReport | null> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    try {
+      const resp = await fetchImpl(
+        `https://api.rugcheck.xyz/v1/tokens/${encodeURIComponent(clean)}/report`,
+        {
+          headers: { Accept: 'application/json' },
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(timer);
+      if (!resp.ok) {
+        fullReportCache.set(clean, { data: null, ts: Date.now() });
+        return null;
+      }
+      const json = (await resp.json().catch(() => null)) as {
+        creator?: string | null;
+        token?: {
+          supply?: number;
+          decimals?: number;
+          mintAuthority?: string | null;
+          freezeAuthority?: string | null;
+        };
+        topHolders?: Array<{
+          address?: string;
+          owner?: string;
+          uiAmount?: number;
+          pct?: number;
+          insider?: boolean;
+        }>;
+      } | null;
+
+      if (!json || typeof json !== 'object') {
+        fullReportCache.set(clean, { data: null, ts: Date.now() });
+        return null;
+      }
+
+      const holders: SolanaTopHolder[] = [];
+      for (const h of Array.isArray(json.topHolders) ? json.topHolders.slice(0, 15) : []) {
+        const owner = typeof h?.owner === 'string' && h.owner.trim() ? h.owner.trim() : '';
+        const tokenAccount = typeof h?.address === 'string' ? h.address.trim() : '';
+        const uiAmount = Number(h?.uiAmount ?? 0);
+        const pct = Number(h?.pct ?? 0);
+        if (!owner || (!Number.isFinite(uiAmount) && !Number.isFinite(pct))) continue;
+        holders.push({
+          owner,
+          tokenAccount,
+          uiAmount: Number.isFinite(uiAmount) && uiAmount > 0 ? uiAmount : 0,
+          pct: Number.isFinite(pct) && pct > 0 ? Number(Math.min(100, pct).toFixed(3)) : 0,
+          insider: Boolean(h?.insider),
+        });
+      }
+
+      const top10Sum = holders.slice(0, 10).reduce((s, h) => s + (h.pct || 0), 0);
+      const decimals = Number(json.token?.decimals ?? 0);
+      const rawSupply = Number(json.token?.supply ?? 0);
+      const totalSupplyUi =
+        Number.isFinite(rawSupply) && rawSupply > 0 && Number.isFinite(decimals) && decimals >= 0
+          ? rawSupply / Math.pow(10, decimals)
+          : null;
+
+      const report: SolanaTopHoldersReport = {
+        holders,
+        top10ConcentrationPct: holders.length > 0 ? Number(Math.min(100, top10Sum).toFixed(1)) : null,
+        totalSupplyUi,
+        creator: typeof json.creator === 'string' && json.creator.trim() ? json.creator.trim() : null,
+        mintAuthorityRenounced:
+          json.token && 'mintAuthority' in json.token ? json.token.mintAuthority === null : null,
+        freezeAuthorityDisabled:
+          json.token && 'freezeAuthority' in json.token ? json.token.freezeAuthority === null : null,
+      };
+      fullReportCache.set(clean, { data: report, ts: Date.now() });
+      return report;
+    } catch {
+      clearTimeout(timer);
+      fullReportCache.set(clean, { data: null, ts: Date.now() });
+      return null;
+    } finally {
+      fullReportInFlight.delete(clean);
+    }
+  })();
+
+  fullReportInFlight.set(clean, runner);
+  return runner;
+}

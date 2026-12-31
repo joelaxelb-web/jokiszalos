@@ -131,13 +131,19 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
     const pendingRef = useRef(false);
     const remainingRef = useRef(intervalSec);
 
+    const hasDataRef = useRef(false);
+    useEffect(() => {
+      hasDataRef.current = Boolean(data);
+    }, [data]);
+
     const fetchUltraStrict = useCallback(async (forceRefresh = true, silent = false) => {
       if (inFlightRef.current) {
         if (forceRefresh) pendingRef.current = true;
         return;
       }
       inFlightRef.current = true;
-      if (!silent) {
+      const shouldShowSpinner = !silent && !hasDataRef.current;
+      if (shouldShowSpinner) {
         setLoading(true);
         setError(null);
       } else {
@@ -154,7 +160,16 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
           throw new Error(err.error || 'Failed to run Ultra-Strict real-time scan.');
         }
         const json = (await res.json()) as EarlyWhaleEntryResponse;
-        setData(json);
+        setData((prev) => {
+          if (
+            prev &&
+            (prev.newlyReleasedEntries?.length ?? 0) > 0 &&
+            (json.newlyReleasedEntries?.length ?? 0) === 0
+          ) {
+            return { ...json, newlyReleasedEntries: prev.newlyReleasedEntries };
+          }
+          return json;
+        });
         const openCheckChanged = updateOpenSignalsFromLiveCoins(
           json.newlyReleasedEntries ?? [],
           'ultra_strict'
@@ -186,7 +201,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
         remainingRef.current = intervalSec;
         setCountdownSec(intervalSec);
       } catch (err) {
-        if (!silent) {
+        if (shouldShowSpinner) {
           setError(err instanceof Error ? err.message : 'Failed to load Ultra-Strict scan.');
         }
       } finally {
@@ -203,7 +218,7 @@ export const SwingUltraStrictPanel: React.FC<SwingUltraStrictPanelProps> = React
     }, [intervalSec]);
 
     useEffect(() => {
-      void fetchUltraStrict(true, false);
+      void fetchUltraStrict(false, hasDataRef.current);
     }, [fetchUltraStrict]);
 
     useEffect(() => {

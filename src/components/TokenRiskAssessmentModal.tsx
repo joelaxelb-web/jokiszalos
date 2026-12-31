@@ -119,6 +119,50 @@ function formatAgeText(pairCreatedAt?: number): string {
   return `${days}d`;
 }
 
+interface HolderConcentrationMeta {
+  top10ConcentrationPct: number | null;
+  holderCount: number | null;
+  holderSource: 'goplus' | 'rugcheck' | 'solana_rpc' | 'pool_trades' | 'mixed' | null;
+}
+
+interface RiskModalCacheEntry {
+  mintAudit: MintAuditPayload | null;
+  antiRugCandidate: AntiRugAuditCandidate | null;
+  whales: TokenTopWhaleHolder[];
+  holderMeta: HolderConcentrationMeta;
+  ts: number;
+}
+
+const riskModalCache = new Map<string, RiskModalCacheEntry>();
+
+function formatCompactTokenAmt(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return '—';
+  if (value >= 1e9) return `${(value / 1e9).toFixed(2)}B`;
+  if (value >= 1e6) return `${(value / 1e6).toFixed(2)}M`;
+  if (value >= 1e3) return `${(value / 1e3).toFixed(1)}K`;
+  if (value >= 1) return value.toFixed(2);
+  return value.toFixed(4);
+}
+
+function formatHolderSourceLabel(
+  source: HolderConcentrationMeta['holderSource']
+): string {
+  switch (source) {
+    case 'goplus':
+      return 'GoPlus On-Chain';
+    case 'rugcheck':
+      return 'RugCheck On-Chain';
+    case 'solana_rpc':
+      return 'Solana RPC';
+    case 'mixed':
+      return 'On-Chain + Pool';
+    case 'pool_trades':
+      return 'Pool Trades';
+    default:
+      return 'Scanning';
+  }
+}
+
 export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> = ({
   token,
   initialRiskHint,
@@ -129,16 +173,52 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
   onAnalyzeSentiment,
   onToggleWatchlist,
 }) => {
-  const [mintAudit, setMintAudit] = useState<MintAuditPayload | null>(null);
-  const [antiRugCandidate, setAntiRugCandidate] = useState<AntiRugAuditCandidate | null>(null);
-  const [whales, setWhales] = useState<TokenTopWhaleHolder[]>(initialWhales ?? []);
+  const cacheKey = token
+    ? `${getPumpFunChainMeta(token.chainId, token.mint).id}:${token.mint.toLowerCase()}`
+    : '';
+  const cachedEntry = cacheKey ? riskModalCache.get(cacheKey) : undefined;
+
+  const [mintAudit, setMintAudit] = useState<MintAuditPayload | null>(
+    cachedEntry?.mintAudit ?? null
+  );
+  const [antiRugCandidate, setAntiRugCandidate] = useState<AntiRugAuditCandidate | null>(
+    cachedEntry?.antiRugCandidate ?? null
+  );
+  const [whales, setWhales] = useState<TokenTopWhaleHolder[]>(
+    cachedEntry?.whales.length ? cachedEntry.whales : initialWhales ?? []
+  );
+  const [holderMeta, setHolderMeta] = useState<HolderConcentrationMeta>(
+    cachedEntry?.holderMeta ?? {
+      top10ConcentrationPct: null,
+      holderCount: null,
+      holderSource: null,
+    }
+  );
   const [loadingAudit, setLoadingAudit] = useState(false);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
-    setWhales(initialWhales ?? []);
-  }, [token?.mint, initialWhales]);
+    if (!token) return;
+    const hit = riskModalCache.get(
+      `${getPumpFunChainMeta(token.chainId, token.mint).id}:${token.mint.toLowerCase()}`
+    );
+    if (hit) {
+      setMintAudit(hit.mintAudit);
+      setAntiRugCandidate(hit.antiRugCandidate);
+      setWhales(hit.whales.length > 0 ? hit.whales : initialWhales ?? []);
+      setHolderMeta(hit.holderMeta);
+    } else {
+      setMintAudit(null);
+      setAntiRugCandidate(null);
+      setWhales(initialWhales ?? []);
+      setHolderMeta({
+        top10ConcentrationPct: null,
+        holderCount: null,
+        holderSource: null,
+      });
+    }
+  }, [token?.mint, token?.chainId, initialWhales]);
 
   useEffect(() => {
     if (!token) return;
@@ -165,33 +245,30 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
     const { signal } = controller;
     const chainId = getPumpFunChainMeta(token.chainId, token.mint).id;
     const isSolana = chainId === 'solana';
+    const key = `${chainId}:${token.mint.toLowerCase()}`;
+    const existing = riskModalCache.get(key);
+    const isManualRefresh = refreshTick > 0;
 
     setLoadingAudit(true);
     setAuditError(null);
-    setMintAudit(null);
-    setAntiRugCandidate(null);
 
     const runAudits = async () => {
       const whaleParams = new URLSearchParams();
       if (token.pairAddress) whaleParams.set('pairAddress', token.pairAddress);
       if (token.priceUsd > 0) whaleParams.set('priceUsd', String(token.priceUsd));
       if (chainId) whaleParams.set('chain', String(chainId));
+      if (isManualRefresh) whaleParams.set('refresh', '1');
+
+      let nextMintAudit: MintAuditPayload | null = existing?.mintAudit ?? null;
+      let nextAntiRug: AntiRugAuditCandidate | null = existing?.antiRugCandidate ?? null;
+      let nextWhales: TokenTopWhaleHolder[] = existing?.whales ?? initialWhales ?? [];
+      let nextMeta: HolderConcentrationMeta = existing?.holderMeta ?? {
+        top10ConcentrationPct: null,
+        holderCount: null,
+        holderSource: null,
+      };
 
       const tasks: Promise<void>[] = [
-        fetch(`/api/solana/mint-audit/${encodeURIComponent(token.mint)}`, {
-          signal,
-          headers: { Accept: 'application/json' },
-        })
-          .then(async (res) => {
-            if (!res.ok) return;
-            const data = (await res.json()) as MintAuditPayload;
-            if (!signal.aborted && data?.mint) {
-              setMintAudit(data);
-            }
-          })
-          .catch(() => {
-            // Non-blocking fallback to token metrics
-          }),
         fetch(
           `/api/solana/token/${encodeURIComponent(token.mint)}/top-whales?${whaleParams.toString()}`,
           {
@@ -202,17 +279,46 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
           .then(async (res) => {
             if (!res.ok) return;
             const data = (await res.json()) as TokenTopWhalesResponse;
-            if (!signal.aborted && Array.isArray(data?.whales) && data.whales.length > 0) {
+            if (signal.aborted) return;
+            if (Array.isArray(data?.whales) && data.whales.length > 0) {
+              nextWhales = data.whales;
               setWhales(data.whales);
             }
+            nextMeta = {
+              top10ConcentrationPct:
+                typeof data?.top10ConcentrationPct === 'number'
+                  ? data.top10ConcentrationPct
+                  : nextMeta.top10ConcentrationPct,
+              holderCount:
+                typeof data?.holderCount === 'number'
+                  ? data.holderCount
+                  : nextMeta.holderCount,
+              holderSource: data?.holderSource ?? nextMeta.holderSource,
+            };
+            setHolderMeta(nextMeta);
           })
           .catch(() => {
-            // Keep initialWhales if lookup fails
+            // Keep existing/initialWhales on transient lookup failure
           }),
       ];
 
       if (isSolana) {
         tasks.push(
+          fetch(`/api/solana/mint-audit/${encodeURIComponent(token.mint)}`, {
+            signal,
+            headers: { Accept: 'application/json' },
+          })
+            .then(async (res) => {
+              if (!res.ok) return;
+              const data = (await res.json()) as MintAuditPayload;
+              if (!signal.aborted && data?.mint) {
+                nextMintAudit = data;
+                setMintAudit(data);
+              }
+            })
+            .catch(() => {
+              // Non-blocking fallback to token metrics
+            }),
           fetch(`/api/solana/antirug-inspect/${encodeURIComponent(token.mint)}`, {
             signal,
             headers: { Accept: 'application/json' },
@@ -221,6 +327,7 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
               if (!res.ok) return;
               const data = (await res.json()) as { candidate?: AntiRugAuditCandidate };
               if (!signal.aborted && data?.candidate) {
+                nextAntiRug = data.candidate;
                 setAntiRugCandidate(data.candidate);
               }
             })
@@ -232,6 +339,15 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
 
       try {
         await Promise.allSettled(tasks);
+        if (!signal.aborted) {
+          riskModalCache.set(key, {
+            mintAudit: nextMintAudit,
+            antiRugCandidate: nextAntiRug,
+            whales: nextWhales,
+            holderMeta: nextMeta,
+            ts: Date.now(),
+          });
+        }
       } catch (err) {
         if (!signal.aborted) {
           setAuditError(
@@ -375,7 +491,9 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
         ? Math.min(100, (totalTrackedWhaleUsd / mcap) * 100)
         : null;
     const top10Pct =
-      typeof antiRugCandidate?.top10HoldersPct === 'number'
+      typeof holderMeta.top10ConcentrationPct === 'number'
+        ? holderMeta.top10ConcentrationPct
+        : typeof antiRugCandidate?.top10HoldersPct === 'number'
         ? antiRugCandidate.top10HoldersPct
         : derivedTopWhalePct;
 
@@ -465,7 +583,7 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
       mcap,
       liq,
     };
-  }, [token, antiRugCandidate, mintAudit, whales, initialRiskHint]);
+  }, [token, antiRugCandidate, mintAudit, whales, holderMeta, initialRiskHint]);
 
   if (!token || !assessment) return null;
 
@@ -744,21 +862,38 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
 
           {/* Holder / Top Whale Concentration Table */}
           <div className="rounded-xl border border-slate-800 bg-[#0B1220] overflow-hidden">
-            <div className="flex items-center justify-between border-b border-slate-800 px-3.5 py-2.5">
-              <h3 className="text-xs font-semibold text-slate-100">
-                Top Wallet &amp; Pool Whale Concentration
-              </h3>
-              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                {loadingAudit && whales.length === 0
-                  ? 'Scanning holders...'
-                  : `${whales.length} tracked wallets`}
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-xs font-semibold text-slate-100">
+                  Top Wallet &amp; Pool Whale Concentration
+                </h3>
+                {holderMeta.holderSource && (
+                  <span className="rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                    {formatHolderSourceLabel(holderMeta.holderSource)}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5 font-mono text-[11px] text-slate-400 tabular-nums">
+                {assessment.top10Pct !== null && (
+                  <span className="text-slate-200">
+                    Top-10: <strong className={assessment.top10Pct >= 55 ? 'text-rose-300' : assessment.top10Pct >= 35 ? 'text-amber-300' : 'text-[#2DE2B1]'}>{assessment.top10Pct.toFixed(1)}%</strong>
+                  </span>
+                )}
+                {typeof holderMeta.holderCount === 'number' && holderMeta.holderCount > 0 && (
+                  <span>{holderMeta.holderCount.toLocaleString('en-US')} holders</span>
+                )}
+                <span>
+                  {loadingAudit && whales.length === 0
+                    ? 'Scanning holders...'
+                    : `${whales.length} wallets`}
+                </span>
+              </div>
             </div>
 
             {whales.length === 0 ? (
               <div className="px-4 py-5 text-center text-xs text-slate-400">
                 {loadingAudit
-                  ? 'Fetching top whale data and on-chain holder concentration...'
+                  ? 'Scanning on-chain holders and pool whale concentration...'
                   : 'No dedicated top holder snapshot recorded for this pool yet.'}
               </div>
             ) : (
@@ -768,33 +903,75 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
                     <tr className="border-b border-slate-800 text-[11px] font-medium text-slate-400">
                       <th className="px-3.5 py-2">Wallet</th>
                       <th className="px-3 py-2 text-right">Holding Value</th>
-                      <th className="px-3 py-2 text-right">Est. MCap Share</th>
+                      <th className="px-3 py-2 text-right">Concentration %</th>
                       <th className="px-3 py-2 text-right">Avg Buy / PnL</th>
                       <th className="px-3.5 py-2 text-right">Explorer</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70 font-mono tabular-nums">
-                    {whales.slice(0, 6).map((w) => {
+                    {whales.slice(0, 10).map((w, idx) => {
                       const sharePct =
-                        assessment.mcap > 0 && w.holdingUsd > 0
-                          ? (w.holdingUsd / assessment.mcap) * 100
+                        typeof w.sharePct === 'number' && Number.isFinite(w.sharePct)
+                          ? w.sharePct
+                          : assessment.mcap > 0 && w.holdingUsd > 0
+                          ? Math.min(100, (w.holdingUsd / assessment.mcap) * 100)
                           : null;
                       const pnlPct =
                         w.avgBuyPriceUsd && w.avgBuyPriceUsd > 0 && token.priceUsd > 0
                           ? ((token.priceUsd - w.avgBuyPriceUsd) / w.avgBuyPriceUsd) * 100
                           : null;
                       return (
-                        <tr key={w.walletAddress} className="hover:bg-slate-800/35">
-                          <td className="px-3.5 py-2 text-slate-200">
-                            {shortenAddress(w.walletAddress, 5)}
+                        <tr key={`${w.walletAddress}-${idx}`} className="hover:bg-slate-800/35">
+                          <td className="px-3.5 py-2 text-slate-200 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[10px] text-slate-500 w-4">#{idx + 1}</span>
+                              <span>{shortenAddress(w.walletAddress, 5)}</span>
+                              {w.tag && (
+                                <span
+                                  className={`rounded border px-1 py-0.5 text-[9px] font-semibold ${
+                                    w.isInsider || w.isCreator
+                                      ? 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                                      : w.isLocked
+                                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                                      : 'border-slate-700 bg-slate-800 text-slate-300'
+                                  }`}
+                                >
+                                  {w.tag}
+                                </span>
+                              )}
+                            </div>
                           </td>
-                          <td className="px-3 py-2 text-right text-slate-100">
-                            {w.holdingUsd > 0 ? formatCompactUsd(w.holdingUsd) : '—'}
+                          <td className="px-3 py-2 text-right text-slate-100 whitespace-nowrap">
+                            {w.holdingUsd > 0
+                              ? formatCompactUsd(w.holdingUsd)
+                              : w.holdingTokens > 0
+                              ? formatCompactTokenAmt(w.holdingTokens)
+                              : '—'}
                           </td>
-                          <td className="px-3 py-2 text-right text-slate-300">
-                            {sharePct !== null ? `${Math.min(100, sharePct).toFixed(2)}%` : '—'}
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
+                            {sharePct !== null ? (
+                              <div className="inline-flex items-center gap-2 justify-end">
+                                <div className="hidden sm:block h-1.5 w-14 overflow-hidden rounded-full bg-slate-800">
+                                  <div
+                                    className={`h-full transition-all duration-300 ${
+                                      sharePct >= 15
+                                        ? 'bg-rose-400'
+                                        : sharePct >= 6
+                                        ? 'bg-amber-400'
+                                        : 'bg-[#2DE2B1]'
+                                    }`}
+                                    style={{ width: `${Math.max(4, Math.min(100, sharePct * 2))}%` }}
+                                  />
+                                </div>
+                                <span className="text-slate-200 min-w-[46px]">
+                                  {Math.min(100, sharePct).toFixed(2)}%
+                                </span>
+                              </div>
+                            ) : (
+                              <span className="text-slate-500">—</span>
+                            )}
                           </td>
-                          <td className="px-3 py-2 text-right">
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
                             {w.avgBuyPriceUsd ? (
                               <span>
                                 <span className="text-slate-300">
@@ -810,13 +987,15 @@ export const TokenRiskAssessmentModal: React.FC<TokenRiskAssessmentModalProps> =
                                   </span>
                                 )}
                               </span>
-                            ) : (
-                              <span className="text-slate-500">
+                            ) : w.totalBoughtUsd > 0 ? (
+                              <span className="text-slate-400">
                                 Buy {formatCompactUsd(w.totalBoughtUsd)}
                               </span>
+                            ) : (
+                              <span className="text-slate-500">On-chain</span>
                             )}
                           </td>
-                          <td className="px-3.5 py-2 text-right">
+                          <td className="px-3.5 py-2 text-right whitespace-nowrap">
                             <a
                               href={buildChainExplorerAccountUrl(
                                 w.walletAddress,

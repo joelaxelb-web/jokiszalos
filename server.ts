@@ -17,6 +17,7 @@ import {
 } from './src/utils/evmSecurity.ts';
 import {
   fetchSolanaRugCheckSecurity,
+  fetchSolanaTopHoldersFromRugCheck,
   prefetchSolanaRugCheckBatch,
   type SolanaRugCheckResult,
 } from './src/utils/solanaSecurity.ts';
@@ -12123,22 +12124,31 @@ Return structured JSON output in English.
     avgBuyPriceUsd: number | null;
     totalBoughtUsd: number;
     totalBoughtTokens: number;
+    sharePct?: number | null;
+    tag?: string;
+    isContract?: boolean;
+    isLocked?: boolean;
+    isInsider?: boolean;
+    isCreator?: boolean;
     source: 'onchain_tx' | 'pool_trades' | 'holder_snapshot';
     lastTradeAt?: string;
   }
 
-  const tokenTopWhalesCache = new Map<
-    string,
-    {
-      mint: string;
-      pairAddress?: string;
-      currentPriceUsd: number;
-      whales: StoredTokenTopWhaleHolder[];
-      fetchedAt: string;
-      timestamp: number;
-    }
-  >();
-  const tokenTopWhalesInFlight = new Map<string, Promise<StoredTokenTopWhaleHolder[]>>();
+  interface StoredTokenTopWhalesCacheEntry {
+    mint: string;
+    pairAddress?: string;
+    chainId?: string;
+    currentPriceUsd: number;
+    top10ConcentrationPct: number | null;
+    holderCount: number | null;
+    holderSource: 'goplus' | 'rugcheck' | 'solana_rpc' | 'pool_trades' | 'mixed';
+    whales: StoredTokenTopWhaleHolder[];
+    fetchedAt: string;
+    timestamp: number;
+  }
+
+  const tokenTopWhalesCache = new Map<string, StoredTokenTopWhalesCacheEntry>();
+  const tokenTopWhalesInFlight = new Map<string, Promise<StoredTokenTopWhalesCacheEntry>>();
 
   async function inspectWalletMintAvgBuyOnChain(
     walletAddress: string,
@@ -12261,16 +12271,24 @@ Return structured JSON output in English.
   async function fetchTokenTopWhalesWithAvgCost(
     mint: string,
     pairAddress?: string,
-    options?: { fastBatchOnly?: boolean; currentPriceHint?: number }
+    options?: { fastBatchOnly?: boolean; currentPriceHint?: number; chainIdHint?: string; forceRefresh?: boolean }
   ): Promise<{
     whales: StoredTokenTopWhaleHolder[];
     currentPriceUsd: number;
+    chainId?: string;
+    top10ConcentrationPct: number | null;
+    holderCount: number | null;
+    holderSource: 'goplus' | 'rugcheck' | 'solana_rpc' | 'pool_trades' | 'mixed';
     cached: boolean;
   }> {
-    const cacheKey = `${mint}:${pairAddress ?? ''}`;
+    const cleanChainHint = options?.chainIdHint?.trim().toLowerCase() || undefined;
+    const isSolMint = Boolean(isValidSolanaPublicKey(mint));
+    const isEvmMint = Boolean(isValidEvmAddress(mint));
+    const cacheKey = `${cleanChainHint ?? (isSolMint ? 'solana' : 'any')}:${mint.toLowerCase()}:${pairAddress ?? ''}`;
     const cached = tokenTopWhalesCache.get(cacheKey);
-    const cacheTtlMs = cached && cached.whales.length > 0 ? 60_000 : 5_000;
+    const cacheTtlMs = cached && cached.whales.length > 0 ? 60_000 : 8_000;
     if (
+      !options?.forceRefresh &&
       cached &&
       Date.now() - cached.timestamp < cacheTtlMs &&
       (cached.whales.length > 0 || options?.fastBatchOnly)
@@ -12278,29 +12296,35 @@ Return structured JSON output in English.
       return {
         whales: cached.whales,
         currentPriceUsd: cached.currentPriceUsd,
+        chainId: cached.chainId,
+        top10ConcentrationPct: cached.top10ConcentrationPct,
+        holderCount: cached.holderCount,
+        holderSource: cached.holderSource,
         cached: true,
       };
     }
 
     const existingFlight = tokenTopWhalesInFlight.get(cacheKey);
     if (existingFlight) {
-      const list = await existingFlight;
+      const entry = await existingFlight;
       return {
-        whales: list,
-        currentPriceUsd: options?.currentPriceHint ?? 0,
+        whales: entry.whales,
+        currentPriceUsd: entry.currentPriceUsd || options?.currentPriceHint || 0,
+        chainId: entry.chainId,
+        top10ConcentrationPct: entry.top10ConcentrationPct,
+        holderCount: entry.holderCount,
+        holderSource: entry.holderSource,
         cached: true,
       };
     }
 
-    const runner = (async (): Promise<StoredTokenTopWhaleHolder[]> => {
+    const runner = (async (): Promise<StoredTokenTopWhalesCacheEntry> => {
       let currentPriceUsd = options?.currentPriceHint ?? 0;
       let resolvedPair = pairAddress;
-      const isSolMint = Boolean(isValidSolanaPublicKey(mint));
-      let resolvedChainId: string | undefined = resolvedPair
-        ? pairChainCache.get(resolvedPair.toLowerCase())
-        : isSolMint
-        ? 'solana'
-        : undefined;
+      let resolvedChainId: string | undefined =
+        cleanChainHint ||
+        (resolvedPair ? pairChainCache.get(resolvedPair.toLowerCase()) : undefined) ||
+        (isSolMint ? 'solana' : undefined);
 
       if (!resolvedPair || currentPriceUsd <= 0 || !resolvedChainId) {
         try {
@@ -12308,19 +12332,43 @@ Return structured JSON output in English.
             ? await fetchDexPairsByMints([mint, SOL_MINT])
             : await fetchDexPairsByAnyMints([mint]);
           const bestMap = selectBestPairPerMint(pairs, PUMPFUN_SUPPORTED_CHAINS);
-          const tokPair = bestMap.get(mint);
+          const tokPair =
+            bestMap.get(mint) ??
+            Array.from(bestMap.values()).find(
+              (p) => p.baseToken?.address?.toLowerCase() === mint.toLowerCase()
+            );
           if (tokPair) {
             resolvedPair = resolvedPair || tokPair.pairAddress;
             currentPriceUsd = Number(tokPair.priceUsd ?? 0) || currentPriceUsd;
-            resolvedChainId = (tokPair.chainId ?? resolvedChainId ?? 'solana').toLowerCase();
+            resolvedChainId = (tokPair.chainId ?? resolvedChainId ?? (isSolMint ? 'solana' : 'ethereum')).toLowerCase();
             if (tokPair.pairAddress && tokPair.chainId) {
               pairChainCache.set(tokPair.pairAddress.toLowerCase(), tokPair.chainId.toLowerCase());
             }
           }
         } catch {
-          // Use hint
+          // Use hints
         }
       }
+
+      const evmChainId = !isSolMint && isEvmMint && resolvedChainId && getGoPlusChainId(resolvedChainId)
+        ? resolvedChainId
+        : undefined;
+
+      // Run pool trades + real multi-chain holder discovery IN PARALLEL (zero waterfall delay)
+      const [tradesRes, evmSec, rugReport] = await Promise.all([
+        resolvedPair
+          ? fetchPoolTradesResilient(resolvedPair, 0, 25_000, resolvedChainId).catch(() => ({
+              trades: [] as GeckoTradeItem[],
+              cached: false,
+            }))
+          : Promise.resolve({ trades: [] as GeckoTradeItem[], cached: false }),
+        evmChainId
+          ? fetchEvmTokenSecurity(evmChainId, mint).catch(() => null)
+          : Promise.resolve(null),
+        isSolMint && mint !== SOL_MINT
+          ? fetchSolanaTopHoldersFromRugCheck(mint).catch(() => null)
+          : Promise.resolve(null),
+      ]);
 
       const poolBuyStats = new Map<
         string,
@@ -12332,63 +12380,151 @@ Return structured JSON output in English.
         }
       >();
 
-      if (resolvedPair) {
-        try {
-          const { trades } = await fetchPoolTradesResilient(
-            resolvedPair,
-            0,
-            25_000,
-            resolvedChainId
-          );
-          for (const item of trades) {
-            const attr = item.attributes;
-            if (!attr?.tx_from_address) continue;
-            const wallet = attr.tx_from_address;
-            const usdVal = Number(attr.volume_in_usd ?? 0) || 0;
-            const toAmt = Number(attr.to_token_amount ?? 0) || 0;
-            const fromAmt = Number(attr.from_token_amount ?? 0) || 0;
-            const priceUsdAttr =
-              Number(attr.price_to_in_usd ?? attr.price_from_in_usd ?? 0) || currentPriceUsd;
+      for (const item of tradesRes.trades) {
+        const attr = item.attributes;
+        if (!attr?.tx_from_address) continue;
+        const wallet = attr.tx_from_address;
+        const walletKey = isEvmMint ? wallet.toLowerCase() : wallet;
+        const usdVal = Number(attr.volume_in_usd ?? 0) || 0;
+        const toAmt = Number(attr.to_token_amount ?? 0) || 0;
+        const fromAmt = Number(attr.from_token_amount ?? 0) || 0;
+        const priceUsdAttr =
+          Number(attr.price_to_in_usd ?? attr.price_from_in_usd ?? 0) || currentPriceUsd;
 
-            const stat = poolBuyStats.get(wallet) ?? {
-              totalBoughtUsd: 0,
-              totalBoughtTokens: 0,
-              totalSoldTokens: 0,
-              lastTradeAt: attr.block_timestamp,
-            };
+        const stat = poolBuyStats.get(walletKey) ?? {
+          totalBoughtUsd: 0,
+          totalBoughtTokens: 0,
+          totalSoldTokens: 0,
+          lastTradeAt: attr.block_timestamp,
+        };
 
-            if (attr.kind === 'buy') {
-              const estTok =
-                toAmt > 0 ? toAmt : priceUsdAttr > 0 && usdVal > 0 ? usdVal / priceUsdAttr : 0;
-              if (usdVal > 0 && estTok > 0) {
-                stat.totalBoughtUsd += usdVal;
-                stat.totalBoughtTokens += estTok;
-              }
-            } else if (attr.kind === 'sell') {
-              const estTok =
-                fromAmt > 0 ? fromAmt : priceUsdAttr > 0 && usdVal > 0 ? usdVal / priceUsdAttr : 0;
-              stat.totalSoldTokens += estTok;
-            }
-
-            if (attr.block_timestamp && (!stat.lastTradeAt || attr.block_timestamp > stat.lastTradeAt)) {
-              stat.lastTradeAt = attr.block_timestamp;
-            }
-            poolBuyStats.set(wallet, stat);
+        if (attr.kind === 'buy') {
+          const estTok =
+            toAmt > 0 ? toAmt : priceUsdAttr > 0 && usdVal > 0 ? usdVal / priceUsdAttr : 0;
+          if (usdVal > 0 && estTok > 0) {
+            stat.totalBoughtUsd += usdVal;
+            stat.totalBoughtTokens += estTok;
           }
-        } catch {
-          // Proceed with RPC top holders
+        } else if (attr.kind === 'sell') {
+          const estTok =
+            fromAmt > 0 ? fromAmt : priceUsdAttr > 0 && usdVal > 0 ? usdVal / priceUsdAttr : 0;
+          stat.totalSoldTokens += estTok;
+        }
+
+        if (attr.block_timestamp && (!stat.lastTradeAt || attr.block_timestamp > stat.lastTradeAt)) {
+          stat.lastTradeAt = attr.block_timestamp;
+        }
+        poolBuyStats.set(walletKey, stat);
+      }
+
+      const mergedList: StoredTokenTopWhaleHolder[] = [];
+      const seenWallets = new Set<string>();
+      let top10ConcentrationPct: number | null = null;
+      let holderCount: number | null = null;
+      let holderSource: StoredTokenTopWhalesCacheEntry['holderSource'] = 'pool_trades';
+
+      // A. EVM chains: real top holders from GoPlus (address, exact balance, exact % share, contract/locked/tag)
+      if (evmSec) {
+        holderCount = evmSec.holderCount;
+        top10ConcentrationPct = evmSec.top10HoldersPct;
+        const creatorLower = evmSec.creatorAddress?.toLowerCase();
+        const pairLower = resolvedPair?.toLowerCase();
+        if (evmSec.topHolders.length > 0) {
+          holderSource = 'goplus';
+          for (const h of evmSec.topHolders.slice(0, 12)) {
+            const addrLower = h.address.toLowerCase();
+            if (seenWallets.has(addrLower)) continue;
+            seenWallets.add(addrLower);
+            const poolStat = poolBuyStats.get(addrLower);
+            const avgBuyPriceUsd =
+              poolStat && poolStat.totalBoughtTokens > 0 && poolStat.totalBoughtUsd > 0
+                ? poolStat.totalBoughtUsd / poolStat.totalBoughtTokens
+                : null;
+            const holdingUsd =
+              currentPriceUsd > 0 && h.balance > 0 ? Number((h.balance * currentPriceUsd).toFixed(2)) : 0;
+            const isPool = Boolean(pairLower && addrLower === pairLower);
+            const isCreator = Boolean(creatorLower && addrLower === creatorLower);
+            const tag = h.tag || (isPool ? 'LP Pool' : isCreator ? 'Creator' : h.isLocked ? 'Locked' : h.isContract ? 'Contract' : undefined);
+            mergedList.push({
+              walletAddress: h.address,
+              holdingTokens: h.balance,
+              holdingUsd,
+              avgBuyPriceUsd,
+              totalBoughtUsd: Number((poolStat?.totalBoughtUsd ?? 0).toFixed(2)),
+              totalBoughtTokens: poolStat?.totalBoughtTokens ?? 0,
+              sharePct: h.pct,
+              tag,
+              isContract: h.isContract || isPool,
+              isLocked: h.isLocked,
+              isCreator,
+              source: poolStat ? 'pool_trades' : 'holder_snapshot',
+              lastTradeAt: poolStat?.lastTradeAt,
+            });
+          }
         }
       }
 
-      const holderBalances = new Map<string, number>();
-      if (!options?.fastBatchOnly && isSolMint && mint !== SOL_MINT) {
+      // B. Solana: real top holders from RugCheck full report (owner, balance, exact % share, insider)
+      if (isSolMint && rugReport && rugReport.holders.length > 0) {
+        holderSource = 'rugcheck';
+        top10ConcentrationPct = rugReport.top10ConcentrationPct;
+        const creatorAddr = rugReport.creator;
+        for (const h of rugReport.holders.slice(0, 12)) {
+          const owner = h.owner;
+          if (!owner || seenWallets.has(owner)) continue;
+          seenWallets.add(owner);
+          const poolStat = poolBuyStats.get(owner);
+          const avgBuyPriceUsd =
+            poolStat && poolStat.totalBoughtTokens > 0 && poolStat.totalBoughtUsd > 0
+              ? poolStat.totalBoughtUsd / poolStat.totalBoughtTokens
+              : null;
+          const isPool = Boolean(
+            (resolvedPair && owner === resolvedPair) ||
+              owner === '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1'
+          );
+          const isCreator = Boolean(creatorAddr && owner === creatorAddr);
+          const tag = isPool
+            ? 'LP Pool'
+            : isCreator
+            ? 'Creator'
+            : h.insider
+            ? 'Insider'
+            : undefined;
+          const holdingUsd =
+            currentPriceUsd > 0 && h.uiAmount > 0 ? Number((h.uiAmount * currentPriceUsd).toFixed(2)) : 0;
+          mergedList.push({
+            walletAddress: owner,
+            holdingTokens: h.uiAmount,
+            holdingUsd,
+            avgBuyPriceUsd,
+            totalBoughtUsd: Number((poolStat?.totalBoughtUsd ?? 0).toFixed(2)),
+            totalBoughtTokens: poolStat?.totalBoughtTokens ?? 0,
+            sharePct: h.pct,
+            tag,
+            isContract: isPool,
+            isInsider: h.insider,
+            isCreator,
+            source: poolStat ? 'pool_trades' : 'holder_snapshot',
+            lastTradeAt: poolStat?.lastTradeAt,
+          });
+        }
+      }
+
+      // C. Solana RPC fallback if RugCheck returned no holders (skip during fastBatchOnly to keep batch instant)
+      if (mergedList.length === 0 && !options?.fastBatchOnly && isSolMint && mint !== SOL_MINT) {
         try {
-          const largest = await callSolanaRpc<{
-            value: Array<{ address: string; uiAmount: number | null }>;
-          }>('getTokenLargestAccounts', [mint, { commitment: 'confirmed' }]).catch(() => null);
+          const [largest, supplyRes] = await Promise.all([
+            callSolanaRpc<{
+              value: Array<{ address: string; uiAmount: number | null }>;
+            }>('getTokenLargestAccounts', [mint, { commitment: 'confirmed' }]).catch(() => null),
+            callSolanaRpc<{
+              value?: { uiAmount: number | null };
+            }>('getTokenSupply', [mint, { commitment: 'confirmed' }]).catch(() => null),
+          ]);
+          const totalSupplyUi = Number(supplyRes?.result?.value?.uiAmount ?? 0) || 0;
           const tokenAcctAddrs = (largest?.result?.value ?? [])
             .filter((x) => (x.uiAmount ?? 0) > 0)
-            .slice(0, 10)
+            .slice(0, 12)
             .map((x) => x.address);
 
           if (tokenAcctAddrs.length > 0) {
@@ -12405,6 +12541,7 @@ Return structured JSON output in English.
               } | null>;
             }>('getMultipleAccounts', [tokenAcctAddrs, { encoding: 'jsonParsed' }]).catch(() => null);
 
+            const holderBalances = new Map<string, number>();
             for (const acc of multi?.result?.value ?? []) {
               const owner = acc?.data?.parsed?.info?.owner;
               const uiAmt = Number(acc?.data?.parsed?.info?.tokenAmount?.uiAmount ?? 0) || 0;
@@ -12412,82 +12549,59 @@ Return structured JSON output in English.
                 owner &&
                 uiAmt > 0 &&
                 owner !== resolvedPair &&
-                owner !== '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1' // Raydium V4 Authority
+                owner !== '5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1'
               ) {
                 holderBalances.set(owner, (holderBalances.get(owner) ?? 0) + uiAmt);
               }
             }
+
+            if (holderBalances.size > 0) {
+              holderSource = 'solana_rpc';
+              let top10PctSum = 0;
+              let idx = 0;
+              const sorted = Array.from(holderBalances.entries()).sort((a, b) => b[1] - a[1]).slice(0, 10);
+              for (const [walletAddress, holdingTokens] of sorted) {
+                seenWallets.add(walletAddress);
+                const poolStat = poolBuyStats.get(walletAddress);
+                const avgBuyPriceUsd =
+                  poolStat && poolStat.totalBoughtTokens > 0 && poolStat.totalBoughtUsd > 0
+                    ? poolStat.totalBoughtUsd / poolStat.totalBoughtTokens
+                    : null;
+                const sharePct =
+                  totalSupplyUi > 0 ? Number(Math.min(100, (holdingTokens / totalSupplyUi) * 100).toFixed(3)) : null;
+                if (sharePct !== null && idx < 10) top10PctSum += sharePct;
+                idx += 1;
+                mergedList.push({
+                  walletAddress,
+                  holdingTokens,
+                  holdingUsd: currentPriceUsd > 0 ? Number((holdingTokens * currentPriceUsd).toFixed(2)) : 0,
+                  avgBuyPriceUsd,
+                  totalBoughtUsd: Number((poolStat?.totalBoughtUsd ?? 0).toFixed(2)),
+                  totalBoughtTokens: poolStat?.totalBoughtTokens ?? 0,
+                  sharePct,
+                  source: poolStat ? 'pool_trades' : 'holder_snapshot',
+                  lastTradeAt: poolStat?.lastTradeAt,
+                });
+              }
+              if (totalSupplyUi > 0 && idx > 0) {
+                top10ConcentrationPct = Number(Math.min(100, top10PctSum).toFixed(1));
+              }
+            }
           }
         } catch {
-          // Use pool trader net holdings when RPC holder lookup throttles
+          // Proceed with pool trader net holdings
         }
       }
 
-      const mergedList: StoredTokenTopWhaleHolder[] = [];
-      const seenWallets = new Set<string>();
-
-      // 1. Add top on-chain holders matched against pool trades (or on-chain tx cost basis)
-      const onchainHoldersSorted = Array.from(holderBalances.entries())
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 6);
-
-      let solPriceUsd = 0;
-      if (!options?.fastBatchOnly && onchainHoldersSorted.length > 0) {
-        const solPair = selectBestPairPerMint(
-          await fetchDexPairsByMints([SOL_MINT]).catch(() => [] as DexPairRaw[])
-        ).get(SOL_MINT);
-        solPriceUsd = Number(solPair?.priceUsd ?? 0) || 0;
-      }
-
-      let onchainInspections = 0;
-      for (const [walletAddress, holdingTokens] of onchainHoldersSorted) {
-        seenWallets.add(walletAddress);
-        const poolStat = poolBuyStats.get(walletAddress);
-        let avgBuyPriceUsd: number | null =
-          poolStat && poolStat.totalBoughtTokens > 0 && poolStat.totalBoughtUsd > 0
-            ? poolStat.totalBoughtUsd / poolStat.totalBoughtTokens
-            : null;
-        let totalBoughtUsd = poolStat?.totalBoughtUsd ?? 0;
-        let totalBoughtTokens = poolStat?.totalBoughtTokens ?? 0;
-        let lastTradeAt = poolStat?.lastTradeAt;
-        let source: StoredTokenTopWhaleHolder['source'] = poolStat ? 'pool_trades' : 'holder_snapshot';
-
-        if (!avgBuyPriceUsd && !options?.fastBatchOnly && onchainInspections < 3) {
-          onchainInspections += 1;
-          const onchainCost = await inspectWalletMintAvgBuyOnChain(
-            walletAddress,
-            mint,
-            solPriceUsd
-          );
-          if (onchainCost.avgBuyPriceUsd && onchainCost.avgBuyPriceUsd > 0) {
-            avgBuyPriceUsd = onchainCost.avgBuyPriceUsd;
-            totalBoughtUsd = onchainCost.totalBoughtUsd;
-            totalBoughtTokens = onchainCost.totalBoughtTokens;
-            lastTradeAt = onchainCost.lastTradeAt ?? lastTradeAt;
-            source = 'onchain_tx';
-          }
-        }
-
-        if (avgBuyPriceUsd !== null && avgBuyPriceUsd > 0) {
-          mergedList.push({
-            walletAddress,
-            holdingTokens,
-            holdingUsd: Number((holdingTokens * currentPriceUsd).toFixed(2)),
-            avgBuyPriceUsd,
-            totalBoughtUsd: Number(totalBoughtUsd.toFixed(2)),
-            totalBoughtTokens,
-            source,
-            lastTradeAt,
-          });
-        }
-      }
-
-      // 2. Include top active pool whale buyers (holding net bought tokens)
+      // D. Augment with top active pool whale buyers (gives exact buy cost / PnL & fills when holder snapshot is sparse)
       const poolBuyersSorted = Array.from(poolBuyStats.entries())
         .filter(([w, s]) => !seenWallets.has(w) && s.totalBoughtTokens > 0 && s.totalBoughtUsd >= 20)
         .sort((a, b) => b[1].totalBoughtUsd - a[1].totalBoughtUsd)
-        .slice(0, 8);
+        .slice(0, 6);
 
+      if (poolBuyersSorted.length > 0 && mergedList.length > 0 && holderSource !== 'pool_trades') {
+        holderSource = 'mixed';
+      }
       for (const [walletAddress, s] of poolBuyersSorted) {
         const netTokens = Math.max(0, s.totalBoughtTokens - s.totalSoldTokens);
         const effectiveTokens = netTokens > 0 ? netTokens : s.totalBoughtTokens * 0.35;
@@ -12496,36 +12610,55 @@ Return structured JSON output in English.
         mergedList.push({
           walletAddress,
           holdingTokens: effectiveTokens,
-          holdingUsd: Number((effectiveTokens * currentPriceUsd).toFixed(2)),
+          holdingUsd: currentPriceUsd > 0 ? Number((effectiveTokens * currentPriceUsd).toFixed(2)) : 0,
           avgBuyPriceUsd,
           totalBoughtUsd: Number(s.totalBoughtUsd.toFixed(2)),
           totalBoughtTokens: s.totalBoughtTokens,
+          sharePct: null,
           source: 'pool_trades',
           lastTradeAt: s.lastTradeAt,
         });
       }
 
-      mergedList.sort((a, b) => b.holdingUsd - a.holdingUsd || b.totalBoughtUsd - a.totalBoughtUsd);
-      const finalWhales = mergedList.slice(0, 6);
+      // Sort by exact supply share % first when available, else USD holding value
+      mergedList.sort((a, b) => {
+        const aShare = typeof a.sharePct === 'number' ? a.sharePct : -1;
+        const bShare = typeof b.sharePct === 'number' ? b.sharePct : -1;
+        if (aShare !== bShare && (aShare >= 0 || bShare >= 0)) return bShare - aShare;
+        return b.holdingUsd - a.holdingUsd || b.totalBoughtUsd - a.totalBoughtUsd;
+      });
 
-      tokenTopWhalesCache.set(cacheKey, {
+      const finalWhales = mergedList.slice(0, 10);
+      const entry: StoredTokenTopWhalesCacheEntry = {
         mint,
         pairAddress: resolvedPair,
+        chainId: resolvedChainId,
         currentPriceUsd,
+        top10ConcentrationPct,
+        holderCount,
+        holderSource,
         whales: finalWhales,
         fetchedAt: new Date().toISOString(),
         timestamp: Date.now(),
-      });
+      };
 
-      return finalWhales;
+      if (finalWhales.length > 0 || !cached || cached.whales.length === 0) {
+        tokenTopWhalesCache.set(cacheKey, entry);
+      }
+
+      return finalWhales.length === 0 && cached && cached.whales.length > 0 ? cached : entry;
     })();
 
     tokenTopWhalesInFlight.set(cacheKey, runner);
     try {
-      const list = await runner;
+      const entry = await runner;
       return {
-        whales: list,
-        currentPriceUsd: options?.currentPriceHint ?? 0,
+        whales: entry.whales,
+        currentPriceUsd: entry.currentPriceUsd,
+        chainId: entry.chainId,
+        top10ConcentrationPct: entry.top10ConcentrationPct,
+        holderCount: entry.holderCount,
+        holderSource: entry.holderSource,
         cached: false,
       };
     } finally {
@@ -12536,6 +12669,8 @@ Return structured JSON output in English.
   app.get('/api/solana/token/:mint/top-whales', async (req, res) => {
     const mint = req.params.mint?.trim();
     const pairAddress = typeof req.query.pairAddress === 'string' ? req.query.pairAddress.trim() : undefined;
+    const chainHint = typeof req.query.chain === 'string' ? req.query.chain.trim().toLowerCase() : undefined;
+    const forceRefresh = req.query.refresh === '1';
     const priceHint = Number(req.query.priceUsd ?? 0) || 0;
     if (!mint || !isValidSupportedTokenAddress(mint)) {
       return res.status(400).json({ error: 'Invalid token contract / mint address.' });
@@ -12545,11 +12680,17 @@ Return structured JSON output in English.
       const result = await fetchTokenTopWhalesWithAvgCost(mint, pairAddress, {
         fastBatchOnly: false,
         currentPriceHint: priceHint,
+        chainIdHint: chainHint,
+        forceRefresh,
       });
       return res.json({
         mint,
         pairAddress,
+        chainId: result.chainId ?? chainHint,
         currentPriceUsd: result.currentPriceUsd,
+        top10ConcentrationPct: result.top10ConcentrationPct,
+        holderCount: result.holderCount,
+        holderSource: result.holderSource,
         whales: result.whales,
         fetchedAt: new Date().toISOString(),
         cached: result.cached,
@@ -12562,49 +12703,88 @@ Return structured JSON output in English.
 
   app.get('/api/solana/market/top-whales', async (req, res) => {
     const rawItems = typeof req.query.pairs === 'string' ? req.query.pairs : '';
+    const forceRefresh = req.query.refresh === '1';
     const parsedItems = rawItems
       .split(',')
       .map((entry) => {
-        const [m, p] = entry.split(':');
-        return { mint: m?.trim() ?? '', pairAddress: p?.trim() || undefined };
+        const [m, p, c] = entry.split(':');
+        return {
+          mint: m?.trim() ?? '',
+          pairAddress: p?.trim() || undefined,
+          chainId: c?.trim().toLowerCase() || undefined,
+        };
       })
       .filter((x) => x.mint && isValidSupportedTokenAddress(x.mint))
-      .slice(0, 18);
+      .slice(0, 30);
 
     if (parsedItems.length === 0) {
-      return res.json({ byMint: {}, fetchedAt: new Date().toISOString() });
+      return res.json({ byMint: {}, metaByMint: {}, fetchedAt: new Date().toISOString() });
     }
 
     const byMint: Record<string, StoredTokenTopWhaleHolder[]> = {};
-    for (let i = 0; i < parsedItems.length; i += 2) {
-      const chunk = parsedItems.slice(i, i + 2);
+    const metaByMint: Record<
+      string,
+      {
+        chainId?: string;
+        top10ConcentrationPct: number | null;
+        holderCount: number | null;
+        holderSource: StoredTokenTopWhalesCacheEntry['holderSource'];
+      }
+    > = {};
+
+    // Run in parallel chunks of 4 for fast multi-chain batch scanning
+    for (let i = 0; i < parsedItems.length; i += 4) {
+      const chunk = parsedItems.slice(i, i + 4);
       const anyUncached = chunk.some((item) => {
-        const key = `${item.mint}:${item.pairAddress ?? ''}`;
+        const isSol = Boolean(isValidSolanaPublicKey(item.mint));
+        const key = `${item.chainId ?? (isSol ? 'solana' : 'any')}:${item.mint.toLowerCase()}:${item.pairAddress ?? ''}`;
         const hit = tokenTopWhalesCache.get(key);
-        return !hit || Date.now() - hit.timestamp >= 60_000 || hit.whales.length === 0;
+        return forceRefresh || !hit || Date.now() - hit.timestamp >= 60_000 || hit.whales.length === 0;
       });
       const results = await Promise.all(
         chunk.map(async (item) => {
           try {
             const resItem = await fetchTokenTopWhalesWithAvgCost(item.mint, item.pairAddress, {
               fastBatchOnly: true,
+              chainIdHint: item.chainId,
+              forceRefresh: false,
             });
-            return { mint: item.mint, whales: resItem.whales };
+            return {
+              mint: item.mint,
+              whales: resItem.whales,
+              meta: {
+                chainId: resItem.chainId ?? item.chainId,
+                top10ConcentrationPct: resItem.top10ConcentrationPct,
+                holderCount: resItem.holderCount,
+                holderSource: resItem.holderSource,
+              },
+            };
           } catch {
-            return { mint: item.mint, whales: [] as StoredTokenTopWhaleHolder[] };
+            return {
+              mint: item.mint,
+              whales: [] as StoredTokenTopWhaleHolder[],
+              meta: {
+                chainId: item.chainId,
+                top10ConcentrationPct: null,
+                holderCount: null,
+                holderSource: 'pool_trades' as const,
+              },
+            };
           }
         })
       );
       for (const r of results) {
         byMint[r.mint] = r.whales;
+        metaByMint[r.mint] = r.meta;
       }
-      if (anyUncached && i + 2 < parsedItems.length) {
-        await new Promise((resolve) => setTimeout(resolve, 140));
+      if (anyUncached && i + 4 < parsedItems.length) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
       }
     }
 
     return res.json({
       byMint,
+      metaByMint,
       fetchedAt: new Date().toISOString(),
     });
   });

@@ -116,11 +116,17 @@ export const WhalePnlLeaderboard: React.FC<WhalePnlLeaderboardProps> = ({
 
   const inFlightRef = useRef(false);
 
+  const hasDataRef = useRef(false);
+  useEffect(() => {
+    hasDataRef.current = entries.length > 0;
+  }, [entries.length]);
+
   const fetchPnlLeaderboard = useCallback(
     async (mode: PnlSortMetric, showSpinner = false, forceRefresh = false) => {
       if (inFlightRef.current && !showSpinner && !forceRefresh) return;
       inFlightRef.current = true;
-      if (showSpinner) setLoading(true);
+      const shouldShowSpinner = showSpinner && !hasDataRef.current;
+      if (shouldShowSpinner) setLoading(true);
       try {
         const res = await fetch(
           `/api/solana/whales/leaderboard?sort=${mode}&chain=${encodeURIComponent(
@@ -135,23 +141,26 @@ export const WhalePnlLeaderboard: React.FC<WhalePnlLeaderboardProps> = ({
           throw new Error(err.error || 'Failed to load Whale PNL Leaderboard.');
         }
         const data = (await res.json()) as WhaleLeaderboardResponse;
-        setEntries(data.leaderboard ?? []);
+        const nextList = data.leaderboard ?? [];
+        if (nextList.length > 0 || !hasDataRef.current || forceRefresh) {
+          setEntries(nextList);
+        }
         setUpdatedAt(data.updatedAt ?? null);
         setError(null);
       } catch (err) {
-        if (showSpinner) {
+        if (shouldShowSpinner) {
           setError(err instanceof Error ? err.message : 'Failed to load 30-day PNL rankings.');
         }
       } finally {
         inFlightRef.current = false;
-        if (showSpinner) setLoading(false);
+        if (shouldShowSpinner) setLoading(false);
       }
     },
     [selectedChain]
   );
 
   useEffect(() => {
-    void fetchPnlLeaderboard(sortMetric, true, false);
+    void fetchPnlLeaderboard(sortMetric, !hasDataRef.current, false);
     if (isAutoRefreshPaused) return;
     const intervalMs = Math.max(8, refreshRateSec * 2) * 1000;
     const interval = window.setInterval(() => {
@@ -160,7 +169,7 @@ export const WhalePnlLeaderboard: React.FC<WhalePnlLeaderboardProps> = ({
     }, intervalMs);
     const handleVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
-        void fetchPnlLeaderboard(sortMetric, false, true);
+        void fetchPnlLeaderboard(sortMetric, false, false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);

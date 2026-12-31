@@ -1598,6 +1598,12 @@ export interface TokenTopWhaleHolder {
   avgBuyPriceUsd: number | null;
   totalBoughtUsd: number;
   totalBoughtTokens: number;
+  sharePct?: number | null;
+  tag?: string;
+  isContract?: boolean;
+  isLocked?: boolean;
+  isInsider?: boolean;
+  isCreator?: boolean;
   source: 'onchain_tx' | 'pool_trades' | 'holder_snapshot';
   lastTradeAt?: string;
 }
@@ -1605,7 +1611,11 @@ export interface TokenTopWhaleHolder {
 export interface TokenTopWhalesResponse {
   mint: string;
   pairAddress?: string;
+  chainId?: string;
   currentPriceUsd: number;
+  top10ConcentrationPct?: number | null;
+  holderCount?: number | null;
+  holderSource?: 'goplus' | 'rugcheck' | 'solana_rpc' | 'pool_trades' | 'mixed';
   whales: TokenTopWhaleHolder[];
   fetchedAt: string;
   cached?: boolean;

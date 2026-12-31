@@ -233,15 +233,21 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
 
   const inFlightRef = useRef(false);
 
+  const hasDataRef = useRef(false);
+  useEffect(() => {
+    hasDataRef.current = candidates.length > 0;
+  }, [candidates.length]);
+
   const fetchWhaleRadar = async (showSpinner = false, forceRefresh = false) => {
     if (inFlightRef.current && !showSpinner && !forceRefresh) return;
     inFlightRef.current = true;
-    if (showSpinner) setLoading(true);
+    const shouldShowSpinner = showSpinner && !hasDataRef.current;
+    if (shouldShowSpinner) setLoading(true);
     try {
       const res = await fetch(
         `/api/solana/whales?maxMcap=${maxMcap}&minLiquidity=15000&chain=${encodeURIComponent(
           activeChain
-        )}${forceRefresh || showSpinner ? '&refresh=1' : ''}`
+        )}${forceRefresh ? '&refresh=1' : ''}`
       );
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
@@ -251,25 +257,28 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
         candidates: Whale2xCandidate[];
         updatedAt: string;
       };
-      setCandidates(data.candidates ?? []);
+      const nextList = data.candidates ?? [];
+      if (nextList.length > 0 || !hasDataRef.current || forceRefresh) {
+        setCandidates(nextList);
+        setSelectedMint((prev) => {
+          if (prev && nextList.some((c) => c.mint === prev)) return prev;
+          return nextList[0]?.mint ?? null;
+        });
+      }
       setUpdatedAt(data.updatedAt);
       setError(null);
-      setSelectedMint((prev) => {
-        if (prev && (data.candidates ?? []).some((c) => c.mint === prev)) return prev;
-        return data.candidates?.[0]?.mint ?? null;
-      });
     } catch (err) {
-      if (showSpinner) {
+      if (shouldShowSpinner) {
         setError(err instanceof Error ? err.message : 'Failed to load whale radar.');
       }
     } finally {
       inFlightRef.current = false;
-      if (showSpinner) setLoading(false);
+      if (shouldShowSpinner) setLoading(false);
     }
   };
 
   useEffect(() => {
-    void fetchWhaleRadar(true, false);
+    void fetchWhaleRadar(!hasDataRef.current, false);
     if (isAutoRefreshPaused) return;
     const intervalMs = Math.max(8, refreshRateSec * 2) * 1000;
     const interval = window.setInterval(() => {
@@ -278,7 +287,7 @@ export const WhaleRadarView: React.FC<WhaleRadarViewProps> = ({
     }, intervalMs);
     const handleVisibility = () => {
       if (typeof document !== 'undefined' && !document.hidden) {
-        void fetchWhaleRadar(false, true);
+        void fetchWhaleRadar(false, false);
       }
     };
     document.addEventListener('visibilitychange', handleVisibility);
