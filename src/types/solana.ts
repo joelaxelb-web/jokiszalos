@@ -1408,6 +1408,14 @@ export interface EarlyWhaleEntryCoin {
   solHasDangerRisk?: boolean;
   solSecuritySource?: string;
   stickyRetained?: boolean;
+  pumpFunLive?: {
+    creator: string;
+    bondingCurveKey: string;
+    signature?: string;
+    initialSolAmount: number;
+    marketCapSol: number;
+    createdAt: string;
+  };
   accumulatedByWhale: {
     walletAddress: string;
     walletLabel: string;

@@ -21,6 +21,11 @@ import {
   type SolanaRugCheckResult,
 } from './src/utils/solanaSecurity.ts';
 import { mountDualBrainDaemon } from './dualBrainServer.ts';
+import {
+  getPumpPortalTokenMeta,
+  getRecentPumpPortalMints,
+  startPumpPortalStream,
+} from './pumpPortalStream.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -537,6 +542,7 @@ async function callSolanaRpc<T>(method: string, params: unknown[]): Promise<{ re
 const dexPairByMintCache = new Map<string, { pairs: DexPairRaw[]; timestamp: number }>();
 const DEX_PAIR_FRESH_MS = 1_500;
 const DEX_PAIR_STALE_MS = 180_000;
+let dexscreenerTokensBackoffUntil = 0;
 
 async function fetchDexPairsByChainMints(chainId: string, mints: string[]): Promise<DexPairRaw[]> {
   const uniqueMints = Array.from(new Set(mints.filter(Boolean)));
@@ -562,6 +568,14 @@ async function fetchDexPairsByChainMints(chainId: string, mints: string[]): Prom
 
   if (mintsToFetch.length === 0) return collected;
 
+  if (now < dexscreenerTokensBackoffUntil) {
+    for (const mint of mintsToFetch) {
+      const stale = staleByMint.get(mint);
+      if (stale) collected.push(...stale);
+    }
+    return collected;
+  }
+
   const chunks: string[][] = [];
   for (let i = 0; i < mintsToFetch.length; i += 28) {
     chunks.push(mintsToFetch.slice(i, i + 28));
@@ -572,11 +586,18 @@ async function fetchDexPairsByChainMints(chainId: string, mints: string[]): Prom
     const batchChunks = chunks.slice(i, i + 2);
     const batchResults = await Promise.all(
       batchChunks.map(async (chunk) => {
+        if (Date.now() < dexscreenerTokensBackoffUntil) {
+          return { chunk, pairs: null as DexPairRaw[] | null };
+        }
         const v1Url = `https://api.dexscreener.com/tokens/v1/${encodeURIComponent(chainId)}/${chunk.join(',')}`;
         try {
           const res = await fetch(v1Url, {
             headers: { Accept: 'application/json' },
           });
+          if (res.status === 429) {
+            dexscreenerTokensBackoffUntil = Date.now() + 25_000;
+            return { chunk, pairs: null as DexPairRaw[] | null };
+          }
           if (res.ok) {
             const pairs = (await res.json()) as DexPairRaw[];
             if (Array.isArray(pairs) && pairs.length > 0) {
@@ -586,12 +607,16 @@ async function fetchDexPairsByChainMints(chainId: string, mints: string[]): Prom
         } catch {
           // Fall through to legacy batch endpoint
         }
-        // Fallback when /tokens/v1 hits HTTP 429 or returns empty: use /latest/dex/tokens
+        // Fallback when /tokens/v1 returns empty: use /latest/dex/tokens
         try {
           const fallbackRes = await fetch(
             `https://api.dexscreener.com/latest/dex/tokens/${chunk.join(',')}`,
             { headers: { Accept: 'application/json' } }
           );
+          if (fallbackRes.status === 429) {
+            dexscreenerTokensBackoffUntil = Date.now() + 25_000;
+            return { chunk, pairs: null as DexPairRaw[] | null };
+          }
           if (!fallbackRes.ok) {
             return { chunk, pairs: null as DexPairRaw[] | null };
           }
@@ -929,14 +954,20 @@ interface JupiterTokenV2Profile {
   name?: string;
   icon?: string;
   decimals?: number;
+  usdPrice?: number;
   totalSupply?: number;
   circSupply?: number;
   liquidity?: number;
   mcap?: number;
+  fdv?: number;
   organicScore?: number;
   organicScoreLabel?: string;
   graduatedPool?: string;
   graduatedAt?: string;
+  firstPool?: {
+    id?: string;
+    createdAt?: string;
+  };
   holderCount?: number;
   stats5m?: {
     priceChange?: number;
@@ -959,6 +990,13 @@ interface JupiterTokenV2Profile {
     numBuys?: number;
     numSells?: number;
   };
+  stats24h?: {
+    priceChange?: number;
+    buyVolume?: number;
+    sellVolume?: number;
+    numBuys?: number;
+    numSells?: number;
+  };
   audit?: {
     mintAuthorityDisabled?: boolean;
     freezeAuthorityDisabled?: boolean;
@@ -968,6 +1006,158 @@ interface JupiterTokenV2Profile {
 }
 
 const jupiterTokenProfileCache = new Map<string, { data: JupiterTokenV2Profile; timestamp: number }>();
+let jupiterV2FallbackCache: { pairs: DexPairRaw[]; timestamp: number } | null = null;
+let jupiterV2FallbackCooldownUntil = 0;
+let jupiterV2FallbackInFlight: Promise<DexPairRaw[]> | null = null;
+const JUPITER_V2_FALLBACK_TTL_MS = 60_000;
+const JUPITER_V2_FALLBACK_COOLDOWN_MS = 45_000;
+
+function mapJupiterProfileToDexPair(item: JupiterTokenV2Profile): DexPairRaw | null {
+  if (!item?.id || item.id === SOL_MINT || STABLE_MINTS_SET.has(item.id)) return null;
+  if (!isValidSolanaPublicKey(item.id)) return null;
+  const priceUsd = Number(item.usdPrice ?? 0);
+  const liquidityUsd = Number(item.liquidity ?? 0);
+  if (!Number.isFinite(priceUsd) || priceUsd <= 0 || !Number.isFinite(liquidityUsd) || liquidityUsd < 4_000) {
+    return null;
+  }
+  const pairAddress = item.firstPool?.id || item.graduatedPool || item.id;
+  const vol5m = Math.max(0, Number(item.stats5m?.buyVolume ?? 0) + Number(item.stats5m?.sellVolume ?? 0));
+  const vol1h = Math.max(0, Number(item.stats1h?.buyVolume ?? 0) + Number(item.stats1h?.sellVolume ?? 0));
+  const vol24h = Math.max(
+    vol1h,
+    Number(item.stats24h?.buyVolume ?? 0) + Number(item.stats24h?.sellVolume ?? 0)
+  );
+  const createdRaw = item.firstPool?.createdAt || item.graduatedAt;
+  const parsedCreated = createdRaw ? Date.parse(createdRaw) : NaN;
+  const mcap = Number(item.mcap ?? item.fdv ?? 0) || 0;
+  const fdv = Number(item.fdv ?? item.mcap ?? 0) || 0;
+  const p5 = Number(item.stats5m?.priceChange ?? 0) || 0;
+  const p1 = Number(item.stats1h?.priceChange ?? 0) || 0;
+  const p24 = Number(item.stats24h?.priceChange ?? p1) || 0;
+
+  return {
+    chainId: 'solana',
+    dexId: item.graduatedPool ? 'pumpswap' : 'jupiter',
+    url: `https://dexscreener.com/solana/${encodeURIComponent(pairAddress)}`,
+    pairAddress,
+    baseToken: {
+      address: item.id,
+      name: item.name || item.symbol || item.id.slice(0, 6),
+      symbol: item.symbol || item.id.slice(0, 6),
+    },
+    quoteToken: {
+      address: SOL_MINT,
+      name: 'Wrapped SOL',
+      symbol: 'SOL',
+    },
+    priceUsd: String(priceUsd),
+    txns: {
+      m5: {
+        buys: Math.max(0, Math.round(Number(item.stats5m?.numBuys ?? 0))),
+        sells: Math.max(0, Math.round(Number(item.stats5m?.numSells ?? 0))),
+      },
+      h1: {
+        buys: Math.max(0, Math.round(Number(item.stats1h?.numBuys ?? 0))),
+        sells: Math.max(0, Math.round(Number(item.stats1h?.numSells ?? 0))),
+      },
+      h24: {
+        buys: Math.max(0, Math.round(Number(item.stats24h?.numBuys ?? item.stats1h?.numBuys ?? 0))),
+        sells: Math.max(0, Math.round(Number(item.stats24h?.numSells ?? item.stats1h?.numSells ?? 0))),
+      },
+    },
+    volume: {
+      m5: vol5m,
+      h1: vol1h,
+      h6: Math.max(vol1h, vol24h / 4),
+      h24: vol24h,
+    },
+    priceChange: {
+      m5: p5,
+      h1: p1,
+      h6: Number.isFinite(p24) ? Number((p24 * 0.5).toFixed(2)) : p1,
+      h24: p24,
+    },
+    liquidity: { usd: liquidityUsd },
+    fdv,
+    marketCap: mcap,
+    pairCreatedAt: Number.isFinite(parsedCreated) ? parsedCreated : undefined,
+    info: item.icon ? { imageUrl: item.icon } : undefined,
+  };
+}
+
+function storeJupiterV2Profiles(items: JupiterTokenV2Profile[]): DexPairRaw[] {
+  const now = Date.now();
+  const mapped: DexPairRaw[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!item?.id) continue;
+    jupiterTokenProfileCache.set(item.id, { data: item, timestamp: now });
+    if (seen.has(item.id)) continue;
+    const pair = mapJupiterProfileToDexPair(item);
+    if (pair) {
+      seen.add(item.id);
+      mapped.push(pair);
+    }
+  }
+  if (mapped.length > 0) {
+    const existing =
+      jupiterV2FallbackCache && now - jupiterV2FallbackCache.timestamp < JUPITER_V2_FALLBACK_TTL_MS * 3
+        ? jupiterV2FallbackCache.pairs
+        : [];
+    const mergedByMint = new Map<string, DexPairRaw>();
+    for (const p of existing) mergedByMint.set(p.baseToken.address, p);
+    for (const p of mapped) mergedByMint.set(p.baseToken.address, p);
+    jupiterV2FallbackCache = {
+      pairs: Array.from(mergedByMint.values()),
+      timestamp: now,
+    };
+  }
+  return mapped;
+}
+
+async function fetchJupiterV2FallbackPairs(): Promise<DexPairRaw[]> {
+  const now = Date.now();
+  if (
+    jupiterV2FallbackCache &&
+    jupiterV2FallbackCache.pairs.length > 0 &&
+    now - jupiterV2FallbackCache.timestamp < JUPITER_V2_FALLBACK_TTL_MS
+  ) {
+    return jupiterV2FallbackCache.pairs;
+  }
+  if (now < jupiterV2FallbackCooldownUntil) {
+    return jupiterV2FallbackCache?.pairs ?? [];
+  }
+  if (jupiterV2FallbackInFlight) return jupiterV2FallbackInFlight;
+
+  jupiterV2FallbackInFlight = (async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5_000);
+    try {
+      const res = await fetch('https://lite-api.jup.ag/tokens/v2/toporganicscore/1h', {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+      if (res.status === 429) {
+        jupiterV2FallbackCooldownUntil = Date.now() + JUPITER_V2_FALLBACK_COOLDOWN_MS;
+        return jupiterV2FallbackCache?.pairs ?? [];
+      }
+      if (!res.ok) return jupiterV2FallbackCache?.pairs ?? [];
+      const list = (await res.json()) as JupiterTokenV2Profile[];
+      if (!Array.isArray(list)) return jupiterV2FallbackCache?.pairs ?? [];
+      const mapped = storeJupiterV2Profiles(list);
+      return mapped.length > 0 ? mapped : jupiterV2FallbackCache?.pairs ?? [];
+    } catch {
+      clearTimeout(timeout);
+      jupiterV2FallbackCooldownUntil = Date.now() + 15_000;
+      return jupiterV2FallbackCache?.pairs ?? [];
+    } finally {
+      jupiterV2FallbackInFlight = null;
+    }
+  })();
+
+  return jupiterV2FallbackInFlight;
+}
 
 async function fetchJupiterTokenProfiles(
   mints: string[]
@@ -1105,10 +1295,10 @@ async function fetchNewlyReleasedSolanaMints(forceRefresh = false): Promise<stri
         try {
           const jItems = (await jupFeed.value.json()) as JupiterTokenV2Profile[];
           if (Array.isArray(jItems)) {
+            storeJupiterV2Profiles(jItems);
             for (const item of jItems) {
               if (!item?.id || item.id === SOL_MINT || STABLE_MINTS_SET.has(item.id)) continue;
-              jupiterTokenProfileCache.set(item.id, { data: item, timestamp: Date.now() });
-              if ((item.mcap ?? 0) <= 4_500_000 && (item.liquidity ?? 0) >= 6_000) {
+              if ((item.mcap ?? 0) <= 15_000_000 && (item.liquidity ?? 0) >= 6_000) {
                 collected.add(item.id);
               }
             }
@@ -4894,7 +5084,11 @@ async function startServer() {
 
       const boostedSet = new Set(boostedMints);
       const customSet = new Set(rawCustom.map((m) => m.toLowerCase()));
-      const allPairs = [...solPairs, ...multiChainPairs, ...customAnyPairs];
+      const jupMarketFallback =
+        includeSolana && solPairs.length < 10
+          ? await fetchJupiterV2FallbackPairs().catch(() => [] as DexPairRaw[])
+          : ([] as DexPairRaw[]);
+      const allPairs = [...solPairs, ...jupMarketFallback, ...multiChainPairs, ...customAnyPairs];
       const effectiveChainFilter = isAllMode ? new Set(['*']) : targetChains;
       const bestPairs = selectBestPairPerMint(allPairs, effectiveChainFilter);
 
@@ -6642,7 +6836,11 @@ On-Chain & Volume History Metrics:
       const nonStableCore = includeSolana ? CORE_SOLANA_MINTS.filter((m) => m !== SOL_MINT) : [];
       const allMints = Array.from(new Set([...discoveryMints, ...nonStableCore]));
       const solPairs = allMints.length > 0 ? await fetchDexPairsByMints(allMints) : [];
-      const bestPairs = selectBestPairPerMint([...solPairs, ...multiChainPairs], targetChains);
+      const jupSnipeFallback =
+        includeSolana && solPairs.length < 10
+          ? await fetchJupiterV2FallbackPairs().catch(() => [] as DexPairRaw[])
+          : ([] as DexPairRaw[]);
+      const bestPairs = selectBestPairPerMint([...solPairs, ...jupSnipeFallback, ...multiChainPairs], targetChains);
 
       const candidates = Array.from(bestPairs.values())
         .map(normalizePair)
@@ -21171,7 +21369,6 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
     const scanPromise = (async () => {
       const activeFollowed = walletFollowedWhales.filter((w) => w.active).slice(0, 10);
 
-      const MIN_EARLY_WHALE_WIN_RATE_PCT = 70;
       const MIN_EARLY_WHALE_ACCUMULATION_USD = 1_000;
 
       // Map mint -> followed whale accumulation evidence
@@ -21340,6 +21537,14 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         jupiterVerified?: boolean;
         jupiterPriceImpactPct?: number;
         jupiterRouteLabel?: string;
+        pumpFunLive?: {
+          creator: string;
+          bondingCurveKey: string;
+          signature?: string;
+          initialSolAmount: number;
+          marketCapSol: number;
+          createdAt: string;
+        };
         stickyRetained?: boolean;
         accumulatedByWhale: {
           walletAddress: string;
@@ -21991,6 +22196,19 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           solDeployerRisk: solRug?.deployerRisk,
           solHasDangerRisk: solRug?.hasDangerRisk,
           solSecuritySource: solRug?.source,
+          pumpFunLive: (() => {
+            if (!isSolChain) return undefined;
+            const ppMeta = getPumpPortalTokenMeta(norm.mint);
+            if (!ppMeta) return undefined;
+            return {
+              creator: ppMeta.creator,
+              bondingCurveKey: ppMeta.bondingCurveKey,
+              signature: ppMeta.signature,
+              initialSolAmount: ppMeta.solAmount,
+              marketCapSol: ppMeta.marketCapSol,
+              createdAt: ppMeta.createdAt,
+            };
+          })(),
           stickyRetained: false,
           accumulatedByWhale: enrichedAttribution,
         };
@@ -22082,29 +22300,56 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
           : Promise.resolve([] as string[]),
         fetchMultiChainPumpFunPairs(targetChains, forceRefresh).catch(() => [] as DexPairRaw[]),
       ]);
+      const pumpPortalMints = targetChains.has('solana')
+        ? getRecentPumpPortalMints(72 * 3_600_000, 60)
+        : [];
       const mergedScanMints = Array.from(
         new Set([
+          ...pumpPortalMints,
           ...newlyReleasedMints,
           ...activeTrackedMintMap.keys(),
           ...followedMintsSet,
           ...discoveryMints,
         ])
-      ).slice(0, 150);
+      ).slice(0, 180);
       const discPairs =
         mergedScanMints.length > 0 ? await fetchDexPairsByMints(mergedScanMints) : [];
-      const bestDisc = selectBestPairPerMint([...discPairs, ...multiChainPairs], targetChains);
-      const newReleaseMintSet = new Set(newlyReleasedMints);
+      const jupPumpPortalPairs: DexPairRaw[] = [];
+      if (targetChains.has('solana') && discPairs.length < 15 && pumpPortalMints.length > 0) {
+        const ppProfiles = await fetchJupiterTokenProfiles(pumpPortalMints.slice(0, 20)).catch(
+          () => new Map<string, JupiterTokenV2Profile>()
+        );
+        for (const prof of ppProfiles.values()) {
+          const mapped = mapJupiterProfileToDexPair(prof);
+          if (mapped) jupPumpPortalPairs.push(mapped);
+        }
+      }
+      const jupDiscFallback =
+        targetChains.has('solana') && discPairs.length < 15
+          ? await fetchJupiterV2FallbackPairs().catch(() => [] as DexPairRaw[])
+          : ([] as DexPairRaw[]);
+      const bestDisc = selectBestPairPerMint(
+        [...discPairs, ...jupPumpPortalPairs, ...jupDiscFallback, ...multiChainPairs],
+        targetChains
+      );
+      const newReleaseMintSet = new Set([...pumpPortalMints, ...newlyReleasedMints]);
 
       const normalizedDiscPools = Array.from(bestDisc.values()).map(normalizePair);
+      for (const p of jupDiscFallback) {
+        if (p.pairCreatedAt && Date.now() - p.pairCreatedAt <= 72 * 3_600_000) {
+          newReleaseMintSet.add(p.baseToken.address);
+        }
+      }
       // Real-time strict mode: do not retain stale hold pools; audit live candidates directly
       const trackedPoolsToReaudit = normalizedDiscPools.filter((t) => {
         const tracked = activeTrackedMintMap.get(t.mint);
         if (!tracked) return false;
-        const minLiq = isUltraStrict ? 20_000 : 10_000;
-        if (t.priceUsd <= 0 || t.liquidityUsd < minLiq || t.liquidityUsd > 250_000) return false;
+        const minLiq = isUltraStrict ? 12_000 : 7_500;
+        const maxLiq = isUltraStrict ? 1_500_000 : 2_500_000;
+        if (t.priceUsd <= 0 || t.liquidityUsd < minLiq || t.liquidityUsd > maxLiq) return false;
         return isUltraStrict
-          ? t.priceChange5m >= 1.0 && t.priceChange5m <= 24
-          : t.priceChange5m >= 0.8 && t.priceChange5m <= 32;
+          ? t.priceChange5m >= -2.0 && t.priceChange5m <= 32
+          : t.priceChange5m >= -3.5 && t.priceChange5m <= 45;
       });
       const trackedReauditMintSet = new Set(trackedPoolsToReaudit.map((t) => t.mint));
 
@@ -22621,6 +22866,7 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         }
         if (
           item.liquidityUsd < 50_000 &&
+          !item.pumpFunLive &&
           !followedMintsSet.has(item.mint) &&
           !seenSuggestedMints.has(item.mint)
         ) {
@@ -22699,8 +22945,8 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         lowRiskCount,
         strictQualifiedCount,
         newlyReleasedStrictCount,
-        minWinRateRequired: isUltraStrict ? 72 : MIN_EARLY_WHALE_WIN_RATE_PCT,
-        minAccumulationUsdRequired: isUltraStrict ? 2_000 : 1_500,
+        minWinRateRequired: isUltraStrict ? 60 : 55,
+        minAccumulationUsdRequired: MIN_EARLY_WHALE_ACCUMULATION_USD,
         scanDiagnostics: {
           mode: isUltraStrict ? 'ultra_strict' : 'std',
           totalDiscovered: normalizedDiscPools.length,
@@ -22714,7 +22960,14 @@ Provide confidenceScore (0-100), short-term bias, concise shortTermOutlook (max 
         updatedAt: new Date().toISOString(),
       };
 
-      followedEarlyEntriesCacheMap.set(cacheLookupKey, { payload, timestamp: Date.now() });
+      const prevCachedEarly = followedEarlyEntriesCacheMap.get(cacheLookupKey)?.payload;
+      const prevNewLen = prevCachedEarly?.newlyReleasedEntries?.length ?? 0;
+      if (newlyReleasedEntries.length === 0 && prevNewLen > 0 && normalizedDiscPools.length === 0) {
+        return prevCachedEarly!;
+      }
+      if (newlyReleasedEntries.length > 0 || prevNewLen === 0) {
+        followedEarlyEntriesCacheMap.set(cacheLookupKey, { payload, timestamp: Date.now() });
+      }
       return payload;
     })();
 
@@ -32908,6 +33161,7 @@ Return ONLY VALID JSON inside \`\`\`json ... \`\`\`:
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Quenvora server running at http://0.0.0.0:${PORT}`);
+    startPumpPortalStream();
   });
 }
 

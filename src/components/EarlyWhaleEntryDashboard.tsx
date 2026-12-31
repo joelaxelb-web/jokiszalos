@@ -393,6 +393,16 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
         }
 
         setData((prev) => {
+          const incomingDisc =
+            (json as { scanDiagnostics?: { totalDiscovered?: number } }).scanDiagnostics?.totalDiscovered;
+          if (
+            prev &&
+            (prev.newlyReleasedEntries?.length ?? 0) > 0 &&
+            (json.newlyReleasedEntries?.length ?? 0) === 0 &&
+            incomingDisc === 0
+          ) {
+            return prev;
+          }
           const sig = `${json.updatedAt}|${(json.followedEntries ?? [])
             .map((e) => `${e.mint}:${e.priceUsd}:${e.expectancy?.expectedPct ?? 0}`)
             .join(',')}|${(json.suggestedEntries ?? [])
@@ -942,6 +952,14 @@ export const EarlyWhaleEntryDashboard: React.FC<EarlyWhaleEntryDashboardProps> =
                       </span>
                     );
                   })()}
+                {coin.pumpFunLive && (
+                  <span
+                    title={`Detected live from Pump.fun stream · Creator: ${coin.pumpFunLive.creator} · Init buy: ${coin.pumpFunLive.initialSolAmount.toFixed(2)} SOL`}
+                    className="rounded border border-fuchsia-500/45 bg-fuchsia-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-200 whitespace-nowrap"
+                  >
+                    Pump.fun Live
+                  </span>
+                )}
                 {coin.evmSecurityVerified && (
                   <span
                     title="Verified live EVM honeypot, tax & holder check"
